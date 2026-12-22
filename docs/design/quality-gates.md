@@ -54,3 +54,7 @@ For this **design** stage the passes are (1) independent readings of the written
 | 3 · Adversarial end-to-end traces | Three independent language, soundness and alternative-design readers traced the derived assertion validator, lazy/typed callback and packed multiplication examples through both phases. The controls now distinguish missing macro markers from native runtime edges and erased callable type queries from forbidden runtime escapes. Check generic headers **and** post-instantiation contracts for build-only types; a separately imported discarded builder must not even initialize. Unchanged ownership/ABI rules already reject cross-class private capture and preserve wide overloads. These regressions add no new syntax or interpreter. |
 
 An additional [two-reviewer, ten-lens audit](spec-audit.md) records the follow-on decisions, native counterexamples and changes deliberately not made. Its regression requirements are not implementation results.
+
+## Stage C design supplements
+
+The independently reviewed implementation proposals are [invocation-scoped reflection](reflection.md), [native result ABI](result-abi.md), and [one trusted worker per explicit build](trusted-worker.md). Three review swarms refined their native evidence, lifetime, cancellation, and key-domain boundaries. These are accepted design proposals, not shipped guarantees; their acceptance cases must still go through the actual compiler, installed package, and supported hosts.
