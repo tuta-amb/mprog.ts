@@ -52,9 +52,11 @@ export function analyzeMacroDefinition(filename: string, source: string) {
   });
   const {program, checker} = snapshot.getProjects()[0]!;
   const file = program.getSourceFile(CHECK)!, meta = program.getSourceFile(META)!;
-  const syntax = nativeDiagnostics([...program.getGlobalDiagnostics(), ...program.getProgramDiagnostics(),
-    ...program.getSyntacticDiagnostics([CHECK, META])]);
-  if (syntax.length) throw new MacroDefinitionError(syntax, sources);
+  const projectDiagnostics = nativeDiagnostics([...program.getGlobalDiagnostics(), ...program.getProgramDiagnostics()]);
+  const syntax = nativeDiagnostics(program.getSyntacticDiagnostics([CHECK, META]));
+  // A malformed tree cannot safely drive symbol checks. A valid tree in an
+  // incomplete program still can: keep graph, contract, stage and native facts.
+  if (syntax.length) throw new MacroDefinitionError([...syntax, ...projectDiagnostics], sources);
 
   const runtimeName = privateRuntimeName(file);
   const imports: Rewrite[] = [];
@@ -97,9 +99,11 @@ export function analyzeMacroDefinition(filename: string, source: string) {
   try { contract = checkMacroContract(file, checker, meta, program); }
   catch (error) {
     if (!(error instanceof MacroContractError)) throw error;
-    diagnostics.push({...authored(error.projectedStart, error.projectedStart + error.length, error.message), code: "MP_CONTRACT", related: []});
+    for (const issue of error.issues) diagnostics.push({
+      ...authored(issue.projectedStart, issue.projectedStart + issue.length, issue.message), code: "MP_CONTRACT", related: []
+    });
   }
-  diagnostics.push(...nativeDiagnostics(program.getSemanticDiagnostics([CHECK, META])));
+  diagnostics.push(...projectDiagnostics, ...nativeDiagnostics(program.getSemanticDiagnostics([CHECK, META])));
   if (diagnostics.length || !contract) throw new MacroDefinitionError(diagnostics, sources);
   return { contract, lowering: { edits: [...imports, ...semantics.edits], meta: semantics.meta, runtimeName, rewriteReflect: false }, bindings };
 }

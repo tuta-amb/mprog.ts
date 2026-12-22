@@ -26,9 +26,9 @@ const caller = "/p/main.ts";
 const sig = "/p/signature.d.ts";
 const options = { strict: true, skipLibCheck: false, types: [], module: ModuleKind.ESNext, moduleResolution: ModuleResolutionKind.Bundler };
 
-function inProgram(files: [string, string][], roots: string[], inspect: (p: Program, c: Checker) => void) {
+function inProgram(files: [string, string][], roots: string[], inspect: (p: Program, c: Checker) => void, extra: {lib?: string[]} = {}) {
   using api = new API();
-  using lease = api.createSnapshot({ fileSystem: createFileSystemWithLib(files), createPrograms: [{ rootFiles: roots, compilerOptions: options }] });
+  using lease = api.createSnapshot({ fileSystem: createFileSystemWithLib(files), createPrograms: [{ rootFiles: roots, compilerOptions: {...options,...extra} }] });
   const { program, checker } = lease.getProjects()[0]!;
   inspect(program, checker);
 }
@@ -294,4 +294,121 @@ test("rejecting project-wide effects keeps independent native body diagnostics a
     assert(mapped);
     assert.equal(mapped[2] + d.pos - mapped[0], source.indexOf("unaffected"));
   });
+});
+
+for (const [kind, value, globalName, file, contents] of [
+  ["path", "./build-env.d.ts", "buildEnv", "/p/build-env.d.ts", "declare const buildEnv: number;"],
+  ["types", "builder-globals", "buildGlobals", "/p/node_modules/@types/builder-globals/index.d.ts", "declare const buildGlobals: number;"],
+  ["lib", "dom", "document", undefined, undefined],
+] as const) {
+  test(`a native triple-slash ${kind} directive cannot change the application's ambient environment`, () => {
+    // Even when another comment precedes it ON THE SAME LINE, remove only
+    // the native reference comment; preserve its harmless neighbour exactly.
+    const retained = "/* 🌱 native header control */ ";
+    const directive = `/// <reference ${kind}="${value}" />`;
+    const source = retained + directive + "\r\n" + marker + "export function m():Code<number>{throw 0}";
+    const start = source.indexOf(value, retained.length);
+    const guard = `export {};\n// @ts-expect-error application intentionally has no ${globalName}\n${globalName};`;
+    const inputs: [string,string][] = [[pkg,ambient.loadMetaDeclarations()],[caller,guard]];
+    if (file) inputs.push([file,contents!]);
+    const impl = "/p/build.ts", small = {lib:["lib.es2022.d.ts"]};
+    // Positive control: TS really follows the directive with this private
+    // ambient file/package present but NOT a root, in an ES-only caller.
+    inProgram([...inputs,[impl,source]], [caller,impl], p => {
+      assert.deepEqual(p.getProgramDiagnostics().map(d=>d.code), []);
+      assert.deepEqual(p.getSemanticDiagnostics(caller).map(d=>d.code), [2578]);
+    }, small);
+    const views = transformMacro(source);
+    assert(views.diagnostics?.some(d => d.code === 1003 && d.start === start && d.length === value.length &&
+      /triple.slash|reference directive/i.test(d.messageText)), JSON.stringify(views.diagnostics));
+    assert.throws(() => checkMacroDefinition("header.tmacro",source), (e: unknown) => {
+      assert(e instanceof MacroDefinitionError);
+      return e.diagnostics.some(d => d.code === "MP_CONTRACT" && d.file === "header.tmacro" && d.start === start && d.length === value.length);
+    });
+    const body = views.supplemental?.[0]; assert(body);
+    assert(body.text.startsWith(retained));
+    assert.equal(body.text.slice(retained.length,retained.length+directive.length).trim(), "");
+    inProgram([...inputs,[sig,views.text],[impl,body.text]], [caller,sig,impl], clean, small);
+  });
+}
+
+test("directive and augmentation masks coexist, with intact harmless leading and inactive reference comments", () => {
+  const first = '// Example only: /// <reference lib="webworker" />\r\n';
+  const path = '/// <reference path="./invisible.d.ts" />';
+  const lib = '/// <reference lib="dom"/>';
+  const source = first + path + "\r\n" + lib + "\r\n" + marker + [
+    '/// <reference types="inactive-after-import" />',
+    'declare global { interface HiddenProjectType {} }',
+    'const unrelated: string = 3;',
+    'export function f():Code<number>{throw 0}',
+  ].join("\r\n");
+  const views = transformMacro(source), body = views.supplemental?.[0]; assert(body);
+  for (const token of ["./invisible.d.ts","dom","global"]) {
+    assert(views.diagnostics?.some(d => d.start === source.indexOf(token) && d.length === token.length), token);
+  }
+  assert(body.text.startsWith(first));
+  assert(body.text.includes('/// <reference types="inactive-after-import" />'));
+  const imp = "/p/build.ts", files: [string,string][] = [[pkg,ambient.loadMetaDeclarations()],
+    ["/p/invisible.d.ts","declare const invisible: number;"],[sig,views.text],[imp,body.text],[caller,`
+    export {};
+    // @ts-expect-error no DOM
+    document;
+    // @ts-expect-error no file reference
+    invisible;
+    // @ts-expect-error no global augmentation
+    let leak: HiddenProjectType;
+  `]];
+  inProgram(files, [sig,imp,caller], p => {
+    const all = [...p.getProgramDiagnostics(),...p.getSyntacticDiagnostics(),...p.getSemanticDiagnostics()];
+    assert.deepEqual(all.map(d=>[d.fileName,d.code]),[[imp,2322]]);
+    const d = all[0]!, range = body.mappings.find(([v,n])=>v<=d.pos && d.end<=v+n);
+    assert(range); assert.equal(range[2]+d.pos-range[0],source.indexOf("unrelated"));
+  }, {lib:["lib.es2022.d.ts"]});
+});
+
+test("strings, ordinary comments and inactive triple-slash spellings are not graph edges", () => {
+  const comments = ['/** A doc example: /// <reference types="unused" /> */',
+    '// /// <reference path="./not-an-edge" />', marker.trimEnd(),
+    '/// <reference lib="dom" />', "const example = '/// <reference path=\"string-only\"/>';"].join("\r\n");
+  const source = comments + "\r\nexport function f(): Code<number> { throw 0 }";
+  const views = transformMacro(source);
+  assert.deepEqual(views.diagnostics, []);
+  assert(views.supplemental?.[0]?.text.startsWith(comments));
+  assert.equal(checkMacroDefinition("examples.tmacro",source).shim,views.text);
+});
+
+test("the type side of a merged symbol transfers without its private, same-named build value", () => {
+  const source = marker + `interface Person { name: string }
+const Person = { builderOnly: true };
+type Row = { n: number };
+function Row() { return "builderOnly"; }
+namespace N { export interface Label { tag: string }; export const Label = "builderOnly"; }
+interface Complete extends Person, N.Label { row: Row }
+export function echo(x: Code<Complete>): Code<Complete> { return x }
+export function direct(x: Code<Person>, y: Code<Row>): Code<N.Label> { throw 0 }`;
+  inProgram([[pkg,ambient.loadMetaDeclarations()],[definition,source]], [definition], clean);
+  const view = transformMacro(source);
+  assert.deepEqual(view.diagnostics, []);
+  assert.doesNotMatch(view.text, /builderOnly/);
+  assert.equal(checkMacroDefinition("merged.tmacro",source).shim, view.text);
+  inProgram([[sig,view.text],[caller,`import {echo, direct} from "./signature";
+    const name: string = echo({name:"Ada",tag:"input",row:{n:1}}).name;
+    const tag: string = direct({name:"Ada"},{n:1}).tag;
+    // @ts-expect-error retain the real inherited payload requirement
+    echo({name:"Ada",row:{n:2}});
+    // @ts-expect-error the value-side Person is not the payload
+    direct({builderOnly:true},{n:1});
+  `]], [caller], clean);
+});
+
+test("type/value merging does not erase a real value query or a class's nominal identity", () => {
+  for (const [prelude,payload] of [
+    ['interface Person { name:string } const Person = {tag:"builder"};', 'typeof Person'],
+    ['type Person = {name:string}; function Person() { return "builder"; }', 'typeof Person'],
+    ['namespace N {export interface P {name:string}; export const P={v:1};}', 'typeof N.P'],
+    ['interface Person { name:string } class Person { private nominal!: never }', 'Person'],
+  ]) {
+    const src = marker + prelude + ` export function m(x:Code<${payload}>):Code<number>{throw 0}`;
+    assert.throws(() => contract.makeShim(src), /local value|application type/i);
+  }
 });

@@ -18,8 +18,9 @@ interface Transform extends VirtualFile { supplemental?:VirtualFile[]; diagnosti
 function isolateEffects(file: VirtualFile, effects: MacroContractError["projectEffects"]): VirtualFile {
   if (!effects.length) return file;
   let pos = 0, text = "";
-  for (const { start, end } of effects) { // disjoint top-level declarations in source order
-    text += file.text.slice(pos, start) + file.text.slice(start, end).replace(/[^\r\n\u2028\u2029]/g, " ");
+  for (const { start, end } of effects) { // native declarations and reference comments in source order
+    if (end <= pos) continue;
+    text += file.text.slice(pos, Math.max(pos,start)) + file.text.slice(Math.max(pos,start), end).replace(/[^\r\n\u2028\u2029]/g, " ");
     pos = end;
   }
   const mappings: SourceSegment[] = [];
@@ -75,10 +76,10 @@ export function transformMacro(source: string): Transform {
     if (!(error instanceof MacroContractError)) throw error;
     // Malformed/incomplete signatures do not turn build-phase code into application
     // exports. Keep the editable body even when there is no safe public signature.
-    const r = originalRange(projected, error.projectedStart, error.length);
-    if (!diagnostics.length || error.projectEffects.length) diagnostics.push({
-      code: 1003, messageText: error.message, start: r?.start ?? 0, length: r ? r.end - r.start : 0,
-    });
+    if (!diagnostics.length || error.projectEffects.length) for (const issue of error.issues) {
+      const r = originalRange(projected, issue.projectedStart, issue.length);
+      diagnostics.push({code: 1003, messageText: issue.message, start: r?.start ?? 0, length: r ? r.end - r.start : 0});
+    }
     return { extension: ".ts", text: "export {};", mappings: [], supplemental: [isolateEffects(implementation, error.projectEffects)], diagnostics };
   }
 }

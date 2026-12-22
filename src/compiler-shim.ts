@@ -1,7 +1,7 @@
 import * as ts from "typescript/ast";
 import { API, ModuleKind, type Checker, type Diagnostic, type Program } from "typescript/sync";
 import { createFileSystem } from "typescript/fs";
-import { ContractBindings, MacroContractError, fail } from "./contract-bindings.ts";
+import { ContractBindings, MacroContractError, fail, type ProjectEffect } from "./contract-bindings.ts";
 export { MacroContractError } from "./contract-bindings.ts";
 
 export interface MacroParameter {
@@ -97,20 +97,40 @@ function signature(fn: ts.FunctionDeclaration, bindings: ContractBindings, check
     "(" + formals.join(", ") + "): " + result.getText() + ";" };
 }
 
-function surface(file: ts.SourceFile, checker: Checker, meta?: ts.SourceFile, program?: Program, syntax?: readonly Diagnostic[]): MacroShim {
-  // A supplemental is a private *module*, not a separate global environment.
-  // Identify every project-wide effect before an unrelated surface error could
-  // hide it. A plain namespace named "global" is NOT a global augmentation.
+/** A supplemental is a private module, not a separate project. Use the
+ * compiler's actual ambient edges; words in ordinary comments have no effect. */
+function checkFileLocal(file: ts.SourceFile, checker: Checker): void {
+  const effects: ProjectEffect[] = [];
   const augmented = new Set(file.moduleAugmentations.map(name => name.parent));
-  const effects = file.statements.filter((s): s is ts.ModuleDeclaration | ts.NamespaceExportDeclaration =>
-    ts.isNamespaceExportDeclaration(s) || ts.isModuleDeclaration(s) && (augmented.has(s) || ts.isStringLiteral(s.name) ||
-      !file.externalModuleIndicator && checker.getSymbolAtLocation(s.name)?.escapedName === ts.InternalSymbolName.Global));
-  if (effects.length) {
-    const name = effects[0]!.name;
+  for (const s of file.statements) {
+    if (!(ts.isNamespaceExportDeclaration(s) || ts.isModuleDeclaration(s) && (augmented.has(s) || ts.isStringLiteral(s.name) ||
+        !file.externalModuleIndicator && checker.getSymbolAtLocation(s.name)?.escapedName === ts.InternalSymbolName.Global))) continue;
+    const name = s.name;
     const target = ts.isStringLiteral(name) ? "module " + name.getText() : "the global scope";
-    throw new MacroContractError(`A build-only .tmacro cannot augment ${target}. Move application-wide declarations into an application .d.ts file.`,
-      name.getStart(), name.getWidth(), effects.map(s => ({ start: s.getStart(), end: s.end })));
+    effects.push({start:s.getStart(), end:s.end, projectedStart:name.getStart(), length:name.getWidth(),
+      message:`A build-only .tmacro cannot augment ${target}. Move application-wide declarations into an application .d.ts file.`});
   }
+  const refs = [["path", file.referencedFiles], ["types", file.typeReferenceDirectives], ["lib", file.libReferenceDirectives]] as const;
+  if (refs.some(([, targets]) => targets.length)) {
+    const comments = ts.getLeadingCommentRanges(file.text, 0) ?? [];
+    for (const [kind, targets] of refs) for (const ref of targets) {
+      // FileReference points at the attribute value, not the enclosing directive.
+      // Erasing that value alone would leave a different, still-active reference.
+      const comment = comments.find(c => c.kind === ts.SyntaxKind.SingleLineCommentTrivia && c.pos <= ref.pos && ref.end <= c.end);
+      const empty = ref.pos === ref.end;
+      effects.push({start:comment?.pos ?? 0, end:comment?.end ?? (file.statements[0] ?? file.endOfFileToken).getStart(),
+        projectedStart:empty ? ref.pos-1 : ref.pos, length:empty ? 2 : ref.end-ref.pos,
+        message:`A build-only .tmacro cannot add a triple-slash ${kind} reference to the application. Use a module import or configure the dependency in the application project.`});
+    }
+  }
+  if (!effects.length) return;
+  effects.sort((a,b) => a.start-b.start || a.projectedStart-b.projectedStart);
+  const first = effects[0]!;
+  throw new MacroContractError(first.message, first.projectedStart, first.length, effects);
+}
+
+function surface(file: ts.SourceFile, checker: Checker, meta?: ts.SourceFile, program?: Program, syntax?: readonly Diagnostic[]): MacroShim {
+  checkFileLocal(file, checker);
   const bindings = new ContractBindings(file, checker, meta, program);
   const typeParams: Record<string, readonly string[]> = Object.create(null);
   const parameters: Record<string, readonly MacroParameter[]> = Object.create(null);

@@ -127,7 +127,11 @@ export function analyzeStaging(filename: string, map: SourceMap, file: ast.Sourc
   function sourceLocation(n: ast.Node, message: string): DefinitionLocation | undefined {
     const start = map.fromGenerated(n.getStart());
     if (!start) return;
-    return { file: filename, start: start.start, length: n.end - n.getStart(), message };
+    // A computed owner name can contain projected holes. Its generated width
+    // includes helper text; locate both authored boundaries independently.
+    const last = n.end > n.getStart() && map.fromGenerated(n.end - 1);
+    const length = last && last.start >= start.start ? last.start - start.start + 1 : 0;
+    return { file: filename, start: start.start, length, message };
   }
   function report(n: ast.Node, code: DefinitionDiagnostic["code"], message: string, cause?: ast.Node) {
     const location = sourceLocation(n, message);
@@ -136,10 +140,24 @@ export function analyzeStaging(filename: string, map: SourceMap, file: ast.Sourc
     diagnostics.push({ ...location, code, related: related ? [related] : [] });
   }
   function receiverOwner(n: ast.Node) {
-    let p = n.parent;
-    while (p && !ast.isSourceFile(p)) {
-      if (ast.isFunctionLike(p) && !ast.isArrowFunction(p) || ast.isClassLikeDeclaration(p)) return p;
-      p = p.parent;
+    let current = n;
+    while (current.parent && !ast.isSourceFile(current)) {
+      const parent = current.parent;
+      // A member's key is evaluated while constructing the object/class, not
+      // by calling its method or initializing a field on an instance. Only
+      // bypass these owners on the *name* edge; defaults and bodies keep them.
+      if (nameOf(parent) === current && (ast.isFunctionLike(parent) || ast.isClassElement(parent))) {
+        current = ast.isClassLikeDeclaration(parent.parent) ? parent.parent : parent;
+        continue;
+      }
+      // Likewise, 'extends expr' runs in the surrounding lexical context.
+      if (ast.isClassLikeDeclaration(parent) && ast.isHeritageClause(current) &&
+          current.token === ast.SyntaxKind.ExtendsKeyword) {
+        current = parent;
+        continue;
+      }
+      if (ast.isFunctionLike(parent) && !ast.isArrowFunction(parent) || ast.isClassLikeDeclaration(parent)) return parent;
+      current = parent;
     }
   }
   function lexicalSymbol(n: ast.Identifier) {

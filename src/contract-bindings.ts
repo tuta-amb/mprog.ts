@@ -3,12 +3,15 @@ import { SymbolFlags, type Checker, type Program, type Symbol as TSSymbol } from
 import { META_SPECIFIER } from "./ambient.ts";
 
 /** Offsets refer to the *projected* definition, not the generated caller view. */
+export interface ContractIssue { readonly projectedStart: number; readonly length: number; readonly message: string }
+export interface ProjectEffect extends ContractIssue { readonly start: number; readonly end: number }
 export class MacroContractError extends Error {
   readonly projectedStart: number;
   readonly length: number;
-  /** These declarations must not enter the editor program, even via its private view. */
-  readonly projectEffects: readonly { start: number; end: number }[];
-  constructor(message: string, start: number, length: number, projectEffects: readonly { start: number; end: number }[] = []) {
+  /** These declarations or directives must not reach even the private editor view. */
+  readonly projectEffects: readonly ProjectEffect[];
+  get issues(): readonly ContractIssue[] { return this.projectEffects.length ? this.projectEffects : [this]; }
+  constructor(message: string, start: number, length: number, projectEffects: readonly ProjectEffect[] = []) {
     super(message);
     this.name = "MacroContractError";
     this.projectedStart = start;
@@ -37,6 +40,15 @@ function resolved(checker: Checker, symbol: TSSymbol | undefined) {
 }
 function rootName(name: ts.EntityName): ts.Identifier {
   return ts.isIdentifier(name) ? name : rootName(name.left);
+}
+/** Native roles distinguish a type reference (including a qualified one) from
+ * typeof, a computed key, or another value use of the exact same merged symbol. */
+function typeSide(name: ts.Identifier): boolean {
+  const owner = name.parent;
+  if ((ts.isTypeAliasDeclaration(owner) || ts.isInterfaceDeclaration(owner)) && owner.name === name) return true;
+  let use: ts.Node = name;
+  while (ts.isPropertyAccessOrQualifiedName(use.parent)) use = use.parent;
+  return ts.isPartOfTypeNode(use);
 }
 function typeDeclarationText(s: ts.Statement, types: ReadonlySet<LocalType>): string | undefined {
   if ((ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)) && types.has(s))
@@ -145,6 +157,8 @@ export class ContractBindings {
         if (target) {
           if (this.canonical?.has(target.id)) buildOnly();
           for (const handle of target.declarations) {
+            if ((handle.kind === ts.SyntaxKind.FunctionDeclaration || handle.kind === ts.SyntaxKind.VariableDeclaration) &&
+                (target.flags & (SymbolFlags.Type | SymbolFlags.Namespace)) && typeSide(node)) continue;
             // Members and type parameters need no copying: the owning type
             // declaration (or public generic list) already carries them.
             if (handle.kind !== ts.SyntaxKind.TypeAliasDeclaration && handle.kind !== ts.SyntaxKind.InterfaceDeclaration &&

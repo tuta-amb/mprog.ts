@@ -223,3 +223,75 @@ test("an any-typed receiver does not erase the lexical identity of its private m
   definitions.checkMacroDefinition(file, imports + 'export function m():Code<number>{return quote { ' +
     'new class {#x=1; f(){return (this as any).#x as number;} }().f() };}');
 });
+
+function expectsReceiver(source: string, use: number, spelling: string, owner: string) {
+  assert.throws(() => definitions.checkMacroDefinition(file, source), (error: unknown) => {
+    assert.ok(error instanceof definitions.MacroDefinitionError);
+    const d = error.diagnostics.find(d => d.code === "MP_STAGE" && d.start === use);
+    assert.ok(d, error.message);
+    assert.equal(d.length, spelling.length);
+    assert.deepEqual(d.related.map(r => source.slice(r.start, r.start + r.length)), [owner]);
+    return true;
+  });
+}
+
+test("a computed object's method, getter and setter names use the surrounding receiver, not the method", () => {
+  const build = (template: string) => imports + 'class B { k="x"; outer():Code<object>{ return quote { ' +
+    template + ' }; } } export function m():Code<object>{return new B().outer();}';
+  for (const member of ["[KEY](){}", "get [KEY](){return 1}", "set [KEY](v:number){}"]) {
+    const bad = build("({"+member.replace("KEY", "this.k")+"})");
+    expectsReceiver(bad, bad.indexOf("this.k"), "this", "outer");
+    definitions.checkMacroDefinition(file, build("({"+member.replace("KEY", "~{this.k}")+"})"));
+  }
+});
+
+test("implicit arguments in a computed name belong to the outer function unless the key creates its own function", () => {
+  for (const template of ["({ [KEY](){} })", "class C { get [KEY](){return 1;} }"]) {
+    const build = (key: string) => imports + 'export function m():Code<object>{return quote { '+template.replace("KEY", key)+' };}';
+    const bad = build("(() => arguments.length)()");
+    expectsReceiver(bad, bad.indexOf("arguments"), "arguments", "m");
+    definitions.checkMacroDefinition(file, build("~{arguments.length}"));
+    definitions.checkMacroDefinition(file, build("(function local(){return arguments.length;})()"));
+  }
+});
+
+test("heritage expressions evaluate before entering the class receiver", () => {
+  const build = (base: string) => imports + 'class B {flag=true; Base=class {}; outer():Code<object>{ ' +
+    'return quote { class M extends '+base+' {} }; } } export function m():Code<object>{return new B().outer();}';
+  const bad = build("this.Base");
+  expectsReceiver(bad, bad.indexOf("this.Base"), "this", "outer");
+  definitions.checkMacroDefinition(file, build("(~{this.flag} ? class {} : class {})"));
+});
+
+test("computed-name handling leaves ordinary member bodies, defaults and field initializers with their own receiver", () => {
+  const build = (body: string) => imports + 'export function m():Code<object>{return quote { '+body+' };}';
+  const method = build("({method(x=~{arguments.length}){return x;}})");
+  expectsReceiver(method, method.indexOf("arguments"), "arguments", "method");
+  const field = build("class C { k=1; value=~{this.k}; }");
+  expectsReceiver(field, field.indexOf("this.k"), "this", "C");
+  definitions.checkMacroDefinition(file, build('({method(x=arguments.length){return x+arguments.length;}})'));
+  definitions.checkMacroDefinition(file, build("class C { k=1; value=this.k; }"));
+});
+
+test("an unresolved reference does not mask independent source, contract or stage diagnostics", () => {
+  for (const [directive, code] of [['path="./missing-file.d.ts"', "TS6053"], ['types="missing-ambient-package"', "TS2688"]]) {
+    const source = '/// <reference ' + directive + ' />\n' + imports +
+      'export function m(n:number): Code<number> {return quote { n + ({x:1}).typo };}';
+    assert.throws(() => definitions.checkMacroDefinition(file, source), (error: unknown) => {
+      assert.ok(error instanceof definitions.MacroDefinitionError);
+      assert.ok(error.diagnostics.some(d => d.code === code), error.message);
+      const target = directive!.split('"')[1]!;
+      assert.ok(error.diagnostics.some(d => d.code === "MP_CONTRACT" &&
+        source.slice(d.start, d.start + d.length) === target), error.message);
+      assert.ok(error.diagnostics.some(d => d.code === "MP_STAGE" && d.start === source.lastIndexOf("n +")), error.message);
+      assert.ok(error.diagnostics.some(d => d.code === "TS2339" && d.start === source.indexOf("typo")), error.message);
+      return true;
+    });
+  }
+});
+
+test("receiver diagnostics in a computed method relate its authored key, not the length of projected helpers", () => {
+  const source = imports + 'export function m(key:string):Code<object>{return quote { ' +
+    '({[~{key}](v=~{arguments.length}){return v;}}) };}';
+  expectsReceiver(source, source.indexOf("arguments"), "arguments", "[~{key}]");
+});
