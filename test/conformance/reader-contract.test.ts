@@ -115,6 +115,62 @@ for (const [label, source] of [
   });
 }
 
+test("G01: quote followed by a line terminator keeps native ASI and the executed block", () => {
+  const terminators = ["\n", "\r", "\r\n", "\u2028", "\u2029"];
+  const gaps = [...terminators, ...terminators.map((line) => `/*${line}*/`), "// comment\n"];
+  const source = [
+    "const quote = 0, statements = 0;",
+    "function run() {}",
+    ...gaps.flatMap((gap) => [`quote${gap}{ run(); }`, `quote${gap}statements${gap}{ run(); }`]),
+  ].join("\n");
+  const expected = nativeTree(source);
+  const p = projectMacro(source);
+  assert.deepEqual(
+    p.quotes.map((q) => q.start),
+    [],
+  );
+  assert.deepEqual(p.diagnostics, []);
+  assert.equal(authoredSlice(p, 0, source.length), source);
+  assert.deepEqual(nativeTree(lowerMacro(source)), expected);
+});
+
+test("G01: a break on either side of statements leaves invalid syntax to native TypeScript", () => {
+  for (const source of ["quote\nstatements { run(); }", "quote statements/*\n*/{ run(); }"]) {
+    const file = "/cases/ordinary.ts";
+    using api = new API();
+    using snapshot = api.createSnapshot({
+      fileSystem: createFileSystemWithLib([[file, source]]),
+      createPrograms: [{ rootFiles: [file], compilerOptions: strict }],
+    });
+    const native = firstProject(snapshot).program.getSyntacticDiagnostics();
+    assert.notEqual(native.length, 0);
+    const p = projectMacro(source);
+    assert.deepEqual(p.quotes, []);
+    assert.deepEqual(
+      p.diagnostics,
+      native.map((d) => ({
+        start: d.pos,
+        length: d.end - d.pos,
+        message: `TS${d.code}: ${d.text}`,
+      })),
+    );
+    assert.throws(() => lowerMacro(source), SyntaxError);
+  }
+});
+
+test("G01: same-line comments are allowed in either opener; their bodies may span lines", () => {
+  const source =
+    "const q = quote /* expr */ {\n1\n};" +
+    "const s = quote /* one */ statements /* two */ {\nrun();\n};";
+  const p = projectMacro(source);
+  assert.deepEqual(p.diagnostics, []);
+  assert.deepEqual(
+    p.quotes.map((q) => q.kind),
+    ["expr", "stmt"],
+  );
+  nativeTree(lowerMacro(source));
+});
+
 test("G01: ordinary declarations on both sides of a genuine quote keep native trees and ranges", () => {
   const before = "const r = /[}~{]/u; /* 🌱 */\r\n";
   const active = "export const code = () => quote { ({ result: 42 }) };";
@@ -464,7 +520,7 @@ for (const [label, prelude, fn] of invalidBoundary) {
   });
 }
 
-test("G01/G02: the real CLI emits runnable code for both expression forms and a forced statement", (t) => {
+test("G01/G02: the real CLI preserves ASI while compiling expression and statement quotes", (t) => {
   const root = mkdtempSync(join(tmpdir(), "mprog-reader-contract-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -475,6 +531,10 @@ test("G01/G02: the real CLI emits runnable code for both expression forms and a 
     join(root, "reader.tmacro"),
     [
       namespace,
+      "const quote = 0; let blocksRun = 0;",
+      "quote /*",
+      "*/ { blocksRun++; }",
+      "export function observed(): Meta.Quote<number> { return quote /* same line */ { ~{blocksRun} }; }",
       "export function plain(n: number): Meta.Quote<number> { return quote { Math.abs(~{n}) }; }",
       "export function semi(n: number): Meta.Quote<number> { return quote { Math.abs(~{n}); /* trailing */ }; }",
       "export function statement(): Meta.Quote<number> {",
@@ -489,8 +549,8 @@ test("G01/G02: the real CLI emits runnable code for both expression forms and a 
   writeFileSync(
     join(root, "main.ts"),
     [
-      'import {plain,semi,statement} from "./reader.tmacro" with {type:"macro"};',
-      "console.log(JSON.stringify([plain(-7),semi(-7),statement()]));",
+      'import {plain,semi,statement,observed} from "./reader.tmacro" with {type:"macro"};',
+      "console.log(JSON.stringify([plain(-7),semi(-7),statement(),observed()]));",
     ].join("\n"),
   );
   const run = (...args: string[]) =>
@@ -501,5 +561,5 @@ test("G01/G02: the real CLI emits runnable code for both expression forms and a 
   assert.doesNotMatch(js, /mprog\.ts\/meta|reader\.tmacro/);
   const app = run(join(root, "result/main.js"));
   assert.equal(app.status, 0, app.error?.message ?? app.stderr);
-  assert.deepEqual(JSON.parse(app.stdout), [7, 7, 42]);
+  assert.deepEqual(JSON.parse(app.stdout), [7, 7, 42, 1]);
 });

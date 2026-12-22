@@ -460,11 +460,19 @@ export function readMacro(source: string) {
         const open = scanner.lookAhead(() => {
           let next = scanner.scan();
           let explicit = false;
-          if (quote && next === K.Identifier && scanner.getTokenText() === "statements") {
+          // A newline, even inside a comment, belongs to native TS/ASI.
+          if (
+            quote &&
+            next === K.Identifier &&
+            !scanner.hasPrecedingLineBreak() &&
+            scanner.getTokenText() === "statements"
+          ) {
             explicit = true;
             next = scanner.scan();
           }
-          return next === K.OpenBraceToken ? { at: scanner.getTokenEnd(), explicit } : undefined;
+          return next === K.OpenBraceToken && !scanner.hasPrecedingLineBreak()
+            ? { at: scanner.getTokenEnd(), explicit }
+            : undefined;
         });
         if (open && quote && factsAt(tok).ordinaryName.has(tok)) {
           observed.ordinary.add(tok);
