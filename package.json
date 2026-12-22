@@ -37,7 +37,8 @@
     "README.md",
     "docs/SPEC.md",
     "docs/design/architecture.md",
-    "docs/design/quality-gates.md"
+    "docs/design/quality-gates.md",
+    "docs/design/spec-audit.md"
   ],
   "typescript": {
     "contentMapper": {

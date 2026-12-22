@@ -93,6 +93,33 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     await readFile(join(root, "LICENSE")),
   );
 
+  // Check inline links against the installed package, not files from the checkout.
+  // A synthetic base resolves relative URL paths without making network requests.
+  const packageUrl = new URL("https://tarball.invalid/package/");
+  for (const doc of names) {
+    if (!doc.endsWith(".md")) {
+      continue;
+    }
+    const markdown = await readFile(join(installed, doc), "utf8");
+    const base = new URL(doc, packageUrl);
+    for (const [, href] of markdown.matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/gu)) {
+      const target = new URL(href, base);
+      if (target.origin !== base.origin) {
+        continue;
+      }
+      assert.ok(
+        target.pathname.startsWith(packageUrl.pathname),
+        `${doc}: ${href} leaves the package`,
+      );
+      const path = decodeURIComponent(target.pathname.slice(packageUrl.pathname.length));
+      const directory = path && !path.endsWith("/") ? `${path}/` : path;
+      assert.ok(
+        names.has(path) || [...names].some((file) => file.startsWith(directory)),
+        `${doc}: ${href} points to missing package path ${path}`,
+      );
+    }
+  }
+
   await writeFile(
     join(consumer, "main.ts"),
     [
