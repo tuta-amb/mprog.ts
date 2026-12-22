@@ -7,6 +7,7 @@ import { generatedOwners } from "./generated-owners.ts";
 import type { GlobalMeaning } from "./global-binding.ts";
 import { receiverOwner } from "./lexical-owner.ts";
 import type { Projection } from "./projection.ts";
+import type { BindingEdit } from "./runtime.ts";
 import { witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -16,14 +17,6 @@ export interface MappedSpan {
   stage: number;
 }
 type Range = { start: number; end: number };
-type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & {
-  id: string;
-  name: string;
-  role: Role;
-  meaning?: GlobalMeaning;
-  fixedKey?: boolean;
-};
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -226,7 +219,7 @@ export function analyzeStaging(
   const witness = witnessScopes(file, c, map, projection.relocated);
   const owners = generatedOwners(filename, source, file, c, map, projection);
   const edits: Rewrite[] = [];
-  const annotations: Annotation[] = [];
+  const annotations: BindingEdit[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
   const scopes = new Map<string, Range & { pinned?: string }>();
   const canonicalModule = c.getSymbolOfSourceFile(metaFile.fileName);
@@ -474,16 +467,16 @@ export function analyzeStaging(
           const declaration = name.getStart() === n.getStart();
           const id = "b" + bound.start;
           const bindShorthand =
-            declaration &&
             ast.isBindingElement(p) &&
+            p.name === n &&
             !p.propertyName &&
             !p.dotDotDotToken &&
             ast.isObjectBindingPattern(p.parent);
-          let role: Role;
-          if (declaration) {
-            role = bindShorthand ? "bindShorthand" : "declare";
-          } else {
-            role = shorthand ? "shorthand" : "ref";
+          let key: BindingEdit["key"];
+          if (bindShorthand) {
+            key = "binding";
+          } else if (shorthand) {
+            key = "object";
           }
           const pinned = ast.isParameterPropertyDeclaration(decl, decl.parent);
           annotations.push({
@@ -491,7 +484,8 @@ export function analyzeStaging(
             end: originalEnd,
             name: n.text,
             id,
-            role,
+            role: declaration ? "declare" : "ref",
+            key,
             fixedKey: (declaration && pinned) || undefined,
           });
           const scope = bindingScope(decl);

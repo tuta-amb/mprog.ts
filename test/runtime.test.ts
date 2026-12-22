@@ -122,7 +122,7 @@ test("resolved binding IDs preserve input and object shorthand keys under shadow
     chunks: [
       [
         { id: "A", name: "temp", start: decl, end: decl + 4, role: "declare" },
-        { id: "A", name: "temp", start: key, end: key + 4, role: "shorthand" },
+        { id: "A", name: "temp", start: key, end: key + 4, role: "ref", key: "object" },
       ],
       [],
     ],

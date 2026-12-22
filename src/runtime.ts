@@ -26,7 +26,9 @@ export interface BindingEdit {
   readonly meaning?: GlobalMeaning;
   /** TS parameter properties are simultaneously local bindings and observable keys. */
   readonly fixedKey?: boolean;
-  readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
+  readonly role: "declare" | "ref" | "global";
+  /** A shorthand key belongs to this syntax occurrence, not to its symbol. */
+  readonly key?: "object" | "binding";
 }
 export interface QuoteMeta {
   readonly owners?: QuoteOwners;
@@ -241,7 +243,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         ) {
           throw new Error("Invalid or overlapping binding span in quote metadata");
         }
-        if (e.role === "declare" || e.role === "bindShorthand") {
+        if (e.role === "declare") {
           let binding = own.get(e.id);
           if (!binding) {
             binding = { hint: e.name, dynamic: false, fresh: true, fixedKey: e.fixedKey, id: e.id };
@@ -334,16 +336,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (!b) {
             throw new Error(`Binding '${edit.name}' escaped its lexical scope`);
           }
-          if (edit.role === "shorthand" || edit.role === "bindShorthand") {
+          if (edit.key) {
             // Colon-form __proto__ is a prototype setter in an object literal;
             // shorthand is always an own data property, even for this key.
             const key =
-              edit.role === "shorthand" && edit.name === "__proto__"
+              edit.key === "object" && edit.name === "__proto__"
                 ? '["__proto__"]'
                 : s.slice(edit.start, edit.end);
             parts.push(key, ": ");
           }
-          atom(b, edit.role === "declare" || edit.role === "bindShorthand");
+          atom(b, edit.role === "declare");
         }
         pos = edit.end;
       }
