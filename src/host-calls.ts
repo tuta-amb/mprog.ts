@@ -1,0 +1,224 @@
+/** Compile native builder call sites, not JS call graphs. A signature describes
+ * the instantiation; the value must independently name the registered export. */
+import * as ts from "typescript/ast";
+import {
+  type Checker,
+  isErrorType,
+  isLiteralType,
+  type Signature,
+  SignatureKind,
+  SymbolFlags,
+  type Type,
+  TypeFlags,
+} from "typescript/sync";
+import { reflect } from "./compiler-reflect.ts";
+import type { ReflectedType } from "./compiler-types.ts";
+import type { DefinitionDiagnostic } from "./definition-diagnostic.ts";
+import type { HostProject, HostSource } from "./host-project.ts";
+import type { Rewrite, SourceMap } from "./staging.ts";
+
+export interface BuilderId {
+  readonly file: string;
+  readonly name: string;
+}
+export type HostSlot =
+  { readonly outer: BuilderId; readonly index: number } | { readonly closed: () => ReflectedType };
+export interface HostCall {
+  readonly target: BuilderId;
+  readonly slots: readonly HostSlot[];
+  readonly location: string;
+}
+
+function exported(project: HostProject, declaration: ts.Node | undefined) {
+  if (
+    !declaration ||
+    !ts.isFunctionDeclaration(declaration) ||
+    !declaration.name ||
+    !declaration.body ||
+    !ts.isSourceFile(declaration.parent) ||
+    !declaration.getModifiers()?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+  ) {
+    return;
+  }
+  const u = project.sourceOf(declaration.getSourceFile());
+  if (u) {
+    return { declaration, id: { file: u.key, name: declaration.name.text } };
+  }
+}
+function literalOrIntrinsic(t: Type) {
+  return (
+    isLiteralType(t) ||
+    !!(
+      t.flags &
+      (TypeFlags.String |
+        TypeFlags.Number |
+        TypeFlags.Boolean |
+        TypeFlags.BigInt |
+        TypeFlags.ESSymbol |
+        TypeFlags.Void |
+        TypeFlags.Null |
+        TypeFlags.Undefined |
+        TypeFlags.Never |
+        TypeFlags.Unknown |
+        TypeFlags.Any)
+    )
+  );
+}
+
+// Explicit type syntax with only module/lib origins (or declarations inside
+// the node itself) does not depend on the current generic invocation. The
+// native slot above, not this syntax or structural assignability, supplies T.
+function explicitlyClosed(c: Checker, node: ts.TypeNode) {
+  let closed = true;
+  const visit = (n: ts.Node): void => {
+    if (!closed) {
+      return;
+    }
+    if (ts.isThisTypeNode(n) || ts.isPrivateIdentifier(n)) {
+      closed = false;
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      const own = c.getSymbolAtLocation(n);
+      const target = own && (own.flags & SymbolFlags.Alias ? c.getAliasedSymbol(own) : own);
+      if (!target) {
+        closed = false;
+        return;
+      }
+      for (const handle of target.declarations) {
+        const d = handle.resolve();
+        if (!d) {
+          closed = false;
+          return;
+        }
+        if (
+          d.getSourceFile() === node.getSourceFile() &&
+          d.getStart() >= node.getStart() &&
+          d.end <= node.end
+        ) {
+          continue;
+        }
+        for (let p = d.parent; p && !ts.isSourceFile(p); p = p.parent) {
+          if (ts.isFunctionLike(p)) {
+            closed = false;
+            return;
+          }
+        }
+      }
+    }
+    n.forEachChild(visit);
+  };
+  visit(node);
+  return closed;
+}
+
+export function hostCalls(
+  project: HostProject,
+  unit: HostSource,
+  file: ts.SourceFile,
+  map: SourceMap,
+  runtimeName: string,
+) {
+  const c = project.checker;
+  const calls: HostCall[] = [];
+  const edits: Rewrite[] = [];
+  const diagnostics: DefinitionDiagnostic[] = [];
+  function target(expr: ts.Expression) {
+    if (!ts.isIdentifier(expr)) {
+      return;
+    }
+    const symbol = c.getSymbolAtLocation(expr);
+    const actual =
+      symbol && (symbol.flags & SymbolFlags.Alias ? c.getAliasedSymbol(symbol) : symbol);
+    return actual?.declarations.length === 1
+      ? exported(project, actual.declarations[0].resolve())
+      : undefined;
+  }
+  function plan(
+    n: ts.CallExpression | ts.ExpressionWithTypeArguments,
+    sig: Signature | undefined,
+    span: ts.Node,
+  ) {
+    const macro = target(n.expression);
+    if (!macro) {
+      return;
+    }
+    const from = map.fromGenerated(span.getStart());
+    const to = map.fromGenerated(span.end - 1);
+    if (from?.stage !== 0 || !to) {
+      return;
+    }
+    const report = (message: string) =>
+      diagnostics.push({
+        file: unit.key,
+        start: from.start,
+        length: to.start - from.start + 1,
+        code: "MP_INTRINSIC",
+        message,
+        related: [],
+      });
+    if (!sig || sig.declaration?.resolve() !== macro.declaration) {
+      report(
+        "This macro requires a direct call or a native-certified specialization of its actual declaration.",
+      );
+      return;
+    }
+    const params = macro.declaration.typeParameters ?? [];
+    const actual = c.getTypeArgumentsForResolvedSignature(sig);
+    if (actual.length !== params.length || actual.some(isErrorType)) {
+      report("No complete native type argument evidence for this builder call.");
+      return;
+    }
+    const slots: HostSlot[] = [];
+    for (const [i, t] of actual.entries()) {
+      const d = t.getSymbol()?.declarations[0]?.resolve();
+      if (t.flags & TypeFlags.TypeParameter && d && ts.isTypeParameterDeclaration(d)) {
+        const outer = exported(project, d.parent);
+        const index = outer?.declaration.typeParameters?.indexOf(d) ?? -1;
+        if (!outer || index < 0) {
+          report(
+            "A builder slot cannot borrow an ordinary helper's generic type parameter; pass an explicit Type witness to the helper instead.",
+          );
+          return;
+        }
+        slots.push({ outer: outer.id, index });
+      } else {
+        const source = n.typeArguments?.[i];
+        if (!literalOrIntrinsic(t) && !(source && explicitlyClosed(c, source))) {
+          report(
+            "This builder type argument needs an unsupported generic substitution. Forward a parameter directly, supply an independently closed type, or pass a Type witness to an ordinary helper.",
+          );
+          return;
+        }
+        slots.push({ closed: () => reflect(c, t, source ?? n) });
+      }
+    }
+    const lines = unit.source.slice(0, from.start).split(/\r\n|[\r\n\u2028\u2029]/u);
+    const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
+    const idx = calls.push({ target: macro.id, slots, location }) - 1;
+    edits.push({ start: from.start, end: to.start + 1, text: `${runtimeName}.bind(${idx})` });
+  }
+  function visit(n: ts.Node) {
+    if (n.getStart() >= unit.projection.implementationEnd) {
+      return;
+    }
+    if (
+      ts.isCallExpression(n) &&
+      map.fromGenerated(n.getStart())?.stage === 0 &&
+      target(n.expression)
+    ) {
+      plan(n, c.getResolvedSignature(n), n.expression);
+    } else if (
+      ts.isExpressionWithTypeArguments(n) &&
+      !ts.isHeritageClause(n.parent) &&
+      map.fromGenerated(n.getStart())?.stage === 0 &&
+      target(n.expression)
+    ) {
+      const sigs = c.getSignaturesOfType(c.getTypeAtLocation(n), SignatureKind.Call);
+      plan(n, sigs.length === 1 ? sigs[0] : undefined, n);
+    }
+    n.forEachChild(visit);
+  }
+  visit(file);
+  return { calls, edits, diagnostics };
+}

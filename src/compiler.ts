@@ -46,7 +46,7 @@ function key(input: string) {
     p.startsWith("../") ||
     p.includes("\0")
   ) {
-    throw new Error("Expected a project-relative file path: " + input);
+    throw new Error(`Expected a project-relative file path: ${input}`);
   }
   return p;
 }
@@ -215,7 +215,7 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
         plan.annotations.push({
           start: d.name.end,
           end: d.name.end,
-          text: ": " + c.typeToString(returnType, n, TypeFormatFlags.NoTruncation),
+          text: `: ${c.typeToString(returnType, n, TypeFormatFlags.NoTruncation)}`,
         });
       }
     }
@@ -250,23 +250,30 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   for (const [path, text] of inputs) {
     const map = path.endsWith(".tmacro") ? definitions : sources;
     if (map.has(path)) {
-      throw new Error("Duplicate project path: " + path);
+      throw new Error(`Duplicate project path: ${path}`);
     }
     map.set(path, text);
   }
   if (!sources.has(entry)) {
-    throw new Error("Missing TypeScript entry: " + entry);
+    throw new Error(`Missing TypeScript entry: ${entry}`);
   }
   for (const f of definitions.keys()) {
     if (sources.has(shimPath(f))) {
-      throw new Error("Macro declaration shim collides with project input: " + shimPath(f));
+      throw new Error(`Macro declaration shim collides with project input: ${shimPath(f)}`);
     }
   }
   const modules = new Map<string, PreparedMacroModule>();
+  using registry = options.prepareModule
+    ? undefined
+    : (await import("./macro-module.ts")).createMacroRegistry(definitions);
   const prepare =
     options.prepareModule ??
-    (async (file: string, text: string) =>
-      (await import("./macro-module.ts")).prepareMacroModule(file, text));
+    ((file: string) => {
+      if (!registry) {
+        throw new Error("Missing default macro registry");
+      }
+      return registry.prepare(file);
+    });
   using api = new API();
   const ledger = new CaptureLedger();
   const revised = new Set<string>();
@@ -298,7 +305,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   function apply(file: string, changes: readonly CaptureEdit[]) {
     const source = sources.get(file);
     if (source === undefined) {
-      throw new Error("Missing project source: " + file);
+      throw new Error(`Missing project source: ${file}`);
     }
     const text = edited(source, changes);
     ledger.apply(file, changes);
@@ -363,7 +370,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             if (e instanceof MacroDefinitionError) {
               throw e;
             }
-            throw new Error(k + ": " + (e instanceof Error ? e.message : String(e)), { cause: e });
+            throw new Error(`${k}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
           }
           prepared = true;
         }
@@ -453,7 +460,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         ready.module.typeParams[imp.name].forEach((name, i) => {
           const t = targs[i];
           if (!t) {
-            throw new Error("Unable to resolve macro type parameter " + name);
+            throw new Error(`Unable to resolve macro type parameter ${name}`);
           }
           types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText());
         });

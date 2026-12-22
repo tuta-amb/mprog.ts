@@ -1,0 +1,111 @@
+/** Native builder view. TS resolves the very same .tmacro specifiers as the
+ * caller project; here each declaration edge exposes the definition signature
+ * (a Quote result), not the application's erased signature. Nothing executes. */
+import { posix } from "node:path";
+import * as ts from "typescript/ast";
+import { API, ModuleKind, ModuleResolutionKind } from "typescript/sync";
+import { loadMetaDeclarations } from "./ambient.ts";
+import { firstProject, requireSourceFile } from "./native-project.ts";
+import { createProjectFileSystem } from "./project-filesystem.ts";
+import { type Projection, projectMacro } from "./projection.ts";
+
+const ROOT = "/__macro/source";
+const PKG = "/__macro/node_modules/mprog.ts";
+const META = `${PKG}/meta.d.ts`;
+export interface HostSource {
+  readonly key: string;
+  readonly source: string;
+  readonly projection: Projection;
+  readonly path: string;
+  readonly bridge: string;
+}
+export function hostSources(definitions: ReadonlyMap<string, string>) {
+  return new Map(
+    [...definitions].map(([key, source]) => {
+      const path = posix.join(ROOT, `${key}.ts`);
+      const bridge = posix.join(ROOT, key.replace(/\.tmacro$/u, ".d.tmacro.ts"));
+      return [key, { key, source, path, bridge, projection: projectMacro(source) }] as const;
+    }),
+  );
+}
+export function openHostProject(sources: ReadonlyMap<string, HostSource>, entry: string) {
+  const root = sources.get(entry);
+  if (!root) {
+    throw new Error(`Unknown macro module: ${entry}`);
+  }
+  const metaSource = loadMetaDeclarations();
+  const entries: [string, string][] = [
+    [META, metaSource],
+    [
+      `${PKG}/package.json`,
+      JSON.stringify({
+        name: "mprog.ts",
+        type: "module",
+        exports: { "./meta": { types: "./meta.d.ts" } },
+      }),
+    ],
+  ];
+  for (const u of sources.values()) {
+    entries.push(
+      [u.path, u.projection.text],
+      [u.bridge, `export * from ${JSON.stringify(`./${posix.basename(u.path)}`)};`],
+    );
+  }
+  using lifetime = new DisposableStack();
+  const api = lifetime.use(new API());
+  const snap = lifetime.use(
+    api.createSnapshot({
+      fileSystem: createProjectFileSystem(entries),
+      createPrograms: [
+        {
+          rootFiles: [root.path, META],
+          compilerOptions: {
+            strict: true,
+            types: [],
+            target: ts.ScriptTarget.ES2022,
+            module: ModuleKind.ESNext,
+            moduleResolution: ModuleResolutionKind.Bundler,
+            noEmit: true,
+            allowArbitraryExtensions: true,
+            allowImportingTsExtensions: true,
+          },
+        },
+      ],
+    }),
+  );
+  const { program, checker } = firstProject(snap);
+  const native = new Map<string, HostSource>();
+  const bridges = new Map<string, HostSource>();
+  const reachable: HostSource[] = [];
+  for (const u of sources.values()) {
+    const f = program.getSourceFile(u.path);
+    if (f) {
+      native.set(f.fileName, u);
+      reachable.push(u);
+    }
+    const edge = program.getSourceFile(u.bridge);
+    if (edge) {
+      bridges.set(edge.fileName, u);
+    }
+  }
+  const meta = requireSourceFile(program, META);
+  const owned = lifetime.move();
+  return {
+    root,
+    program,
+    checker,
+    meta,
+    metaSource,
+    reachable,
+    sourceOf: (file: ts.SourceFile) => native.get(file.fileName),
+    imported: (specifier: ts.StringLiteral) => {
+      const file = checker
+        .getSymbolAtLocation(specifier)
+        ?.declarations[0]?.resolve()
+        ?.getSourceFile();
+      return file && (bridges.get(file.fileName) ?? native.get(file.fileName));
+    },
+    [Symbol.dispose]: () => owned.dispose(),
+  };
+}
+export type HostProject = ReturnType<typeof openHostProject>;

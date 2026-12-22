@@ -140,7 +140,7 @@ function primitive(value: unknown): string {
       }
       return value < 0 ? `(${value})` : String(value);
     case "bigint":
-      return value < 0n ? `(${value}n)` : value + "n";
+      return value < 0n ? `(${value}n)` : `${value}n`;
     case "boolean":
       return String(value);
     case "undefined":
@@ -165,6 +165,7 @@ export interface RuntimeOptions {
 export function createRuntime(options: RuntimeOptions = {}) {
   const reserved = new Set(options.reservedNames);
   const shadowed = new Set(options.shadowedGlobals);
+  let preservesGlobal = options.preservesGlobal;
   const reflection = createReflectionFrame(options.typeArgs);
   function quote(
     kind: "expr",
@@ -459,6 +460,22 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     return storeTree({ kind, parts, bound, free: new Set([...refs].filter((b) => !bound.has(b))) });
   }
+  // A child exports only its genuine result, never its frame or a saved
+  // alias to the original type-hole-bearing quote. Keep lexical stamps and
+  // original hole locations unchanged while transferring live type evidence.
+  function promote(value: unknown): Quote {
+    const tree = object(value) ? trees.get(value) : undefined;
+    if (tree?.kind !== "expr") {
+      throw new Error("A macro builder must return an authentic expression quote");
+    }
+    if (!tree.parts.some((p) => typeof p !== "string" && "type" in p)) {
+      return value as Quote;
+    }
+    const parts = tree.parts.map((p) =>
+      typeof p !== "string" && "type" in p ? { ...p, type: reflection.adopt(p.type) } : p,
+    );
+    return storeTree({ ...tree, parts }) as Quote;
+  }
   function renderAnnotated(value: unknown, reservedNames?: Iterable<string>): RenderedExpression {
     const tree = object(value) ? trees.get(value) : undefined;
     if (!tree) {
@@ -484,7 +501,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       } else if ("bind" in p && p.bind.fixedKey) {
         used.add(p.bind.hint);
       } else if ("global" in p) {
-        if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
+        if (!(preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
         }
         used.add(p.global);
@@ -538,9 +555,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
     quote,
     render,
     renderAnnotated,
+    promote,
     type: reflection.type,
     getTypeArg: reflection.getTypeArg,
-    close: reflection.close,
+    close() {
+      preservesGlobal = undefined;
+      reflection.close();
+    },
     identifier: (name: string) => identifier(name, false),
     freshIdentifier: (hint = "tmp") => identifier(hint, true),
     emptyStatements: () => quote("stmt", [""], []),
