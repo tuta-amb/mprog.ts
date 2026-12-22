@@ -24,7 +24,7 @@ export type ReflectedKind =
   | "function"
   | "other";
 export interface ReflectedField {
-  readonly name: string;
+  readonly name: string | undefined;
   readonly kind: ReflectedKind;
   readonly type: ReflectedType;
   readonly optional: boolean;

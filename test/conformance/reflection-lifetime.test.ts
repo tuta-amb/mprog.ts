@@ -19,7 +19,9 @@ test("a module may keep plain data copied from an active reflection frame", asyn
   const result = await buildsWith(`
     let name = "";
     export function store<T>(): Quote<number> {
-      name = getTypeArg<T>().fields[0].name; return quote { 0 };
+      const t = getTypeArg<T>();
+      if (!t.finiteRecord) throw new TypeError("expected named fields");
+      name = t.fields[0].name; return quote { 0 };
     }
     export function read(): Quote<string> { return quote { ~{name} }; }`);
   assert.match(result.js["app.js"], /"x"/);

@@ -40,25 +40,38 @@ type Kind =
   | "object"
   | "function"
   | "other";
-interface Field {
-  readonly name: string;
+interface FieldMetadata {
   readonly kind: Kind;
   readonly type: Type<unknown>;
   readonly optional: boolean;
 }
+interface NamedField extends FieldMetadata {
+  readonly name: string;
+}
+interface UnnamedField extends FieldMetadata {
+  /** Symbol and non-public keys have no public string spelling. */
+  readonly name: undefined;
+}
+type Field = NamedField | UnnamedField;
 
-/** A reflected target type, scoped to the macro invocation that requested it. */
-export interface Type<T = unknown> {
+interface TypeMetadata<T> {
   readonly [reflected]: T;
   readonly name: string;
   /** Display text, not a portable substitute for a witnessed type splice. */
   readonly syntax: string;
-  readonly finiteRecord: boolean;
   readonly kind: Kind;
   readonly value?: string | number | boolean | bigint;
-  readonly fields: readonly Field[];
   readonly members: readonly Type<unknown>[];
 }
+
+/** An invocation-scoped view of the target type. A finite named record only
+ * contains data fields with string-addressable keys. Otherwise, select named
+ * fields with `fields.filter(f => f.name !== undefined)`. */
+export type Type<T = unknown> = TypeMetadata<T> &
+  (
+    | { readonly finiteRecord: true; readonly fields: readonly NamedField[] }
+    | { readonly finiteRecord: false; readonly fields: readonly Field[] }
+  );
 
 /** Inspect the actual type bound to this macro's type parameter. */
 export declare function getTypeArg<T>(): Type<T>;
