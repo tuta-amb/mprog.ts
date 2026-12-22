@@ -289,3 +289,10 @@ test("all instantiated signatures are checked before even a discarded child's mo
     );
   }
 });
+
+test("specializing an erased callable cannot export a build-only type", async () => {
+  await assert.rejects(
+    withBrandedTypes("export type Leak = ReturnType<typeof empty<Hidden>>;"),
+    /build.only|application.only/iu,
+  );
+});

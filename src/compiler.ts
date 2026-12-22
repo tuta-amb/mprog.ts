@@ -16,6 +16,11 @@ import {
 } from "typescript/sync";
 import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
+import {
+  type CallableUse,
+  erasedCallableDeclarations,
+  owningTypeQuery,
+} from "./compiler-callable.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
@@ -23,6 +28,7 @@ import {
   checkedResultOperand,
   type ResultBoundary,
   resultWitnessPrefix,
+  unsuppressedText,
   verifyBoundaries,
 } from "./compiler-proof.ts";
 import { publicTypeBoundary } from "./compiler-public-types.ts";
@@ -36,7 +42,7 @@ import type {
 } from "./compiler-types.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
-import { firstProject } from "./native-project.ts";
+import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 
 export type * from "./compiler-types.ts";
@@ -67,6 +73,8 @@ function at(node: ast.Node, message: string): Error {
 }
 interface MacroImport {
   local: number;
+  binding: ast.Identifier;
+  importStart: number;
   name: string;
   module: string;
 }
@@ -77,6 +85,7 @@ interface Scan {
   calls: Map<ast.CallExpression, MacroApplication>;
   annotations: CaptureEdit[];
   imports: CaptureEdit[];
+  typeQueries: CallableUse[];
   names: Set<string>;
 }
 function edited(text: string, edits: readonly CaptureEdit[]) {
@@ -103,6 +112,7 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
     calls: new Map(),
     annotations: [],
     imports: [],
+    typeQueries: [],
     names,
   };
   for (const stmt of sf.statements) {
@@ -136,7 +146,13 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       if (!sym) {
         throw at(elem, "Cannot resolve macro import");
       }
-      const imp = { local: sym.id, name: (elem.propertyName ?? elem.name).text, module };
+      const imp = {
+        local: sym.id,
+        binding: elem.name,
+        importStart: stmt.getStart(),
+        name: (elem.propertyName ?? elem.name).text,
+        module,
+      };
       bindings.set(sym.id, imp);
       spellings.add(elem.name.text);
     }
@@ -172,12 +188,17 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       const sym = ast.isShorthandPropertyAssignment(parent)
         ? c.getShorthandAssignmentValueSymbol(parent)
         : c.getSymbolAtLocation(n);
-      if (
-        sym &&
-        bindings.has(sym.id) &&
-        !(ast.isCallExpression(parent) && parent.expression === n)
-      ) {
-        throw at(n, "A macro binding must be called directly");
+      const imported = sym && bindings.get(sym.id);
+      if (imported && !(ast.isCallExpression(parent) && parent.expression === n)) {
+        const query = owningTypeQuery(n);
+        if (!query) {
+          throw at(n, "A macro binding must be called directly or named in an erased type query");
+        }
+        plan.typeQueries.push({
+          local: imported.binding,
+          query,
+          importStart: imported.importStart,
+        });
       }
       return;
     }
@@ -392,6 +413,15 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
     }
+    function checkedOverlay(overlays: ReadonlyMap<string, string>) {
+      return open(
+        entries.map(([path, text]) => {
+          // Windows disk paths and native source filenames can differ in slash style.
+          const native = nativePaths.get(relativeKey(path));
+          return [path, (native && overlays.get(native)) ?? text];
+        }),
+      );
+    }
     function attest(plans: readonly Scan[]) {
       const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
       const files = live.flatMap(({ file, parsed }) => {
@@ -408,19 +438,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           },
         ];
       });
-      return verifyBoundaries(
-        files,
-        (overlays) =>
-          open(
-            entries.map(([path, text]) => {
-              // Node's disk spelling and the native compiler's rooted filename
-              // can differ in slash style on Windows. Match the native source.
-              const native = nativePaths.get(relativeKey(path));
-              return [path, (native && overlays.get(native)) ?? text];
-            }),
-          ),
-        diagnostics,
-      );
+      return verifyBoundaries(files, checkedOverlay, diagnostics);
     }
     if (proof) {
       const source = program.getSourceFile(abs(proof.file));
@@ -478,7 +496,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     diagnostics(program.getSemanticDiagnostics());
     const verifyAlias = attest(plans);
     const p = plans.find((plan) => plan.roots.length);
-    if (p) {
+    if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
         program,
         checker,
@@ -488,15 +506,31 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       );
       if (checkPublic) {
         for (const plan of plans) {
-          for (const { node } of plan.calls.values()) {
+          const verify = (
+            signature: ReturnType<Checker["getResolvedSignature"]>,
+            site: ast.Node,
+          ) => {
             try {
-              checkPublic(checker.getResolvedSignature(node), node);
+              checkPublic(signature, site);
             } catch (error) {
-              throw at(node, error instanceof Error ? error.message : String(error));
+              throw at(site, error instanceof Error ? error.message : String(error));
+            }
+          };
+          for (const { node } of plan.calls.values()) {
+            verify(checker.getResolvedSignature(node), node);
+          }
+          for (const { query } of plan.typeQueries) {
+            for (const signature of checker.getSignaturesOfType(
+              checker.getTypeFromTypeNode(query),
+              SignatureKind.Call,
+            )) {
+              verify(signature, query);
             }
           }
         }
       }
+    }
+    if (p) {
       let call = p.roots[0];
       try {
         const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger, verifyAlias);
@@ -540,12 +574,13 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           throw new Error("Macro must return an expression");
         }
         const publicType = checker.getReturnTypeOfSignature(signature);
-        const typeNode = checker.typeToTypeNode(publicType, node, NodeBuilderFlags.NoTruncation);
-        if (!typeNode) {
+        const sourceType = callerTypeSpelling(checker, publicType, node);
+        const typeNode =
+          !sourceType && checker.typeToTypeNode(publicType, node, NodeBuilderFlags.NoTruncation);
+        const contract = sourceType ?? (typeNode ? api.printer.printNode(typeNode) : undefined);
+        if (!contract) {
           throw new Error("Cannot express the declared result type at this application");
         }
-        const contract =
-          callerTypeSpelling(checker, publicType, node) ?? api.printer.printNode(typeNode);
         const start = node.getStart();
         const decl = signature.declaration;
         if (!decl || checker.isUnknownSignature(signature)) {
@@ -611,9 +646,28 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       continue;
     }
     if (plans.some((p) => p.imports.length)) {
+      const declarations = erasedCallableDeclarations(
+        api,
+        checker,
+        plans.map((p) => ({
+          source: requireSourceFile(program, abs(p.file)),
+          uses: p.typeQueries,
+          reserved: p.names,
+        })),
+        checkedOverlay,
+        unsuppressedText,
+        at,
+      );
       for (const p of plans) {
         if (p.imports.length) {
-          apply(p.file, p.imports);
+          const additions = declarations.get(nativePaths.get(p.file) ?? "");
+          apply(
+            p.file,
+            p.imports.map((edit) => ({
+              ...edit,
+              text: edit.text + (additions?.get(edit.start) ?? ""),
+            })),
+          );
         }
       }
       erased = true;

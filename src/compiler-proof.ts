@@ -1,6 +1,6 @@
 import * as ast from "typescript/ast";
 import type { Checker, Diagnostic, Snapshot } from "typescript/sync";
-import { retainsTypeIdentity } from "./compiler-result.ts";
+import { portableTypeRecipe, retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject } from "./native-project.ts";
 
 /** Neutralize only comment trivia in a check-only view. A string, regex or raw
@@ -119,7 +119,11 @@ export function checkedResultOperand(
   }
   const authentic = checker.getReturnTypeOfSignature(originalSignature);
   const bind = node.expression;
-  if (!ast.isCallExpression(bind) || bind.typeArguments?.length !== 1) {
+  if (
+    !ast.isCallExpression(bind) ||
+    bind.typeArguments?.length !== 1 ||
+    !portableTypeRecipe(bind.typeArguments[0])
+  ) {
     return;
   }
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);

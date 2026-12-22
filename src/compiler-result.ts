@@ -1,3 +1,4 @@
+import { isAbsolute, win32 } from "node:path";
 import * as ast from "typescript/ast";
 import {
   type Checker,
@@ -16,7 +17,30 @@ import {
  * unbounded reconstructions must use a nameable type, never a guessed clone.
  */
 export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Type, site: ast.Node) {
+  return checkTypeBindings(checker, wanted, printed, site, false);
+}
+
+/** The origin is a known marked function declaration; its ambient copy has a
+ * function type, not that original value symbol. Its callable ABI still must
+ * retain all free declarations, its generic parameters and their bounds. */
+export function retainsCallableIdentity(
+  checker: Checker,
+  wanted: Type,
+  printed: Type,
+  site: ast.Node,
+) {
+  return checkTypeBindings(checker, wanted, printed, site, true);
+}
+
+function checkTypeBindings(
+  checker: Checker,
+  wanted: Type,
+  printed: Type,
+  site: ast.Node,
+  callableRoot: boolean,
+) {
   let remaining = 256;
+  const binders = new Map<number, number>();
   function list(left: readonly Type[], right: readonly Type[]): boolean {
     return left.length === right.length && left.every((t, i) => same(t, right[i]));
   }
@@ -29,17 +53,57 @@ export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Typ
     );
   }
   function signature(a: Signature, b: Signature): boolean {
-    const ta = checker.getTypePredicateOfSignature(a);
-    const tb = checker.getTypePredicateOfSignature(b);
-    return (
-      !a.getTypeParameters().length &&
-      !b.getTypeParameters().length &&
-      ta?.kind === tb?.kind &&
-      ta?.parameterIndex === tb?.parameterIndex &&
-      optional(ta?.type, tb?.type) &&
-      list(parameters(a), parameters(b)) &&
-      same(checker.getReturnTypeOfSignature(a), checker.getReturnTypeOfSignature(b))
-    );
+    const left = a.getTypeParameters();
+    const right = b.getTypeParameters();
+    if (left.length !== right.length || !!a.getThisParameter() !== !!b.getThisParameter()) {
+      return false;
+    }
+    // Function-local binders are allowed to be different declarations. Only
+    // their paired lexical positions may vary; free type names must not.
+    const previous = left.map((p) => binders.get(p.id));
+    for (const [i, param] of left.entries()) {
+      binders.set(param.id, right[i].id);
+    }
+    try {
+      const ta = checker.getTypePredicateOfSignature(a);
+      const tb = checker.getTypePredicateOfSignature(b);
+      const shape = (s: Signature) =>
+        s
+          .getParameters()
+          .map((p) => {
+            const d = p.declarations.find((h) => h.kind === ast.SyntaxKind.Parameter)?.resolve();
+            if (!d || !ast.isParameterDeclaration(d)) {
+              return "required";
+            }
+            if (d.dotDotDotToken) {
+              return "rest";
+            }
+            return d.questionToken || d.initializer ? "optional" : "required";
+          })
+          .join(",");
+      return (
+        left.every(
+          (p, i) =>
+            optional(p.getConstraint(), right[i].getConstraint()) &&
+            optional(p.getDefault(), right[i].getDefault()),
+        ) &&
+        shape(a) === shape(b) &&
+        ta?.kind === tb?.kind &&
+        ta?.parameterIndex === tb?.parameterIndex &&
+        optional(ta?.type, tb?.type) &&
+        list(parameters(a), parameters(b)) &&
+        same(checker.getReturnTypeOfSignature(a), checker.getReturnTypeOfSignature(b))
+      );
+    } finally {
+      for (const [i, p] of left.entries()) {
+        const old = previous[i];
+        if (old === undefined) {
+          binders.delete(p.id);
+        } else {
+          binders.set(p.id, old);
+        }
+      }
+    }
   }
   function anonymous(type: Type) {
     if (!type.isObjectType() || !(type.objectFlags & ObjectFlags.Anonymous)) {
@@ -61,14 +125,17 @@ export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Typ
     if (a.isErrorType() || b.isErrorType()) {
       return false;
     }
+    const paired = binders.get(a.id);
+    if (paired !== undefined) {
+      return paired === b.id;
+    }
     if (a.id === b.id) {
       return true;
     }
     if (
       --remaining < 0 ||
       a.flags !== b.flags ||
-      !checker.isTypeAssignableTo(a, b) ||
-      !checker.isTypeAssignableTo(b, a)
+      (!binders.size && (!checker.isTypeAssignableTo(a, b) || !checker.isTypeAssignableTo(b, a)))
     ) {
       return false;
     }
@@ -93,7 +160,7 @@ export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Typ
     ) {
       return list(a.getTypes(), b.getTypes());
     }
-    if (!anonymous(a) || !anonymous(b)) {
+    if (!(callableRoot && a === wanted && b === printed) && (!anonymous(a) || !anonymous(b))) {
       return false;
     }
     const members = checker.getPropertiesOfType(a);
@@ -125,6 +192,32 @@ export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Typ
     });
   }
   return same(wanted, printed);
+}
+
+/** A native node builder may legitimately name a supplemental declaration
+ * while the author projection is open. That module will not exist in the
+ * ordinary application, nor can a machine-absolute import travel in its ABI. */
+export function portableTypeRecipe(node: ast.Node): boolean {
+  function forbidden(n: ast.Node): true | undefined {
+    if (
+      ast.isImportTypeNode(n) &&
+      ast.isLiteralTypeNode(n.argument) &&
+      ast.isStringLiteral(n.argument.literal)
+    ) {
+      const path = n.argument.literal.text;
+      if (
+        /\.tmacro(?:\.ts)?$/u.test(path) ||
+        path === "mprog.ts/meta" ||
+        path.startsWith("file:") ||
+        isAbsolute(path) ||
+        win32.isAbsolute(path)
+      ) {
+        return true;
+      }
+    }
+    return n.forEachChild(forbidden);
+  }
+  return !forbidden(node);
 }
 
 /** Inferred method types in particular need their native declaration (and its

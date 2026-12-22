@@ -16,7 +16,7 @@ export function publicTypeBoundary(
   resolver: ModuleResolver,
   snapshot: Snapshot,
   sources: readonly ts.SourceFile[],
-): ((signature: Signature, site: ts.CallExpression) => void) | undefined {
+): ((signature: Signature, site: ts.Node) => void) | undefined {
   const canonical = new Set<string>();
   for (const dir of new Set(sources.map((sf) => dirname(sf.fileName)))) {
     const target = resolver.resolveModuleName(META_SPECIFIER, dir, ModuleKind.ESNext, {

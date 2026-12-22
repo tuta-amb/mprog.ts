@@ -313,3 +313,50 @@ test("a result-only type parameter is inferred from its original assignment cont
   );
   await assert.rejects(run("string"), /assignable|declared result|result.*contract/iu);
 });
+
+test("an erased callable preserves generic defaults, optional and rest parameters without a runtime name", async () => {
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": `${meta} throw new Error("must not initialize");
+      export function choose<T extends object = { readonly name: string }>(n?: number, ...labels: string[]): Quote<T> {
+        throw new Error("must not execute");
+      }`,
+      "main.ts": `${marked("choose as make")}const __mprog_callable_0 = 42;
+      export type Make = typeof make;
+      export const collision = __mprog_callable_0;`,
+    },
+  });
+  const consumer = `import { type Make, collision } from "./main.js";
+    declare const make: Make;
+    const answer: 42 = collision;
+    make().name.toUpperCase();
+    make<{ score: number }>(undefined, "one", "two").score.toFixed();
+    // @ts-expect-error number is not an object type argument.
+    make<number>();
+    // @ts-expect-error The optional count is numeric, not a label.
+    make("x");
+    // @ts-expect-error All rest elements are strings.
+    make(2, "x", 3);`;
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(app.collision, 42);
+});
+
+test("a caller-local same-shaped type cannot replace a private dependency of an erased callable", async () => {
+  await assert.rejects(
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": `${meta}
+      interface Private { readonly value: number }
+      export function identity(value: Quote<Private>): Quote<Private> { return value; }`,
+        "main.ts": `${marked("identity")}interface Private { readonly value: number }
+      export type F = typeof identity;`,
+      },
+    }),
+    /erased.*callable|application.visible|nameable/iu,
+  );
+});
