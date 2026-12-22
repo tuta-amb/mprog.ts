@@ -4,11 +4,11 @@
  */
 
 import { ScriptTarget } from "typescript/ast";
-import { createFileSystemWithLib } from "typescript/fs";
 import { API, ModuleKind } from "typescript/sync";
 import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeMacroDefinition } from "./definition.ts";
 import { firstProject } from "./native-project.ts";
+import { createProjectFileSystem } from "./project-filesystem.ts";
 import { lowerMacro } from "./projection.ts";
 import { createRuntime } from "./runtime.ts";
 
@@ -25,7 +25,7 @@ export async function prepareMacroModule(filename: string, source: string) {
   const lowered = [...bindings, lowerMacro(source, lowering)].join("\n");
   using api = new API();
   using executable = api.createSnapshot({
-    fileSystem: createFileSystemWithLib([[EXEC_PATH, lowered]]),
+    fileSystem: createProjectFileSystem([[EXEC_PATH, lowered]]),
     createPrograms: [
       { rootFiles: [EXEC_PATH], compilerOptions: { ...options, module: ModuleKind.CommonJS } },
     ],

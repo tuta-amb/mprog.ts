@@ -1,6 +1,5 @@
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import * as ast from "typescript/ast";
-import { createFileSystemWithLib } from "typescript/fs";
 import {
   API,
   type Checker,
@@ -22,6 +21,7 @@ import type {
   ReflectedType,
 } from "./compiler-types.ts";
 import { firstProject } from "./native-project.ts";
+import { createProjectFileSystem } from "./project-filesystem.ts";
 
 export type * from "./compiler-types.ts";
 
@@ -265,7 +265,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
     }
     using snap = api.createSnapshot({
-      fileSystem: createFileSystemWithLib(entries),
+      fileSystem: createProjectFileSystem(entries),
       createPrograms: [
         {
           rootFiles: [abs(entry)],

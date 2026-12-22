@@ -1,7 +1,6 @@
 /** Static .tmacro compilation. This module knows nothing about executing builders. */
 
 import * as ast from "typescript/ast";
-import { createFileSystemWithLib } from "typescript/fs";
 import {
   API,
   type Diagnostic,
@@ -17,6 +16,7 @@ import {
   MacroDefinitionError,
 } from "./definition-diagnostic.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
+import { createProjectFileSystem } from "./project-filesystem.ts";
 import { projectMacro } from "./projection.ts";
 import { analyzeStaging, privateRuntimeName, type Rewrite, SourceMap } from "./staging.ts";
 
@@ -82,7 +82,7 @@ export function analyzeMacroDefinition(filename: string, source: string) {
   ];
   using api = new API();
   using snapshot = api.createSnapshot({
-    fileSystem: createFileSystemWithLib(files),
+    fileSystem: createProjectFileSystem(files),
     createPrograms: [
       {
         rootFiles: [CHECK, META],
