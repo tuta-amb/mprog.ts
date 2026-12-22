@@ -36,10 +36,11 @@ interface BoundaryFile {
  * must never certify a macro argument or expansion. Let the same native
  * program decide, not a second implementation of TypeScript's directive rules.
  * No check-only source is written back or used for JavaScript output. */
-export function boundaryDiagnostics(
+export function verifyBoundaries(
   files: readonly BoundaryFile[],
   open: (overlays: ReadonlyMap<string, string>) => Snapshot,
-): readonly Diagnostic[] {
+  report: (errors: readonly Diagnostic[]) => void,
+): ((declaration: ast.VariableDeclaration) => void) | undefined {
   const overlays = new Map<string, string>();
   const boundaries = new Map<string, BoundaryFile["contains"]>();
   for (const file of files) {
@@ -50,12 +51,22 @@ export function boundaryDiagnostics(
     }
   }
   if (overlays.size === 0) {
-    return [];
+    return;
   }
   using proof = open(overlays);
-  return firstProject(proof)
-    .program.getSemanticDiagnostics([...overlays.keys()])
-    .filter((d) => d.fileName !== undefined && boundaries.get(d.fileName)?.(d.pos));
+  const errors = firstProject(proof).program.getSemanticDiagnostics([...overlays.keys()]);
+  report(errors.filter((d) => d.fileName !== undefined && boundaries.get(d.fileName)?.(d.pos)));
+  if (!errors.length) {
+    return;
+  }
+  // A data argument can import evidence from a const outside the call. Reuse
+  // these native diagnostics when the constant reader actually visits that
+  // declarator. Sibling declarations and suspended branches are not evidence.
+  return (declaration) => {
+    const file = declaration.getSourceFile().fileName;
+    const start = declaration.getStart();
+    report(errors.filter((d) => d.fileName === file && start <= d.pos && d.pos < declaration.end));
+  };
 }
 
 /** All helper binders are self-contained. Crucially the public type argument

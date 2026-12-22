@@ -16,7 +16,7 @@ import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, needsValueBoundary, nextInvocation } from "./compiler-demand.ts";
-import { boundaryDiagnostics, dataWitnessPrefix, verifiesDataWitness } from "./compiler-proof.ts";
+import { dataWitnessPrefix, verifiesDataWitness, verifyBoundaries } from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
 import type {
   CompileResult,
@@ -391,8 +391,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           },
         ];
       });
-      diagnostics(
-        boundaryDiagnostics(files, (overlays) =>
+      return verifyBoundaries(
+        files,
+        (overlays) =>
           open(
             entries.map(([path, text]) => {
               // Node's disk spelling and the native compiler's rooted filename
@@ -401,7 +402,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
               return [path, (native && overlays.get(native)) ?? text];
             }),
           ),
-        ),
+        diagnostics,
       );
     }
     if (proof) {
@@ -433,12 +434,12 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       continue;
     }
     diagnostics(program.getSemanticDiagnostics());
-    attest(plans);
+    const verifyAlias = attest(plans);
     const p = plans.find((plan) => plan.roots.length);
     if (p) {
       let call = p.roots[0];
       try {
-        const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger);
+        const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger, verifyAlias);
         call = ready.call;
         const { node, imp } = call;
         const depth = ledger.depth(p.file, node.getStart()) + 1;

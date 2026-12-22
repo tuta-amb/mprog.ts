@@ -118,7 +118,10 @@ const binary = new Set<ast.SyntaxKind>([
 export function constantValue(
   checker: Checker,
   input: ast.Expression,
-  demand?: (node: ast.CallExpression) => void,
+  proof?: {
+    readonly demand: (node: ast.CallExpression) => void;
+    readonly verifyAlias?: (declaration: ast.VariableDeclaration) => void;
+  },
 ): Constant {
   const active = new Set<number>();
   // Cache only completed immutable aliases, in this one snapshot/read.
@@ -145,6 +148,7 @@ export function constantValue(
     if (aliases.has(sym.id)) {
       return aliases.get(sym.id);
     }
+    proof?.verifyAlias?.(decl);
     active.add(sym.id);
     try {
       const value = read(decl.initializer, depth + 1);
@@ -336,7 +340,7 @@ export function constantValue(
       }
     }
     if (ast.isCallExpression(n)) {
-      demand?.(n);
+      proof?.demand(n);
     }
     return fail(n);
   }

@@ -34,6 +34,7 @@ export function nextInvocation(
   checker: Checker,
   file: string,
   ledger: CaptureLedger,
+  verifyAlias?: (declaration: ast.VariableDeclaration) => void,
 ): Ready {
   const active = new Set<ast.CallExpression>();
   let call = root;
@@ -56,11 +57,14 @@ export function nextInvocation(
         if (parameters[i]?.mode === "syntax") {
           suspended.push(i);
         } else {
-          args[i] = constantValue(checker, expr, (dependency) => {
-            const resolved = calls.get(dependency);
-            if (resolved) {
-              throw new NeedsChild(resolved);
-            }
+          args[i] = constantValue(checker, expr, {
+            verifyAlias,
+            demand(dependency) {
+              const resolved = calls.get(dependency);
+              if (resolved) {
+                throw new NeedsChild(resolved);
+              }
+            },
           });
         }
       }
