@@ -473,9 +473,16 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           shadowedGlobals: locals,
           preservesGlobal: preservesGlobalAt(checker, node),
         };
+        if (options.reportPhase) {
+          const { file, line, column } = ledger.origin(p.file, node.getStart());
+          await options.reportPhase({ file, line, column, macro: imp.name });
+        }
         const result: RenderedExpression = ready.module.invokeAnnotated
           ? await ready.module.invokeAnnotated(imp.name, ready.args, types, site)
           : { text: await ready.module.invoke(imp.name, ready.args, types, site), occurrences: [] };
+        if (options.reportPhase) {
+          await options.reportPhase(null);
+        }
         if (typeof result.text !== "string" || !result.text.trim()) {
           throw new Error("Macro must return an expression");
         }
