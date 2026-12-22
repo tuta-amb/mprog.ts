@@ -37,7 +37,12 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
 /** Native type displays distinguish instantiations; supplement them with real
  * declaration identities, including the arguments hidden behind a named alias.
  * This is a context-change check, never a means of constructing type syntax. */
-function typeFacts(type: Type, checker: Checker, anchor: Anchor, seen = new Set<number>()): Atom[] {
+export function typeFacts(
+  type: Type,
+  checker: Checker,
+  anchor: Anchor,
+  seen = new Set<number>(),
+): Atom[] {
   if (seen.has(type.id)) {
     return ["recursive"];
   }

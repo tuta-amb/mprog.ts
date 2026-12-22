@@ -360,3 +360,104 @@ test("a caller-local same-shaped type cannot replace a private dependency of an 
     /erased.*callable|application.visible|nameable/iu,
   );
 });
+
+test("discarding an operand may not silently change an enclosing native overload or its declaration", async () => {
+  const target = (same: boolean) => `
+    function pick(_: number, arg: "b"): ${same ? "number" : "2"};
+    function pick(_: number, arg: "a"): ${same ? "number" : "1"};
+    function pick(_: number, arg: "a" | "b"): 1 | 2 { return arg === "b" ? 2 : 1; }`;
+  const body = (value: string) => `
+    let x: "a" | "b" = "a";
+    export const observed = pick(${value}, x);
+    console.log(observed);`;
+  const definitions = (keep: boolean) => `${meta}
+    export function drop(x: Quote<string>): Quote<number> {
+      return quote { ${keep ? "(~{x}, 0)" : "0"} };
+    }`;
+  const source = (same: boolean) => marked("drop") + target(same) + body('drop(x = "b")');
+  const consumer = 'import { observed } from "./main.js"; const selected: 2 = observed;';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body('(x = "b", 0)') }), consumer),
+    [],
+  );
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body("0") }), consumer).map((d) => d.code),
+    [2322],
+  );
+
+  for (const same of [false, true]) {
+    // Equal return types do not authorize changing which declaration TS selected.
+    await assert.rejects(
+      compileProject({
+        entry: "main.ts",
+        files: { "main.ts": source(same), "ops.tmacro": definitions(false) },
+      }),
+      /main\.ts:\d+:\d+:.*(?:overload|signature|instantiation)/iu,
+    );
+  }
+  const built = await compileProject({
+    entry: "main.ts",
+    files: { "main.ts": source(false), "ops.tmacro": definitions(true) },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+});
+
+test("a direct never return is not sufficient if the native checker stops narrowing", async () => {
+  const declaration = (annotated: boolean) =>
+    `const die${annotated ? ": () => never" : ""} = (): never => { throw new Error("stop"); };`;
+  const app = (gate: string) => `
+    export function first(s: string | undefined) {
+      if (!s) ${gate};
+      return s;
+    }`;
+  const consumer = 'import { first } from "./main.js"; const s: string = first("proof");';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": declaration(false) + app("die()") }), consumer).map(
+      (d) => d.code,
+    ),
+    [2322],
+  );
+  assert.deepEqual(
+    consume(declarations({ "main.ts": declaration(true) + app("die()") }), consumer),
+    [],
+  );
+  const operations = `${meta}
+    export function panic(fn: Quote<() => never>): Quote<never> { return quote { ~{fn}() }; }`;
+  const inputs = (annotated: boolean) => ({
+    "ops.tmacro": operations,
+    "main.ts": marked("panic") + declaration(annotated) + app("panic(die)"),
+  });
+  await assert.rejects(
+    compileProject({ entry: "main.ts", files: inputs(false) }),
+    /main\.ts:\d+:\d+:.*(?:control flow|narrowing|inferred return)/iu,
+  );
+  const built = await compileProject({ entry: "main.ts", files: inputs(true) });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const m = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(m.first("proof"), "proof");
+  assert.throws(() => m.first(undefined), /stop/u);
+});
+
+test("a surviving inferred export and a later marked call cannot pick up a different flow type", async () => {
+  const ops = `${meta}
+    export function drop(x: Quote<string>): Quote<number> { return quote {0}; }
+    export function same<const T>(x: Quote<T>): Quote<T> { return x; }`;
+  const run = (body: string) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": ops,
+        "main.ts": marked("drop, same") + 'let x: "a" | "b" = "a";' + body,
+      },
+    });
+  await assert.rejects(
+    run('export const result = (drop(x = "b"), x);'),
+    /main\.ts:\d+:\d+:.*exported inferred type/iu,
+  );
+  await assert.rejects(
+    run('drop(x = "b"); export const result = same(x);'),
+    /main\.ts:\d+:\d+:.*instantiation/iu,
+  );
+});

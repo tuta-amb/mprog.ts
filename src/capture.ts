@@ -141,13 +141,14 @@ export class CaptureLedger {
     return { ...source, line: lines.length, column: lines[lines.length - 1].length + 1 };
   }
 
-  #anchor(node: ts.Node): string {
+  /** Stable across native revisions, including clones of the same source. */
+  declarationId(node: ts.Node, position = node.getStart()): string {
     const path = node.getSourceFile().fileName;
     const file = this.#names.get(path);
     // Compiler library and shim declarations do not participate in application edits.
     return file
-      ? node.kind + "/" + this.identity(file, node.getStart())
-      : JSON.stringify([path, node.kind, node.getStart()]);
+      ? node.kind + "/" + this.identity(file, position)
+      : JSON.stringify([path, node.kind, position]);
   }
 
   capture(file: string, expression: ts.Expression, checker: Checker): CapturedExpression {
@@ -162,7 +163,7 @@ export class CaptureLedger {
       ) {
         return { relative: node.getStart() - start, kind: node.kind };
       }
-      return this.#anchor(node);
+      return this.declarationId(node);
     };
     function walk(node: ts.Node): void {
       const facts = inspectCapture(node, checker, anchor);
@@ -285,7 +286,7 @@ export class CaptureLedger {
       ) {
         node = node.parent;
       }
-      const observed = node && inspectCapture(node, checker, (d) => this.#anchor(d));
+      const observed = node && inspectCapture(node, checker, (d) => this.declarationId(d));
       if (
         !observed ||
         observed.atoms.length !== site.atoms.length ||

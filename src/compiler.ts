@@ -24,6 +24,7 @@ import {
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
+import { NativeObservations } from "./compiler-observations.ts";
 import {
   checkedResultOperand,
   resultWitnessPrefix,
@@ -323,6 +324,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   };
   using publicResolver = api.createModuleResolver(compilerOptions);
   const ledger = new CaptureLedger();
+  const observations = new NativeObservations(ledger);
   const revised = new Set<string>();
   const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
   const diagnostics = (ds: readonly Diagnostic[]) => {
@@ -529,6 +531,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       diagnostics(program.getSemanticDiagnostics());
     }
     const verifyAlias = attest(plans, active);
+    for (const plan of plans) {
+      observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
+    }
     if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
         program,
@@ -697,6 +702,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
       erased = true;
       continue;
+    }
+    for (const { file, parsed } of live) {
+      observations.verify(file, parsed, checker);
     }
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
