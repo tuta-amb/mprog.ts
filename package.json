@@ -52,6 +52,9 @@
     }
   },
   "scripts": {
+    "lint": "biome ci --error-on-warnings --diagnostic-level=warn .",
+    "format": "biome format --write .",
+    "fix": "biome check --write --diagnostic-level=warn .",
     "check": "tsc -p tsconfig.json",
     "build": "node scripts/build.mjs",
     "test": "npm run check && npm run check:example && node --test --test-concurrency=1 \"test/**/*.test.ts\"",
@@ -67,6 +70,7 @@
     "vscode-jsonrpc": "8.2.1"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@types/node": "24.19.5"
   },
   "repository": {

@@ -1,47 +1,90 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import test from "node:test";
 import { compileProject } from "../src/compiler.ts";
-const defs=readFileSync(new URL("../examples/validator/macros.tmacro",import.meta.url),"utf8");
-const header='import { makeValidatorArr as make, plusOne as add } from "./macros.tmacro" with { type: "macro" };\n';
-const compile=(ts:string)=>compileProject({entry:"main.ts", files:{"main.ts":header+ts,"macros.tmacro":defs}});
-async function load(ts:string){
-  const r=await compile(ts); const src=r.js["main.js"]; assert.doesNotMatch(src,/macros\.tmacro|Reflect\.getTypeArg/);
-  return import("data:text/javascript;base64,"+Buffer.from(src).toString("base64"));
+
+const defs = readFileSync(new URL("../examples/validator/macros.tmacro", import.meta.url), "utf8");
+const header =
+  'import { makeValidatorArr as make, plusOne as add } from "./macros.tmacro" with { type: "macro" };\n';
+const compile = (ts: string) =>
+  compileProject({ entry: "main.ts", files: { "main.ts": header + ts, "macros.tmacro": defs } });
+async function load(ts: string) {
+  const r = await compile(ts);
+  const src = r.js["main.js"];
+  assert.doesNotMatch(src, /macros\.tmacro|Reflect\.getTypeArg/);
+  return import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
 }
-test("validator supports instantiated generic interfaces, escaped keys and import aliases",async()=>{
-  const m=await load(`interface Box<T> {value:T; 'odd"key':boolean} export const check=make<Box<number>>(1);`);
-  m.check([{value:42,'odd"key':true}]);assert.throws(()=>m.check([{value:"no",'odd"key':true}]),/number in value/);
-  assert.throws(()=>m.check([{value:42}]),/odd"key/);
+test("validator supports instantiated generic interfaces, escaped keys and import aliases", async () => {
+  const m = await load(
+    `interface Box<T> {value:T; 'odd"key':boolean} export const check=make<Box<number>>(1);`,
+  );
+  m.check([{ value: 42, 'odd"key': true }]);
+  assert.throws(() => m.check([{ value: "no", 'odd"key': true }]), /number in value/);
+  assert.throws(() => m.check([{ value: 42 }]), /odd"key/);
 });
-test("local function with a macro's name stays an ordinary runtime call",async()=>{
-  const m=await load("export function f(add:(x:number)=>number){ return add(1) }; export const x = add(add(1));");
-  assert.equal(m.f((n:number)=>n+8),9);assert.equal(m.x,3);
+test("local function with a macro's name stays an ordinary runtime call", async () => {
+  const m = await load(
+    "export function f(add:(x:number)=>number){ return add(1) }; export const x = add(add(1));",
+  );
+  assert.equal(
+    m.f((n: number) => n + 8),
+    9,
+  );
+  assert.equal(m.x, 3);
 });
-test("validators refuse field shapes they cannot prove, including index signatures",async()=>{
-  for(const member of ["x?: string",'x: "literal"',"x:any","x: string | number","x:string; [key:string]:string"]) {
-    await assert.rejects(compile(`interface Bad { ${member} } const validate=make<Bad>(1);`),/unsupported validator field|finite object type/);
+test("validators refuse field shapes they cannot prove, including index signatures", async () => {
+  for (const member of [
+    "x?: string",
+    'x: "literal"',
+    "x:any",
+    "x: string | number",
+    "x:string; [key:string]:string",
+  ]) {
+    await assert.rejects(
+      compile(`interface Bad { ${member} } const validate=make<Bad>(1);`),
+      /unsupported validator field|finite object type/,
+    );
   }
 });
-test("validator lengths reject runtime expressions, unsafe integers, and negative values",async()=>{
-  await assert.rejects(compile('interface T{x:string};declare function f():1;const check=make<T>(f());'),/constant/i);
-  for(const value of ["-1","1.5","4294967296"]) await assert.rejects(compile(`interface T{x:string};const check=make<T>(${value});`),/array length/);
+test("validator lengths reject runtime expressions, unsafe integers, and negative values", async () => {
+  await assert.rejects(
+    compile("interface T{x:string};declare function f():1;const check=make<T>(f());"),
+    /constant/i,
+  );
+  for (const value of ["-1", "1.5", "4294967296"]) {
+    await assert.rejects(
+      compile(`interface T{x:string};const check=make<T>(${value});`),
+      /array length/,
+    );
+  }
 });
-test("empty arrays and unsupported values produce useful runtime diagnostics",async()=>{
-  const {check}=await load("interface Person{name:string; age:number} export const check=make<Person>(1);");
-  assert.throws(()=>check(null),/array/);assert.throws(()=>check([]),/length 1/);
-  assert.throws(()=>check([null]),/object at index 0/);assert.throws(()=>check([{name:"a",age:false}]),/number in age at index 0/);
+test("empty arrays and unsupported values produce useful runtime diagnostics", async () => {
+  const { check } = await load(
+    "interface Person{name:string; age:number} export const check=make<Person>(1);",
+  );
+  assert.throws(() => check(null), /array/);
+  assert.throws(() => check([]), /length 1/);
+  assert.throws(() => check([null]), /object at index 0/);
+  assert.throws(() => check([{ name: "a", age: false }]), /number in age at index 0/);
 });
 
 test("the validator's native signature rejects a string length", async () => {
-  await assert.rejects(compile('interface Person { age: number } const check = make<Person>("1");'), /TS2345/);
+  await assert.rejects(
+    compile('interface Person { age: number } const check = make<Person>("1");'),
+    /TS2345/,
+  );
 });
 test("generated validator code never captures a caller binding named Array", async () => {
-  await assert.rejects(compile("interface Person { age: number } const Array = 1; const check = make<Person>(1);"),
-    /Global 'Array' is shadowed/);
+  await assert.rejects(
+    compile("interface Person { age: number } const Array = 1; const check = make<Person>(1);"),
+    /Global 'Array' is shadowed/,
+  );
 });
 test("a shorthand property cannot make a macro into a runtime value", async () => {
-  await assert.rejects(compile("export const escaped = { add };"), /macro binding must be called directly/i);
+  await assert.rejects(
+    compile("export const escaped = { add };"),
+    /macro binding must be called directly/i,
+  );
 });
 test("the build narrows an unannotated validator result without hiding other diagnostics", async () => {
   const source = `

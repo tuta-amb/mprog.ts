@@ -1,19 +1,25 @@
 "use strict";
 const vscode = require("vscode");
 
-exports.activate = async context => {
+exports.activate = async (context) => {
   // No evaluation, module resolution, or processes from the workspace here.
   // The trusted native TypeScript host manages project discovery and the mapper.
   const enable = async () => {
-    if (!vscode.workspace.isTrusted) return;
+    if (!vscode.workspace.isTrusted) {
+      return;
+    }
     for (const id of ["TypeScriptTeam.native-preview", "vscode.typescript-language-features"]) {
       const extension = vscode.extensions.getExtension(id);
-      if (!extension) continue;
+      if (!extension) {
+        continue;
+      }
       const api = await extension.activate();
-      if (typeof api?.registerContentMappers !== "function") continue;
-      context.subscriptions.push(api.registerContentMappers(
-        context.extension.id, [{ extensions: [".tmacro"] }],
-      ));
+      if (typeof api?.registerContentMappers !== "function") {
+        continue;
+      }
+      context.subscriptions.push(
+        api.registerContentMappers(context.extension.id, [{ extensions: [".tmacro"] }]),
+      );
       return;
     }
     void vscode.window.showWarningMessage(

@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -11,7 +21,10 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 
 function node(args, cwd) {
   const p = spawnSync(process.execPath, args, {
-    cwd, encoding: "utf8", timeout: 120_000, windowsHide: true,
+    cwd,
+    encoding: "utf8",
+    timeout: 120_000,
+    windowsHide: true,
   });
   assert.ifError(p.error);
   assert.equal(p.status, 0, `node ${args.join(" ")}\n${p.stderr}\n${p.stdout}`);
@@ -25,12 +38,12 @@ function npm(args, cwd) {
     process.env.npm_execpath,
     join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js"),
     join(dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js"),
-  ].find(file => file && existsSync(file));
+  ].find((file) => file && existsSync(file));
   assert.ok(npmCli, "Use npm run test:pack with the reference npm installation");
   return node([npmCli, ...args], cwd);
 }
 
-test("clean tarball installs the CLI, compiler API, type-only meta and native mapper", async t => {
+test("clean tarball installs the CLI, compiler API, type-only meta and native mapper", async (t) => {
   const work = await mkdtemp(join(tmpdir(), "mprog pack "));
   t.after(() => rm(work, { recursive: true, force: true }));
   const consumer = join(work, "independent consumer");
@@ -38,44 +51,92 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
 
   // npm pack exercises prepack; this consumer has no source-tree symlinks.
   const [pack] = JSON.parse(npm(["pack", "--json", "--silent", "--pack-destination", work], root));
-  const names = new Set(pack.files.map(f => f.path));
-  for (const path of ["dist/cli.js", "dist/compiler.js", "dist/compiler.d.ts", "dist/mapper.js", "types/meta.d.ts", "LICENSE", "package.json"]) {
+  const names = new Set(pack.files.map((f) => f.path));
+  for (const path of [
+    "dist/cli.js",
+    "dist/compiler.js",
+    "dist/compiler.d.ts",
+    "dist/mapper.js",
+    "types/meta.d.ts",
+    "LICENSE",
+    "package.json",
+  ]) {
     assert.ok(names.has(path), `package omitted ${path}`);
   }
   assert.ok(!names.has("meta.d.ts"), "the package must contain only the canonical types/meta.d.ts");
-  assert.ok(![...names].some(p => /^test\/|^docs\/design\/draft-|\.vsix$|(?:^|\/)(?:node_modules|\.git)(?:\/|$)|^examples\/.*\/dist\/|\.tgz$/.test(p)));
-  await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "mprog-consumer", type: "module", private: true }));
-  npm(["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", join(work, pack.filename)], consumer);
+  assert.ok(
+    ![...names].some((p) =>
+      /^test\/|^docs\/design\/draft-|\.vsix$|(?:^|\/)(?:node_modules|\.git)(?:\/|$)|^examples\/.*\/dist\/|\.tgz$/.test(
+        p,
+      ),
+    ),
+  );
+  await writeFile(
+    join(consumer, "package.json"),
+    JSON.stringify({ name: "mprog-consumer", type: "module", private: true }),
+  );
+  npm(
+    [
+      "install",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      join(work, pack.filename),
+    ],
+    consumer,
+  );
   const installed = join(consumer, "node_modules", "mprog.ts");
   assert.equal((await lstat(installed)).isSymbolicLink(), false);
-  assert.deepEqual(await readFile(join(installed, "LICENSE")), await readFile(join(root, "LICENSE")));
+  assert.deepEqual(
+    await readFile(join(installed, "LICENSE")),
+    await readFile(join(root, "LICENSE")),
+  );
 
-  await writeFile(join(consumer, "main.ts"), [
-    'import { double } from "./double.tmacro" with { type: "macro" };',
-    "export const x: number = double(21);",
-  ].join("\n"));
-  await writeFile(join(consumer, "double.tmacro"), [
-    'import type { Quote } from "mprog.ts/meta";',
-    "export function double(n: number): Quote<number> { return quote { ~{n * 2} }; }",
-  ].join("\n"));
-  await writeFile(join(consumer, "api.types.ts"), [
-    'import type { CompilerOptions, compileProject } from "mprog.ts";',
-    'import type { Quote } from "mprog.ts/meta";',
-    'import { double } from "./double.tmacro" with { type: "macro" };',
-    "declare const run: typeof compileProject;",
-    "// @ts-expect-error The mapped signature accepts number, not string.",
-    "double('not a number');",
-    "// @ts-expect-error The mapped result is number, not any or string.",
-    "const invalid: string = double(21);",
-    "export const plan: CompilerOptions = { entry: 'main.ts', files: {} };",
-    "// @ts-expect-error An object with source text isn't a fragment",
-    "const forged: Quote<string> = {source: 'oops'};",
-  ].join("\n"));
-  await writeFile(join(consumer, "tsconfig.json"), JSON.stringify({
-    compilerOptions: { strict: true, target: "es2023", module: "nodenext", noEmit: true, types: [] },
-    include: ["*.ts", "*.tmacro"],
-    contentMappers: [{ package: "mprog.ts", extensions: [".tmacro"] }],
-  }));
+  await writeFile(
+    join(consumer, "main.ts"),
+    [
+      'import { double } from "./double.tmacro" with { type: "macro" };',
+      "export const x: number = double(21);",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(consumer, "double.tmacro"),
+    [
+      'import type { Quote } from "mprog.ts/meta";',
+      "export function double(n: number): Quote<number> { return quote { ~{n * 2} }; }",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(consumer, "api.types.ts"),
+    [
+      'import type { CompilerOptions, compileProject } from "mprog.ts";',
+      'import type { Quote } from "mprog.ts/meta";',
+      'import { double } from "./double.tmacro" with { type: "macro" };',
+      "declare const run: typeof compileProject;",
+      "// @ts-expect-error The mapped signature accepts number, not string.",
+      "double('not a number');",
+      "// @ts-expect-error The mapped result is number, not any or string.",
+      "const invalid: string = double(21);",
+      "export const plan: CompilerOptions = { entry: 'main.ts', files: {} };",
+      "// @ts-expect-error An object with source text isn't a fragment",
+      "const forged: Quote<string> = {source: 'oops'};",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(consumer, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        target: "es2023",
+        module: "nodenext",
+        noEmit: true,
+        types: [],
+      },
+      include: ["*.ts", "*.tmacro"],
+      contentMappers: [{ package: "mprog.ts", extensions: [".tmacro"] }],
+    }),
+  );
 
   // Only the shipped mapper is allowed to run. tsc itself is installed *here*,
   // as a locked runtime dependency of the tarball, never read from the checkout.
@@ -85,11 +146,27 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   npm(["exec", "--offline", "--", "mprog", "build", "main.ts"], consumer);
   const emitted = await readFile(join(consumer, "dist/main.js"), "utf8");
   assert.doesNotMatch(emitted, /double\.tmacro|mprog\.ts\/meta/);
-  assert.equal(node(["--input-type=module", "-e", 'import {x} from "./dist/main.js"; console.log(x)'], consumer).trim(), "42");
-  assert.equal(node(["--input-type=module", "-e", 'import {compileProject} from "mprog.ts"; console.log(typeof compileProject)'], consumer).trim(), "function");
+  assert.equal(
+    node(
+      ["--input-type=module", "-e", 'import {x} from "./dist/main.js"; console.log(x)'],
+      consumer,
+    ).trim(),
+    "42",
+  );
+  assert.equal(
+    node(
+      [
+        "--input-type=module",
+        "-e",
+        'import {compileProject} from "mprog.ts"; console.log(typeof compileProject)',
+      ],
+      consumer,
+    ).trim(),
+    "function",
+  );
 });
 
-test("removing a source module produces the same tarball as a clean build", async t => {
+test("removing a source module produces the same tarball as a clean build", async (t) => {
   const work = await mkdtemp(join(tmpdir(), "mprog dirty dist "));
   t.after(() => rm(work, { recursive: true, force: true }));
   // The build fixture shares only the toolchain. Its sources, output and
@@ -104,7 +181,7 @@ test("removing a source module produces the same tarball as a clean build", asyn
   await writeFile(join(work, "dist/keep.txt"), "not generated");
   await writeFile(source, "export const former = 1;\n");
   npm(["run", "build"], work);
-  const previous = (await readdir(work)).find(p => p.startsWith(".mprog-previous-dist-"));
+  const previous = (await readdir(work)).find((p) => p.startsWith(".mprog-previous-dist-"));
   assert.ok(previous, "pre-existing unowned output must be retained");
   assert.equal(await readFile(join(work, previous, "dist/keep.txt"), "utf8"), "not generated");
   assert.ok(existsSync(join(work, "dist/former-module.js")));
@@ -115,8 +192,14 @@ test("removing a source module produces the same tarball as a clean build", asyn
   await writeFile(join(work, "editors/vscode/local-preview.vsix"), "a developer build");
   await writeFile(join(work, "docs/design/draft-unused.md"), "a draft, not package documentation");
   const dirty = pack();
-  assert.ok(!dirty.files.some(f => /\.vsix$|^docs\/design\/draft-/.test(f.path)), "checkout-only artifacts must not ship");
-  assert.ok(!dirty.files.some(f => f.path.startsWith("dist/former-module.")), "removed module leaked into the tarball");
+  assert.ok(
+    !dirty.files.some((f) => /\.vsix$|^docs\/design\/draft-/.test(f.path)),
+    "checkout-only artifacts must not ship",
+  );
+  assert.ok(
+    !dirty.files.some((f) => f.path.startsWith("dist/former-module.")),
+    "removed module leaked into the tarball",
+  );
   await rm(join(work, "dist"), { recursive: true });
   assert.match(dirty.integrity, /^sha512-/);
   assert.equal(dirty.integrity, pack().integrity, "tarball depends on build history");
@@ -126,7 +209,11 @@ test("removing a source module produces the same tarball as a clean build", asyn
   await writeFile(join(outside, "canary"), "kept");
   await symlink(outside, join(work, "dist/nested-link"), "junction");
   npm(["run", "build"], work);
-  assert.deepEqual(await readdir(outside), ["canary"], "clean must not descend through a nested link");
+  assert.deepEqual(
+    await readdir(outside),
+    ["canary"],
+    "clean must not descend through a nested link",
+  );
 
   await rm(join(work, "dist"), { recursive: true });
   await symlink(outside, join(work, "dist"), "junction");

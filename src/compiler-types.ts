@@ -1,5 +1,24 @@
 /** Compiler-facing macro ABI. Type metadata belongs to a single active invocation. */
-export type ReflectedKind = "string" | "number" | "boolean" | "bigint" | "symbol" | "null" | "undefined" | "void" | "never" | "any" | "unknown" | "literal" | "union" | "intersection" | "array" | "tuple" | "object" | "function" | "other";
+export type ReflectedKind =
+  | "string"
+  | "number"
+  | "boolean"
+  | "bigint"
+  | "symbol"
+  | "null"
+  | "undefined"
+  | "void"
+  | "never"
+  | "any"
+  | "unknown"
+  | "literal"
+  | "union"
+  | "intersection"
+  | "array"
+  | "tuple"
+  | "object"
+  | "function"
+  | "other";
 export interface ReflectedField {
   readonly name: string;
   readonly kind: ReflectedKind;
@@ -24,16 +43,24 @@ export interface InvocationSite {
 export interface PreparedMacroModule {
   readonly shim: string;
   readonly typeParams: Readonly<Record<string, readonly string[]>>;
-  invoke(name: string, args: readonly unknown[], types: Readonly<Record<string, ReflectedType>>, site: InvocationSite): string | Promise<string>;
+  invoke(
+    name: string,
+    args: readonly unknown[],
+    types: Readonly<Record<string, ReflectedType>>,
+    site: InvocationSite,
+  ): string | Promise<string>;
 }
 export interface CompilerOptions {
   readonly entry: string;
-  readonly files: Readonly<Record<string,string>>;
+  readonly files: Readonly<Record<string, string>>;
   readonly maxRounds?: number;
-  readonly prepareModule?: (filename:string, source:string)=>PreparedMacroModule|Promise<PreparedMacroModule>;
+  readonly prepareModule?: (
+    filename: string,
+    source: string,
+  ) => PreparedMacroModule | Promise<PreparedMacroModule>;
 }
 export interface CompileResult {
-  readonly expanded: Record<string,string>;
-  readonly js: Record<string,string>;
+  readonly expanded: Record<string, string>;
+  readonly js: Record<string, string>;
   readonly rounds: number;
 }

@@ -8,15 +8,38 @@ declare const identifier: unique symbol;
 declare const reflected: unique symbol;
 
 /** Unevaluated expression of application type T, carrying its lexical bindings. */
-export interface Quote<T> { readonly [quote]: T }
+export interface Quote<T> {
+  readonly [quote]: T;
+}
 /** A sequence of target statements; not an expression returning void. */
-export interface Statements { readonly [statements]: true }
+export interface Statements {
+  readonly [statements]: true;
+}
 /** A generated name with identity. Reuse the same value to refer to its binder. */
-export interface Identifier { readonly [identifier]: true }
+export interface Identifier {
+  readonly [identifier]: true;
+}
 
-type Kind = "string" | "number" | "boolean" | "bigint" | "symbol" | "null"
-  | "undefined" | "void" | "never" | "any" | "unknown" | "literal" | "union"
-  | "intersection" | "array" | "tuple" | "object" | "function" | "other";
+type Kind =
+  | "string"
+  | "number"
+  | "boolean"
+  | "bigint"
+  | "symbol"
+  | "null"
+  | "undefined"
+  | "void"
+  | "never"
+  | "any"
+  | "unknown"
+  | "literal"
+  | "union"
+  | "intersection"
+  | "array"
+  | "tuple"
+  | "object"
+  | "function"
+  | "other";
 interface Field {
   readonly name: string;
   readonly kind: Kind;

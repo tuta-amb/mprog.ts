@@ -30,6 +30,8 @@ jobs:
       - name: Select the project npm version
         run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
       - run: npm ci
+      - name: Check formatting, lint rules and imports
+        run: npm run lint
       - run: npm test
       - run: npm run test:pack
       - run: npm run demo

@@ -45,10 +45,14 @@ The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the 
 
 | Command | What it checks |
 | --- | --- |
+| `npm run lint` | Read-only Biome gate: formatting, lint rules and import order. Warnings fail CI. |
+| `npm run format` / `npm run fix` | Format in place, or format plus apply Biome’s safe fixes. |
 | `npm test` | Strict project check, compiled output and all serial source/CLI/native-editor and conformance tests. |
 | `npm run test:conformance` | The nested language and package contract fixtures, without the larger regression suite. |
 | `npm run test:pack` | A real tarball installed in an unrelated path with spaces, with no dev dependencies or source-tree links. Runs the installed compiler's mapper, checks the public types, builds using the installed CLI, then executes the result. |
 | `npm run demo` | The validator example end to end. |
+
+JavaScript, TypeScript, JSON and YAML use two spaces and a 100-column line width. [Biome’s rules](https://github.com/tuta-amb/mprog.ts/blob/main/biome.jsonc) apply to tests, build scripts, declarations and editor code too. The custom `.tmacro` syntax is checked by mprog and the native TypeScript tools, not reformatted as ordinary TypeScript. npm owns the generated lockfile.
 
 The package build replaces the repository’s generated `dist/` only after TypeScript compiles successfully. Keep hand-written files elsewhere. An unmarked pre-existing `dist/` is preserved at the path printed by the build; a symlink at `dist/` is refused. This does not change the application CLI’s output directory.
 

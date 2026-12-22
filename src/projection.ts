@@ -4,10 +4,30 @@
  * positions. No macro implementation is evaluated while constructing a projection.
  * All offsets are JS/TypeScript UTF-16 code units, half-open.
  */
-import { readMacro, type Range, type QuoteRegion, type HoleRegion, type Region, type ProjectionDiagnostic } from "./reader.ts";
-export type { Range, Slot, QuoteRegion, HoleRegion, Region, ProjectionDiagnostic } from "./reader.ts";
+import {
+  type HoleRegion,
+  type ProjectionDiagnostic,
+  type QuoteRegion,
+  type Range,
+  type Region,
+  readMacro,
+} from "./reader.ts";
 
-export interface VerbatimSpan { sourceStart: number; generatedStart: number; length: number; stage: number }
+export type {
+  HoleRegion,
+  ProjectionDiagnostic,
+  QuoteRegion,
+  Range,
+  Region,
+  Slot,
+} from "./reader.ts";
+
+export interface VerbatimSpan {
+  sourceStart: number;
+  generatedStart: number;
+  length: number;
+  stage: number;
+}
 export interface Projection {
   text: string;
   /** End of projected implementation, immediately before synthetic declarations. */
@@ -18,7 +38,9 @@ export interface Projection {
   /** A witness checked in build scope, and where its placeholder actually occurs. */
   relocated: { sourceStart: number; sourceEnd: number; generatedUse: number }[];
 }
-export interface SourceEdit extends Range { text: string }
+export interface SourceEdit extends Range {
+  text: string;
+}
 export interface LowerOptions {
   edits?: readonly SourceEdit[];
   /** @deprecated Intrinsic edits are always resolved by the checker. */
@@ -29,10 +51,12 @@ export interface LowerOptions {
 
 function helperPrefix(source: string, names: ReadonlySet<string>) {
   let p = "__tmacro_";
-  while (source.includes(p) || [...names].some(n => n.startsWith(p))) p += "_";
+  while (source.includes(p) || [...names].some((n) => n.startsWith(p))) {
+    p += "_";
+  }
   return p;
 }
-function declarations(p:string) {
+function declarations(p: string) {
   return `\nimport type * as ${p}meta from "mprog.ts/meta";
 declare function ${p}scope<T>(body:()=>T):T;
 declare function ${p}quote<T>(body:()=>T): ${p}meta.Quote<T>;
@@ -48,40 +72,54 @@ export {};
 }
 
 export function projectMacro(source: string): Projection {
-  const {roots,quotes,diagnostics,names}=readMacro(source);
+  const { roots, quotes, diagnostics, names } = readMacro(source);
   const relocated: Projection["relocated"] = [];
-  const p=helperPrefix(source,names),spans:VerbatimSpan[]=[];
-  let text="";
-  function raw(lo:number,hi:number,stage:number) {
-    if(hi<=lo)return;
-    spans.push({sourceStart:lo,generatedStart:text.length,length:hi-lo,stage});
-    text+=source.slice(lo,hi);
+  const p = helperPrefix(source, names);
+  const spans: VerbatimSpan[] = [];
+  let text = "";
+  function raw(lo: number, hi: number, stage: number) {
+    if (hi <= lo) {
+      return;
+    }
+    spans.push({ sourceStart: lo, generatedStart: text.length, length: hi - lo, stage });
+    text += source.slice(lo, hi);
   }
-  function body(lo:number,hi:number,children:Region[],stage:number,owner?:QuoteRegion) {
+  function body(lo: number, hi: number, children: Region[], stage: number, owner?: QuoteRegion) {
     function copy(start: number, end: number) {
       const stop = owner?.inertSemicolon;
-      if (stop === undefined || stop < start || stop >= end) { raw(start,end,stage); return; }
-      raw(start,stop,stage); text += " "; raw(stop+1,end,stage);
+      if (stop === undefined || stop < start || stop >= end) {
+        raw(start, end, stage);
+        return;
+      }
+      raw(start, stop, stage);
+      text += " ";
+      raw(stop + 1, end, stage);
     }
-    let pos=lo;
-    for(const child of children) {
-      copy(pos,child.start);
-      if(child.tag==="quote") quote(child,stage);
-      else hole(child,stage,owner);
-      pos=child.end;
+    let pos = lo;
+    for (const child of children) {
+      copy(pos, child.start);
+      if (child.tag === "quote") {
+        quote(child, stage);
+      } else {
+        hole(child, stage, owner);
+      }
+      pos = child.end;
     }
-    copy(pos,hi);
+    copy(pos, hi);
   }
-  const contents = (h: HoleRegion, stage: number) => body(h.bodyStart, h.bodyEnd, h.children, stage);
+  const contents = (h: HoleRegion, stage: number) =>
+    body(h.bodyStart, h.bodyEnd, h.children, stage);
   function hole(h: HoleRegion, stage: number, q?: QuoteRegion) {
     const name = q && bindings.get(q)?.get(h);
     text += " "; // `typeof~{value}` must not merge with a synthetic identifier.
     if (h.category === "type" || name !== undefined) {
-      relocated.push({sourceStart:h.bodyStart, sourceEnd:h.bodyEnd, generatedUse:text.length});
+      relocated.push({ sourceStart: h.bodyStart, sourceEnd: h.bodyEnd, generatedUse: text.length });
       text += (name ?? `${p}type<typeof ${p}t${h.start}>`) + " ";
       return;
     }
-    if (h.groupCall) text += "(";
+    if (h.groupCall) {
+      text += "(";
+    }
     text += p + (h.category === "stmt" ? "stmt" : "expr") + "((";
     contents(h, stage - 1);
     text += h.groupCall ? "\n)))" : "\n))";
@@ -93,33 +131,40 @@ export function projectMacro(source: string): Projection {
     // native scope. Runtime identifier ownership is checked by token identity.
     const spelling = (h: HoleRegion) => source.slice(h.bodyStart, h.bodyEnd).trim();
     const binders = new Map<string, string>();
-    for (const h of q.holes) if (h.category === "ident" && !binders.has(spelling(h))) {
-      binders.set(spelling(h), `${p}name_${q.start}_${h.start}`);
+    for (const h of q.holes) {
+      if (h.category === "ident" && !binders.has(spelling(h))) {
+        binders.set(spelling(h), `${p}name_${q.start}_${h.start}`);
+      }
     }
     const names = new Map<HoleRegion, string>();
     for (const h of q.holes) {
       const name = binders.get(spelling(h));
-      if (name && h.category !== "type") names.set(h, name);
+      if (name && h.category !== "type") {
+        names.set(h, name);
+      }
     }
     bindings.set(q, names);
-    const witnesses = q.holes.filter(h => h.category === "type" || names.has(h));
+    const witnesses = q.holes.filter((h) => h.category === "type" || names.has(h));
     if (witnesses.length) {
-      text += p+"scope(()=>{";
+      text += p + "scope(()=>{";
       for (const h of witnesses) {
-        text += h.category === "type" ? `const ${p}t${h.start}=(` : p+"id((";
-        contents(h,stage);
+        text += h.category === "type" ? `const ${p}t${h.start}=(` : p + "id((";
+        contents(h, stage);
         text += h.category === "type" ? "\n);" : "\n));";
       }
       text += "return ";
     }
-    text+=p+(q.kind==="expr"?"quote(()=>(":"statements(()=>{");
-    body(q.bodyStart,q.bodyEnd,q.children,stage+1,q);
-    text+=q.kind==="expr"?"\n))":"\n})";
-    if(witnesses.length)text+=";})";
+    text += p + (q.kind === "expr" ? "quote(()=>(" : "statements(()=>{");
+    body(q.bodyStart, q.bodyEnd, q.children, stage + 1, q);
+    text += q.kind === "expr" ? "\n))" : "\n})";
+    if (witnesses.length) {
+      text += ";})";
+    }
   }
-  body(0,source.length,roots,0);
-  const implementationEnd=text.length; text+=declarations(p);
-  return {text,implementationEnd,spans,quotes,diagnostics,relocated};
+  body(0, source.length, roots, 0);
+  const implementationEnd = text.length;
+  text += declarations(p);
+  return { text, implementationEnd, spans, quotes, diagnostics, relocated };
 }
 
 /**
@@ -127,67 +172,115 @@ export function projectMacro(source: string): Projection {
  * is data passed to the runtime; splice callbacks execute in the enclosing
  * stage. The compiler supplies resolved-symbol edits/metadata for hygiene.
  */
-export function lowerMacro(source:string,options:LowerOptions={}):string {
-  const {roots,quotes,diagnostics}=readMacro(source);
-  if(diagnostics.length)throw new SyntaxError(diagnostics.map(d=>d.message+" (offset "+d.start+")").join("\n"));
-  const edits:SourceEdit[]=[...(options.edits??[])];
-  for(const {inertSemicolon:pos} of quotes) {
-    if(pos!==undefined) edits.push({start:pos,end:pos+1,text:" "});
+export function lowerMacro(source: string, options: LowerOptions = {}): string {
+  const { roots, quotes, diagnostics } = readMacro(source);
+  if (diagnostics.length) {
+    throw new SyntaxError(
+      diagnostics.map((d) => d.message + " (offset " + d.start + ")").join("\n"),
+    );
   }
-  edits.sort((a,b)=>a.start-b.start||b.end-a.end);
-  function slice(start:number,end:number) {
-    let ret="",pos=start;
-    for(const e of edits) {
-      if(e.start<pos||e.end>end||e.start>=end)continue;
-      ret+=source.slice(pos,e.start)+e.text;pos=e.end;
+  const edits: SourceEdit[] = [...(options.edits ?? [])];
+  for (const { inertSemicolon: pos } of quotes) {
+    if (pos !== undefined) {
+      edits.push({ start: pos, end: pos + 1, text: " " });
     }
-    return ret+source.slice(pos,end);
   }
-  function convert(lo:number,hi:number,children:Region[]):string {
-    let out="",pos=lo;
-    for(const r of children) {
-      out+=slice(pos,r.start);
-      if(r.tag!=="quote")throw new SyntaxError("Splice outside quote.");
-      const chunks:Range[]=[],holes=r.holes,values:string[]=[];
-      let start=r.bodyStart;
-      for(const h of holes) {
-        chunks.push({start,end:h.start});start=h.end;
-        values.push("()=>("+convert(h.bodyStart,h.bodyEnd,h.children)+"\n)");
+  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+  function slice(start: number, end: number) {
+    let ret = "";
+    let pos = start;
+    for (const e of edits) {
+      if (e.start < pos || e.end > end || e.start >= end) {
+        continue;
       }
-      chunks.push({start,end:r.bodyEnd});
-      const staticParts=chunks.map(c=>slice(c.start,c.end));
-      const meta=options.meta?.(r.start,chunks,holes);
-      out+=(options.runtimeName??"__rt")+".quote("+JSON.stringify(r.kind)+","+JSON.stringify(staticParts)+",["+values.join(",")+"],"+JSON.stringify(holes.map(h=>h.category))+(meta===undefined?"":","+JSON.stringify(meta))+")";
-      pos=r.end;
+      ret += source.slice(pos, e.start) + e.text;
+      pos = e.end;
     }
-    return out+slice(pos,hi);
+    return ret + source.slice(pos, end);
   }
-  return convert(0,source.length,roots);
+  function convert(lo: number, hi: number, children: Region[]): string {
+    let out = "";
+    let pos = lo;
+    for (const r of children) {
+      out += slice(pos, r.start);
+      if (r.tag !== "quote") {
+        throw new SyntaxError("Splice outside quote.");
+      }
+      const chunks: Range[] = [];
+      const holes = r.holes;
+      const values: string[] = [];
+      let start = r.bodyStart;
+      for (const h of holes) {
+        chunks.push({ start, end: h.start });
+        start = h.end;
+        values.push("()=>(" + convert(h.bodyStart, h.bodyEnd, h.children) + "\n)");
+      }
+      chunks.push({ start, end: r.bodyEnd });
+      const staticParts = chunks.map((c) => slice(c.start, c.end));
+      const meta = options.meta?.(r.start, chunks, holes);
+      out +=
+        (options.runtimeName ?? "__rt") +
+        ".quote(" +
+        JSON.stringify(r.kind) +
+        "," +
+        JSON.stringify(staticParts) +
+        ",[" +
+        values.join(",") +
+        "]," +
+        JSON.stringify(holes.map((h) => h.category)) +
+        (meta === undefined ? "" : "," + JSON.stringify(meta)) +
+        ")";
+      pos = r.end;
+    }
+    return out + slice(pos, hi);
+  }
+  return convert(0, source.length, roots);
 }
 
 /** Map edits only when the entire span is verbatim; never return an edit into
  * scaffolding or smear it across a quote/splice boundary. */
 export function originalRange(p: Projection, pos: number, length: number): Range | undefined {
-  if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(length) || pos < 0 || length < 0 ||
-      pos + length > p.implementationEnd) return;
+  if (
+    !Number.isSafeInteger(pos) ||
+    !Number.isSafeInteger(length) ||
+    pos < 0 ||
+    length < 0 ||
+    pos + length > p.implementationEnd
+  ) {
+    return;
+  }
   if (length > 0) {
-    const span = p.spans.find(s => pos >= s.generatedStart && pos + length <= s.generatedStart + s.length);
-    if (!span) return;
+    const span = p.spans.find(
+      (s) => pos >= s.generatedStart && pos + length <= s.generatedStart + s.length,
+    );
+    if (!span) {
+      return;
+    }
     const start = span.sourceStart + pos - span.generatedStart;
-    return {start, end:start + length};
+    return { start, end: start + length };
   }
   // Insertions at a synthetic seam have a different answer depending on
   // which side owns the cursor. Don't guess. Genuine document ends are safe.
-  if (!p.spans.length && pos === 0 && p.implementationEnd === 0) return {start:0, end:0};
-  for (const [i,s] of p.spans.entries()) {
+  if (!p.spans.length && pos === 0 && p.implementationEnd === 0) {
+    return { start: 0, end: 0 };
+  }
+  for (const [i, s] of p.spans.entries()) {
     const last = s.generatedStart + s.length;
-    if (pos < s.generatedStart || pos > last) continue;
+    if (pos < s.generatedStart || pos > last) {
+      continue;
+    }
     const offset = s.sourceStart + pos - s.generatedStart;
     const next = p.spans[i + 1];
-    if ((pos > s.generatedStart && pos < last) ||
-        (pos === 0 && offset === 0) || (pos === p.implementationEnd && pos === last) ||
-        (pos === last && next?.generatedStart === pos && next.sourceStart === offset && next.stage === s.stage)) {
-      return {start:offset, end:offset};
+    if (
+      (pos > s.generatedStart && pos < last) ||
+      (pos === 0 && offset === 0) ||
+      (pos === p.implementationEnd && pos === last) ||
+      (pos === last &&
+        next?.generatedStart === pos &&
+        next.sourceStart === offset &&
+        next.stage === s.stage)
+    ) {
+      return { start: offset, end: offset };
     }
   }
 }

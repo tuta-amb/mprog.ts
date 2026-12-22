@@ -1,0 +1,70 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    // .tmacro has its own parser. Never run the TypeScript formatter over quotes/splices.
+    // npm owns lockfile layout; npm ci checks it. Keep all hand-written JS, TS, JSON and YAML.
+    "includes": [
+      "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx,json,jsonc,yaml,yml}",
+      "!**/package-lock.json"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100,
+    "lineEnding": "lf"
+  },
+  "javascript": {
+    "formatter": {
+      "arrowParentheses": "always",
+      "quoteStyle": "double",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  },
+  "assist": { "actions": { "source": { "organizeImports": "on" } } },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noUselessUndefinedInitialization": "error",
+        "useArraySome": "error",
+        "useArrayFind": "error"
+      },
+      "correctness": {
+        "noUnusedFunctionParameters": "error",
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error",
+        "useImportExtensions": "error"
+      },
+      "style": {
+        "noNestedTernary": "error",
+        "noParameterAssign": "error",
+        "useBlockStatements": "error",
+        "useConsistentBuiltinInstantiation": "error",
+        "useExportType": "error",
+        "useImportType": "error",
+        "useNodejsImportProtocol": "error",
+        "useSingleVarDeclarator": "error",
+        "useThrowNewError": "error"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noFocusedTests": "error",
+        "noSkippedTests": "error",
+        "noTsIgnore": "error"
+      }
+    }
+  },
+  "overrides": [
+    {
+      // In declaration files an explicit export list (even empty) keeps other
+      // ambient declarations private. Dropping it can expose nominal brand keys.
+      "includes": ["**/*.d.{ts,cts,mts}"],
+      "linter": { "rules": { "complexity": { "noUselessEmptyExport": "off" } } }
+    }
+  ]
+}
