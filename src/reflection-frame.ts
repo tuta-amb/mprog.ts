@@ -129,6 +129,13 @@ export function createReflectionFrame(typeArgs?: TypeArguments) {
     }
     return own(raw as ReflectedType, syntax);
   }
+  function adopt<T>(witness: Type<T>): Type<T> {
+    const entry = owners.get(witness)?.();
+    if (!entry) {
+      throw new Error("Expected a live reflected type token");
+    }
+    return own<T>(entry.raw, entry.spelling);
+  }
   function getTypeArg<T = unknown>(name: string): Type<T> {
     const args = live().args;
     let raw: unknown;
@@ -145,6 +152,7 @@ export function createReflectionFrame(typeArgs?: TypeArguments) {
   }
   return {
     type,
+    adopt,
     getTypeArg,
     close() {
       state = undefined;

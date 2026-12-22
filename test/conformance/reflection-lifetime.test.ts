@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compileProject } from "../../src/compiler.ts";
+import { createReflectionFrame } from "../../src/reflection-frame.ts";
 
 const meta = 'import {getTypeArg, type Quote, type Type} from "mprog.ts/meta";';
 async function buildsWith(implementation: string) {
@@ -53,4 +54,29 @@ test("a quote cannot smuggle an expired type witness through module state", asyn
       export function read(): Quote<number> { return saved; }`),
     /expired.*(?:invocation|frame)|(?:invocation|frame).*expired/i,
   );
+});
+
+test("promoting a live requirement copies its evidence, without reviving a child's aliases", () => {
+  const caller = createReflectionFrame();
+  const child = createReflectionFrame();
+  const raw = {
+    get name() {
+      throw new Error("promoting must not read a display name");
+    },
+    get syntax() {
+      throw new Error("promoting must not read a display spelling");
+    },
+    kind: "number",
+  };
+  const original = child.type<number>("number", raw);
+  const promoted = caller.adopt(original);
+  assert.notEqual(original, promoted);
+  assert.equal(caller.adopt(original), promoted);
+  child.close();
+  assert.throws(() => original.kind, /expired/iu);
+  assert.throws(() => caller.adopt(original), /expired/iu);
+  assert.equal(promoted.kind, "number");
+  assert.throws(() => caller.adopt({} as typeof original), /live reflected type token/iu);
+  caller.close();
+  assert.throws(() => promoted.kind, /expired/iu);
 });
