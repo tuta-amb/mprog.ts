@@ -146,7 +146,7 @@ test("free binding identity is preserved only inside the original lexical scope"
   const outer = rt.quote(
     "expr",
     [a, ";})()"],
-    [() => (leaked = rt.quote("expr", ["x"], [], [], inner))],
+    [(scope) => (leaked = rt.quote("expr", ["x"], [], [], inner, scope))],
     ["expr"],
     local,
   );
