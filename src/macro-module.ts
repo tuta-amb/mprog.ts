@@ -141,6 +141,7 @@ export async function prepareMacroModule(filename: string, source: string) {
         { cause: e },
       );
     } finally {
+      runtime.close();
       active = previous;
     }
   }
