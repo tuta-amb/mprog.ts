@@ -184,7 +184,8 @@ export function analyzeMacroDefinition(filename: string, source: string) {
     checker,
     meta,
     runtimeName,
-    projection.relocated,
+    projection,
+    source,
   );
   diagnostics.push(...semantics.diagnostics);
   let contract: MacroShim | undefined;

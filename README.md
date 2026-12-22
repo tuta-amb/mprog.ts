@@ -60,7 +60,11 @@ forcing a nested macro for constant data.
 Independent files expand in project-relative path order (UTF-16 code units),
 then in source order within each file. TypeScript suppression comments still
 apply to ordinary application code; they cannot disable the macro boundary’s
-argument and result checks.
+argument and result checks. A strict data argument must have a checked TypeScript
+type, including the `const` declarations that supply its value. If a suppressed
+missing type leaves an entire conditional uncheckable, the driver rejects it
+even if its selected branch is a literal. An explicitly authored `any` keeps
+its ordinary TypeScript meaning.
 
 ## Development
 

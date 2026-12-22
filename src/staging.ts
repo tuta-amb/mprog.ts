@@ -3,9 +3,11 @@ import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
 import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+import { generatedOwners } from "./generated-owners.ts";
 import type { GlobalMeaning } from "./global-binding.ts";
 import { receiverOwner } from "./lexical-owner.ts";
-import { type RelocatedWitness, witnessScopes } from "./witness-scope.ts";
+import type { Projection } from "./projection.ts";
+import { witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
   sourceStart: number;
@@ -15,7 +17,13 @@ export interface MappedSpan {
 }
 type Range = { start: number; end: number };
 type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & { id: string; name: string; role: Role; meaning?: GlobalMeaning };
+type Annotation = Range & {
+  id: string;
+  name: string;
+  role: Role;
+  meaning?: GlobalMeaning;
+  fixedKey?: boolean;
+};
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -197,7 +205,7 @@ export function privateRuntimeName(file: ast.SourceFile): string {
   }
   visit(file);
   let name = "__rt";
-  while (identifiers.has(name)) {
+  while (identifiers.has(name) || identifiers.has(`${name}$scope`)) {
     name += "_";
   }
   return name;
@@ -212,13 +220,15 @@ export function analyzeStaging(
   c: Checker,
   metaFile: ast.SourceFile,
   runtimeName: string,
-  relocated: readonly RelocatedWitness[],
+  projection: Projection,
+  source: string,
 ) {
-  const witness = witnessScopes(file, c, map, relocated);
+  const witness = witnessScopes(file, c, map, projection.relocated);
+  const owners = generatedOwners(filename, source, file, c, map, projection);
   const edits: Rewrite[] = [];
   const annotations: Annotation[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
-  const scopes = new Map<string, Range>();
+  const scopes = new Map<string, Range & { pinned?: string }>();
   const canonicalModule = c.getSymbolOfSourceFile(metaFile.fileName);
   if (!canonicalModule) {
     throw new Error(`TypeScript did not resolve the metadata module: ${metaFile.fileName}`);
@@ -316,6 +326,10 @@ export function analyzeStaging(
     const owner = nativeOwner ?? receiverOwner(n);
     const atHole = witness.receiver(mapped.start, owner);
     const actual = atHole ? receiverOwner(atHole) : owner;
+    if (mapped.stage > 0) {
+      const context = atHole ?? n;
+      owners.record(mapped.start, "value", receiverOwner(context), context);
+    }
     if ((actual ? map.fromGenerated(actual.getStart())?.stage : 0) !== mapped.stage) {
       report(
         n,
@@ -340,6 +354,9 @@ export function analyzeStaging(
     const declared = symbol?.declarations[0]?.resolve();
     const atHole = witness.receiver(mapped.start, declared);
     const owner = atHole ? receiverOwner(atHole, "type") : declared;
+    if (mapped.stage > 0) {
+      owners.record(mapped.start, "type", owner, atHole ?? n);
+    }
     const name = owner && (nameOf(owner) ?? owner.getFirstToken());
     const binding = name?.getSourceFile() === file && map.fromGenerated(name.getStart());
     if (binding && binding.stage !== mapped.stage) {
@@ -368,6 +385,9 @@ export function analyzeStaging(
   function checkPrivateBrand(n: ast.PrivateIdentifier, mapped: { start: number; stage: number }) {
     const symbol = witness.privateBrand(n, mapped.start, c.getSymbolAtLocation(n));
     const declaration = symbol?.declarations[0]?.resolve();
+    if (mapped.stage > 0) {
+      owners.record(mapped.start, n.text, declaration, n);
+    }
     const name = declaration && nameOf(declaration);
     const binding = name && name.getSourceFile() === file && map.fromGenerated(name.getStart());
     if (binding && binding.stage !== mapped.stage) {
@@ -465,9 +485,21 @@ export function analyzeStaging(
           } else {
             role = shorthand ? "shorthand" : "ref";
           }
-          annotations.push({ start: mapped.start, end: originalEnd, name: n.text, id, role });
+          const pinned = ast.isParameterPropertyDeclaration(decl, decl.parent);
+          annotations.push({
+            start: mapped.start,
+            end: originalEnd,
+            name: n.text,
+            id,
+            role,
+            fixedKey: (declaration && pinned) || undefined,
+          });
           const scope = bindingScope(decl);
-          scopes.set(id, { start: scope.getStart(), end: scope.end });
+          scopes.set(id, {
+            start: scope.getStart(),
+            end: scope.end,
+            pinned: pinned ? n.text : undefined,
+          });
         }
       }
       // undefined and globalThis have native symbols but may have no declaration.
@@ -536,21 +568,41 @@ export function analyzeStaging(
     n.forEachChild(walk);
   }
   walk(file);
+  // Only native parameter properties have an unrenameable lexical spelling.
+  // Two nested constructors can pin the same key; the outer parameter is no
+  // longer representable by name within the inner one. Ordinary declarations
+  // stay available through alpha-renaming, regardless of spelling.
+  const ordered = [...scopes].sort(([, a], [, b]) => b.start - a.start || a.end - b.end);
+  const ownership = owners.finish();
   return {
     edits,
     diagnostics,
-    meta(_quoteStart: number, chunks: readonly Range[], holes: readonly Range[]) {
+    meta(quoteStart: number, chunks: readonly Range[], holes: readonly Range[]) {
       return {
+        owners: ownership.get(quoteStart),
         chunks: chunks.map((chunk) =>
           annotations
             .filter((a) => a.start >= chunk.start && a.end <= chunk.end)
             .map((a) => ({ ...a, start: a.start - chunk.start, end: a.end - chunk.start })),
         ),
         visible: holes.map((hole) => {
-          const pos = map.closestGenerated(hole.start);
-          return [...scopes.entries()]
-            .filter(([, scope]) => scope.start <= pos && pos <= scope.end)
-            .map(([id]) => id);
+          const pos = projection.holeSites.get(hole.start) ?? map.closestGenerated(hole.start);
+          const pinned = new Set<string>();
+          const visible: string[] = [];
+          for (const [id, scope] of ordered) {
+            if (
+              pos < scope.start ||
+              pos >= scope.end ||
+              (scope.pinned && pinned.has(scope.pinned))
+            ) {
+              continue;
+            }
+            if (scope.pinned) {
+              pinned.add(scope.pinned);
+            }
+            visible.push(id);
+          }
+          return visible;
         }),
       };
     },

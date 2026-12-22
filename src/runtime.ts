@@ -6,6 +6,7 @@
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
 import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type { QuoteOwners } from "./generated-owners.ts";
 import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
 import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
 
@@ -23,9 +24,12 @@ export interface BindingEdit {
   readonly id: string;
   readonly name: string;
   readonly meaning?: GlobalMeaning;
+  /** TS parameter properties are simultaneously local bindings and observable keys. */
+  readonly fixedKey?: boolean;
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
+  readonly owners?: QuoteOwners;
   readonly trailingTerminator?: boolean;
   readonly leadingTerminators?: readonly boolean[];
   readonly chunks?: readonly (readonly BindingEdit[])[];
@@ -37,6 +41,9 @@ interface Binding {
   hint: string;
   dynamic: boolean;
   fresh: boolean;
+  fixedKey?: boolean;
+  id?: string;
+  owner?: string;
 }
 type Piece =
   | string
@@ -70,8 +77,24 @@ export function captureExpression(capture: CapturedExpression): Quote {
     free: new Set(),
   }) as Quote;
 }
-function escaped(b: Binding): never {
-  throw new Error(`Binding '${b.hint}' escaped its lexical scope`);
+function escaped(b: Binding, at = ""): never {
+  throw new Error(`${at}Binding '${b.hint}' escaped its lexical scope`);
+}
+
+// The compiler passes this immutable lexical frame through the generated
+// splice parameter. An authored JS closure then captures it by ordinary
+// lexical scope, even when a later evaluation calls that same closure.
+interface Scope {
+  readonly bindings: ReadonlyMap<string, Binding>;
+  readonly parent?: Scope;
+}
+function bindingIn(scope: Scope | undefined, id: string, instance?: Binding) {
+  for (let frame = scope; frame; frame = frame.parent) {
+    const binding = frame.bindings.get(id);
+    if (binding && (!instance || binding === instance)) {
+      return binding;
+    }
+  }
 }
 
 const keywords = new Set(
@@ -137,34 +160,37 @@ export function createRuntime(options: RuntimeOptions = {}) {
   const reflection = createReflectionFrame(options.typeArgs);
   // Every invocation gets its own dynamic stack; only the current hole's
   // lexical environment is inherited by the code constructing nested quotes.
-  let active: Map<string, Binding> = new Map();
   function quote(
     kind: "expr",
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Quote;
   function quote(
     kind: "stmt",
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Statements;
   function quote(
     kind: QuoteKind,
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Quote | Statements;
   function quote(
     kind: QuoteKind,
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta: QuoteMeta = {},
+    parents?: Scope,
   ): Quote | Statements {
     if (kind !== "expr" && kind !== "stmt") {
       throw new Error("Invalid quote kind");
@@ -180,11 +206,28 @@ export function createRuntime(options: RuntimeOptions = {}) {
         "Quote chunks, splices, categories or scope metadata have incompatible lengths",
       );
     }
-    const parents = active;
     const own = new Map<string, Binding>();
     const bound = new Set<Binding>();
     const refs = new Set<Binding>();
     const parts: Piece[] = [];
+    for (const decl of meta.owners?.declarations ?? []) {
+      const stamp = {
+        hint: decl.label,
+        dynamic: false,
+        fresh: false,
+        id: decl.id,
+        owner: decl.role,
+      };
+      own.set(decl.id, stamp);
+      bound.add(stamp);
+    }
+    for (const use of meta.owners?.requires ?? []) {
+      const stamp = bindingIn(parents, use.id);
+      if (!stamp) {
+        throw new Error(`Generated syntax has no enclosing owner for its ${use.label}`);
+      }
+      refs.add(stamp);
+    }
     const edits = chunks.map((s, i) => {
       const ordered = [...(meta.chunks?.[i] ?? [])].sort((a, b) => a.start - b.start);
       let last = 0;
@@ -201,7 +244,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         if (e.role === "declare" || e.role === "bindShorthand") {
           let binding = own.get(e.id);
           if (!binding) {
-            binding = { hint: e.name, dynamic: false, fresh: true };
+            binding = { hint: e.name, dynamic: false, fresh: true, fixedKey: e.fixedKey, id: e.id };
             own.set(e.id, binding);
           }
           bound.add(binding);
@@ -214,12 +257,34 @@ export function createRuntime(options: RuntimeOptions = {}) {
       (decl ? bound : refs).add(b);
       parts.push({ bind: b, decl });
     };
-    function append(tree: Tree, visible: Set<Binding>) {
+    function append(tree: Tree, visible: Set<Binding>, site?: QuoteOwners["sites"][number]) {
       // Free references never bind by textual coincidence. Each insertion of
       // the *same* piece of syntax gets a new copy of its local declarations.
+      const at = site ? `${site.at}: ` : "";
       for (const b of tree.free) {
         if (!b.dynamic && !visible.has(b)) {
-          escaped(b);
+          // Missing here is not the same as impossible: a plain helper like
+          // quote { ~{v} + 1 } must pass open syntax on to its real use.
+          const closesHere =
+            bound.has(b) || (b.id && own.has(b.id) && !bindingIn(parents, b.id, b));
+          const masksFixed =
+            b.fixedKey && [...visible].some((v) => bound.has(v) && v.fixedKey && v.hint === b.hint);
+          if (closesHere || masksFixed || (b.owner && site?.barriers.includes(b.owner))) {
+            if (b.owner) {
+              throw new Error(`${at}Splice would change the owner of its ${b.hint}`);
+            }
+            if (b.fixedKey) {
+              throw new Error(
+                `${at}Generated parameter property '${b.hint}' would escape or be captured by a different binding at this splice`,
+              );
+            }
+            escaped(b, at);
+          }
+        }
+        if (b.owner) {
+          // Implicit references produce no identifier piece but must retain
+          // their provenance through every enclosing fragment until closed.
+          refs.add(b);
         }
       }
       const fresh = new Map<Binding, Binding>();
@@ -230,6 +295,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
         parts.push("(");
       }
       for (const p of tree.parts) {
+        if (
+          typeof p !== "string" &&
+          "global" in p &&
+          p.meaning === "value" &&
+          [...visible].some((b) => bound.has(b) && b.fixedKey && b.hint === p.global)
+        ) {
+          throw new Error(
+            `Global '${p.global}' would bind to a generated parameter property at this splice`,
+          );
+        }
         if (typeof p === "string" || !("bind" in p)) {
           parts.push(p);
         } else {
@@ -248,12 +323,18 @@ export function createRuntime(options: RuntimeOptions = {}) {
         if (edit.role === "global") {
           parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
-          const b = own.get(edit.id) ?? parents.get(edit.id);
+          const b = own.get(edit.id) ?? bindingIn(parents, edit.id);
           if (!b) {
             throw new Error(`Binding '${edit.name}' escaped its lexical scope`);
           }
           if (edit.role === "shorthand" || edit.role === "bindShorthand") {
-            parts.push(s.slice(edit.start, edit.end), ": ");
+            // Colon-form __proto__ is a prototype setter in an object literal;
+            // shorthand is always an own data property, even for this key.
+            const key =
+              edit.role === "shorthand" && edit.name === "__proto__"
+                ? '["__proto__"]'
+                : s.slice(edit.start, edit.end);
+            parts.push(key, ": ");
           }
           atom(b, edit.role === "declare" || edit.role === "bindShorthand");
         }
@@ -264,19 +345,15 @@ export function createRuntime(options: RuntimeOptions = {}) {
         break;
       }
       const env = new Map<string, Binding>();
-      for (const id of meta.visible?.[i] ?? []) {
-        const b = own.get(id) ?? parents.get(id);
+      const site = meta.owners?.sites[i];
+      const visibleIds = meta.visible?.[i] ?? [];
+      for (const id of site ? [...visibleIds, ...site.visible] : visibleIds) {
+        const b = own.get(id) ?? bindingIn(parents, id);
         if (b) {
           env.set(id, b);
         }
       }
-      active = env;
-      let value: unknown;
-      try {
-        value = holes[i]();
-      } finally {
-        active = parents;
-      }
+      const value = holes[i]({ bindings: env, parent: parents });
       const category = categories?.[i] ?? "expr";
       const visible = new Set(env.values());
       const tt = object(value) ? trees.get(value) : undefined;
@@ -284,7 +361,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       switch (category) {
         case "expr":
           if (tt?.kind === "expr") {
-            append(tt, visible);
+            append(tt, visible, site);
           } else if (ident) {
             atom(ident, false);
           } else {
@@ -296,7 +373,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
             parts.push("\n;\n");
           }
           if (tt?.kind === "expr") {
-            append(tt, visible);
+            append(tt, visible, site);
             parts.push("\n;\n");
             break;
           }
@@ -309,7 +386,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
               );
             }
             parts.push("\n");
-            append(t, visible);
+            append(t, visible, site);
             parts.push("\n");
           }
           break;
@@ -361,6 +438,8 @@ export function createRuntime(options: RuntimeOptions = {}) {
         for (const m of source.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
           used.add(m[0]);
         }
+      } else if ("bind" in p && p.bind.fixedKey) {
+        used.add(p.bind.hint);
       } else if ("global" in p) {
         if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
@@ -371,6 +450,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
     let n = 0;
     const names = new Map<Binding, string>();
     function nameFor(b: Binding) {
+      if (b.fixedKey) {
+        return b.hint;
+      }
       let name = names.get(b);
       if (name) {
         return name;
