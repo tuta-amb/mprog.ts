@@ -26,7 +26,6 @@ import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import {
   checkedResultOperand,
-  type ResultBoundary,
   resultWitnessPrefix,
   unsuppressedText,
   verifyBoundaries,
@@ -34,6 +33,7 @@ import {
 import { publicTypeBoundary } from "./compiler-public-types.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
+import { type PendingResult, rebaseResults } from "./compiler-result-stack.ts";
 import type {
   CompileResult,
   CompilerOptions,
@@ -101,7 +101,13 @@ function edited(text: string, edits: readonly CaptureEdit[]) {
   pieces.push(text.slice(0, cursor));
   return pieces.reverse().join("");
 }
-function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): Scan {
+function inspect(
+  file: string,
+  source: string,
+  sf: ast.SourceFile,
+  c: Checker,
+  scope?: { readonly start: number; readonly end: number },
+): Scan {
   const names = new Set<string>();
   const bindings = new Map<number, MacroImport>();
   const spellings = new Set<string>();
@@ -159,6 +165,13 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
     plan.imports.push({ start: stmt.getStart(), end: stmt.end, text: "export {};" });
   }
   function visit(n: ast.Node, underMacro: boolean): void {
+    if (scope && (n.getStart() < scope.start || n.end > scope.end)) {
+      if (ast.isIdentifier(n)) {
+        names.add(n.text);
+      }
+      n.forEachChild((child) => visit(child, false));
+      return;
+    }
     if (ast.isImportDeclaration(n)) {
       return;
     }
@@ -336,28 +349,20 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }).trim(),
     );
   };
+  // An outer result must remain unsealed until its surviving descendants
+  // settle. Checking only a hypothetical child's public call loses flow effects.
+  const pending: PendingResult[] = [];
   function apply(file: string, changes: readonly CaptureEdit[]) {
     const source = sources.get(file);
     if (source === undefined) {
       throw new Error("Missing project source: " + file);
     }
     const text = edited(source, changes);
+    rebaseResults(pending, file, changes);
     ledger.apply(file, changes);
     revised.add(file);
     sources.set(file, text);
   }
-  // Each demanded result receives a native, check-only witness. It occupies
-  // exactly this application slot; its helper is removed before JS emission.
-  let proof:
-    | {
-        file: string;
-        start: number;
-        end: number;
-        boundary: ResultBoundary;
-        directNever: boolean;
-        seal: CaptureEdit[];
-      }
-    | undefined;
   let rounds = 0;
   let erased = false;
   while (true) {
@@ -422,25 +427,37 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         }),
       );
     }
-    function attest(plans: readonly Scan[]) {
+    function attest(
+      plans: readonly Scan[],
+      only?: {
+        readonly file: string;
+        readonly ranges: readonly { readonly start: number; readonly end: number }[];
+      },
+    ) {
       const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
       const files = live.flatMap(({ file, parsed }) => {
         const roots = rootsByFile.get(file) ?? [];
-        if (!revised.has(file) && roots.length === 0) {
+        if (only ? file !== only.file : !revised.has(file) && roots.length === 0) {
           return [];
         }
         return [
           {
             source: parsed,
             contains: (position: number) =>
-              ledger.depth(file, position) > 0 ||
-              roots.some(({ node }) => node.getStart() <= position && position < node.end),
+              only
+                ? only.ranges.some((r) => r.start <= position && position < r.end)
+                : ledger.depth(file, position) > 0 ||
+                  roots.some(({ node }) => node.getStart() <= position && position < node.end),
           },
         ];
       });
       return verifyBoundaries(files, checkedOverlay, diagnostics);
     }
-    if (proof) {
+    const proof = pending.at(-1);
+    const plans = live
+      .filter(({ file }) => !file.endsWith(".d.ts") && (!proof || proof.file === file))
+      .map(({ file, text, parsed }) => inspect(file, text, parsed, checker, proof?.operand));
+    if (proof && !plans.some((p) => p.roots.length)) {
       const source = program.getSourceFile(abs(proof.file));
       // A temporary wrapper around a direct never-returning call changes
       // native control flow. Only the witness is an obligation here. The next
@@ -451,7 +468,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           .getSemanticDiagnostics(abs(proof.file))
           .filter((d) => start <= d.pos && d.pos < end),
       );
-      attest([]);
+      attest([], { file: proof.file, ranges: [{ start, end }] });
       let operand = source && checkedResultOperand(source, proof.boundary, checker);
       if (!operand) {
         const location = ledger.origin(proof.file, start);
@@ -459,6 +476,10 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
         );
       }
+      let seal: CaptureEdit[] = [
+        { start, end: proof.operand.start, text: proof.prefix },
+        { start: proof.operand.end, end, text: proof.suffix },
+      ];
       if (proof.directNever) {
         while (ast.isParenthesizedExpression(operand)) {
           operand = operand.expression;
@@ -471,20 +492,17 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           ) {
             // Even parentheses around the *whole* call disable native never
             // narrowing. Keep the original callee, arguments and their effects.
-            proof.seal = [
+            seal = [
               { start, end: operand.getStart(), text: "" },
               { start: operand.end, end, text: "" },
             ];
           }
         }
       }
-      apply(proof.file, proof.seal);
-      proof = undefined;
+      pending.pop();
+      apply(proof.file, seal);
       continue;
     }
-    const plans = live
-      .filter(({ file }) => !file.endsWith(".d.ts"))
-      .map(({ file, text, parsed }) => inspect(file, text, parsed, checker));
     if (plans.some((p) => p.annotations.length)) {
       for (const p of plans) {
         if (p.annotations.length) {
@@ -493,9 +511,24 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
       continue;
     }
-    diagnostics(program.getSemanticDiagnostics());
-    const verifyAlias = attest(plans);
     const p = plans.find((plan) => plan.roots.length);
+    const active =
+      proof && p
+        ? {
+            file: p.file,
+            ranges: p.roots.map(({ node }) => ({ start: node.getStart(), end: node.end })),
+          }
+        : undefined;
+    if (active) {
+      diagnostics(
+        program
+          .getSemanticDiagnostics(abs(active.file))
+          .filter((d) => active.ranges.some((r) => r.start <= d.pos && d.pos < r.end)),
+      );
+    } else {
+      diagnostics(program.getSemanticDiagnostics());
+    }
+    const verifyAlias = attest(plans, active);
     if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
         program,
@@ -596,7 +629,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         const before = left + resultWitnessPrefix(contract);
         const operandEnd = start + before.length + result.text.length;
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
-        proof = {
+        const nextProof: PendingResult = {
           file: p.file,
           start,
           end: operandEnd + after.length,
@@ -607,18 +640,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           },
           directNever:
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
-          seal: [
-            {
-              start,
-              end: start + before.length,
-              text: needsValueBoundary(node) ? "((void 0, (" : "((",
-            },
-            {
-              start: operandEnd,
-              end: operandEnd + after.length,
-              text: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
-            },
-          ],
+          operand: { start: start + before.length, end: operandEnd },
+          prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
+          suffix: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
         };
         apply(p.file, [
           {
@@ -633,6 +657,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             })),
           },
         ]);
+        pending.push(nextProof);
       } catch (e) {
         const original = ledger.origin(
           p.file,
