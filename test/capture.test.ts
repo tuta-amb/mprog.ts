@@ -126,8 +126,8 @@ test("a captured call must retain the selected overload, not just its displayed 
     function work(o: A | B) {if (o.tag === "a") return mark(o.f(1));}
   `;
   assert.throws(
-    () => relocate(source, `((o: B) => (${hole}))({tag: "b", f: String})`),
-    /binding|overload/i,
+    () => relocate(source, `(() => {o = {tag: "b", f: String}; return (${hole});})()`),
+    /native overload/i,
   );
 });
 
@@ -137,4 +137,30 @@ test("private names keep their class brand even on an any-typed receiver", () =>
     () => relocate(source, `new class {#x=2; read(){return (${hole})}}().read()`),
     /brand|binding.*#x/i,
   );
+});
+
+test("a polymorphic this type cannot acquire a different class owner", () => {
+  const source = prelude + "class A {work() {return mark(null as unknown as this)}}";
+  relocate(source, `(() => (${hole}))()`);
+  assert.throws(
+    () => relocate(source, `new class B {read() {return (${hole})}}().read()`),
+    /owner.*this/i,
+  );
+});
+
+test("implicit arguments and new.target survive arrows, but not a new function boundary", () => {
+  for (const operand of ["arguments.length", "new.target"]) {
+    const source = prelude + `function work() {return mark(${operand})}`;
+    relocate(source, `(() => (${hole}))()`);
+    assert.throws(
+      () => relocate(source, `(function() {return (${hole})})()`),
+      /owner.*(arguments|new.target)/i,
+    );
+  }
+});
+
+test("a captured await cannot retarget another async function", () => {
+  const source = prelude + "async function work() {return mark(await 3)}";
+  relocate(source, `((${hole}) + 1)`);
+  assert.throws(() => relocate(source, `(async () => (${hole}))()`), /owner.*await/i);
 });

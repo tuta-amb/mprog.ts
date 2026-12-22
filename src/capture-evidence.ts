@@ -112,6 +112,13 @@ export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Fa
   ) {
     return owner(receiverOwner(n));
   }
+  if (ts.isThisTypeNode(n)) {
+    // In a method's type annotation, polymorphic this belongs to the native
+    // class/interface, not to an arrow or an ordinary method's value receiver.
+    return owner(
+      checker.getSymbolAtLocation(n)?.declarations[0]?.resolve() ?? receiverOwner(n, "type"),
+    );
+  }
   if (ts.isMetaProperty(n) && n.keywordToken === ts.SyntaxKind.ImportKeyword) {
     return owner(undefined);
   }
