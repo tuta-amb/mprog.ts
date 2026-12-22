@@ -1,0 +1,74 @@
+{
+  "name": "mprog.ts",
+  "version": "0.1.0",
+  "description": "Staged, typed macros for TypeScript 7: quote, splice, reflect, expand.",
+  "license": "Unlicense",
+  "packageManager": "npm@11.21.3",
+  "type": "module",
+  "engines": {
+    "node": ">=24.2.0"
+  },
+  "bin": {
+    "mprog": "dist/cli.js",
+    "tsmacro": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/compiler.d.ts",
+      "import": "./dist/compiler.js"
+    },
+    "./meta": {
+      "types": "./meta.d.ts"
+    }
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "dist/**/*.js.map",
+    "meta.d.ts",
+    "examples/validator/*.tmacro",
+    "examples/validator/*.ts",
+    "examples/validator/package.json",
+    "examples/validator/tsconfig.json",
+    "editors",
+    "README.md",
+    "docs"
+  ],
+  "typescript": {
+    "contentMapper": {
+      "exec": [
+        "node",
+        "dist/mapper.js"
+      ],
+      "extensions": [
+        ".tmacro"
+      ],
+      "compilerOptions": []
+    }
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "build": "node scripts/build.mjs",
+    "test": "npm run check && npm run build && node --test --test-concurrency=1 test.ts \"test/**/*.test.ts\"",
+    "test:conformance": "npm run build && node --test --test-concurrency=1 \"test/conformance/**/*.test.ts\"",
+    "test:cli": "node --test --test-concurrency=1 test/cli.test.ts",
+    "test:pack": "node --test --test-concurrency=1 test/pack.test.mjs",
+    "demo": "node src/cli.ts build examples/validator/main.ts && node examples/validator/dist/main.js",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "typescript": "7.1.2",
+    "vscode-jsonrpc": "8.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tuta-amb/mprog.ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tuta-amb/mprog.ts/issues"
+  },
+  "homepage": "https://github.com/tuta-amb/mprog.ts#readme"
+}

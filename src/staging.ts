@@ -1,0 +1,247 @@
+/** Staging operates on native TypeScript symbols; no textual binding heuristics. */
+import * as ast from "typescript/ast";
+import { SymbolFlags, type Checker, type Symbol as TsSymbol } from "typescript/sync";
+import { witnessScopes, type RelocatedWitness } from "./witness-scope.ts";
+import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+
+export interface MappedSpan {
+  sourceStart: number; generatedStart: number; length: number; stage: number;
+}
+type Range = {start:number; end:number};
+type Role = "declare"|"ref"|"shorthand"|"bindShorthand"|"global";
+type Annotation = Range & {id:string;name:string;role:Role};
+export type Rewrite = Range & {text:string};
+
+export class SourceMap {
+  readonly byGenerated: readonly MappedSpan[];
+  readonly bySource: readonly MappedSpan[];
+  constructor(spans: readonly MappedSpan[]) {
+    this.byGenerated=[...spans].filter(s=>s.length>0).sort((a,b)=>a.generatedStart-b.generatedStart);
+    this.bySource=[...this.byGenerated].sort((a,b)=>a.sourceStart-b.sourceStart);
+  }
+  private locate(spans: readonly MappedSpan[], field:"sourceStart"|"generatedStart",pos:number) {
+    let l=0,r=spans.length;
+    while(l<r){const m=(l+r)>>>1;if(spans[m]![field]<=pos)l=m+1;else r=m;}
+    return l-1;
+  }
+  fromGenerated(pos:number){
+    const a=this.byGenerated[this.locate(this.byGenerated,"generatedStart",pos)];
+    return a&&pos<a.generatedStart+a.length ? {start:a.sourceStart+pos-a.generatedStart,stage:a.stage} : undefined;
+  }
+  closestSource(pos:number):number {
+    const exact=this.fromGenerated(pos); if(exact)return exact.start;
+    const i=this.locate(this.byGenerated,"generatedStart",pos), before=this.byGenerated[i],after=this.byGenerated[i+1];
+    if(!before)return after?.sourceStart??0;
+    if(!after || pos-(before.generatedStart+before.length)<after.generatedStart-pos)return before.sourceStart+before.length;
+    return after.sourceStart;
+  }
+  closestGenerated(pos:number):number {
+    const i=this.locate(this.bySource,"sourceStart",pos),before=this.bySource[i],after=this.bySource[i+1];
+    if(!before)return after?.generatedStart??0;
+    if(pos<before.sourceStart+before.length)return before.generatedStart+pos-before.sourceStart;
+    if(!after || pos-(before.sourceStart+before.length)<after.sourceStart-pos)return before.generatedStart+before.length;
+    return after.generatedStart;
+  }
+}
+
+function lexicalDeclaration(d:ast.Node){
+  return ast.isVariableDeclaration(d)||ast.isParameterDeclaration(d)||ast.isBindingElement(d)||
+    ast.isFunctionDeclaration(d)||ast.isFunctionExpression(d)||ast.isClassLikeDeclaration(d)||
+    ast.isTypeAliasDeclaration(d)||ast.isInterfaceDeclaration(d)||ast.isTypeParameterDeclaration(d)||
+    ast.isEnumDeclaration(d)||ast.isModuleDeclaration(d)||ast.isImportSpecifier(d)||ast.isImportClause(d)||ast.isNamespaceImport(d);
+}
+function nameOf(d:ast.Node):ast.Node|undefined { return (d as ast.Node & {name?:ast.Node}).name; }
+function bindingScope(decl:ast.Node):ast.Node {
+  // Pattern elements inherit the scope of the whole declaration.
+  let d=decl; while(ast.isBindingElement(d)) d=d.parent.parent;
+  if(ast.isParameterDeclaration(d)||ast.isTypeParameterDeclaration(d))return d.parent;
+  if(ast.isFunctionExpression(d)||ast.isClassExpression(d))return d;
+  let p=d.parent;
+  const functionScoped=ast.isVariableDeclaration(d)&&ast.isVariableDeclarationList(p)&&!(p.flags&ast.NodeFlags.BlockScoped);
+  while(!ast.isSourceFile(p)){
+    if(ast.isFunctionLike(p)||!functionScoped&&(ast.isBlock(p)||ast.isCaseBlock(p)||
+      ast.isForStatement(p)||ast.isForOfStatement(p)||ast.isForInStatement(p)||ast.isCatchClause(p)))return p;
+    p=p.parent;
+  }
+  return p;
+}
+function nonReference(n:ast.Identifier):boolean {
+  const p=n.parent;
+  if(ast.isPropertyAccessExpression(p)&&p.name===n || ast.isQualifiedName(p)&&p.right===n ||
+      ast.isMetaProperty(p)&&p.name===n)return true;
+  if(ast.isBindingElement(p)&&p.propertyName===n)return true;
+  if((ast.isPropertyAssignment(p)||ast.isPropertySignatureDeclaration(p)||ast.isPropertyDeclaration(p)||
+      ast.isMethodDeclaration(p)||ast.isMethodSignatureDeclaration(p)||ast.isGetAccessorDeclaration(p)||
+      ast.isSetAccessorDeclaration(p)||ast.isEnumMember(p))&&p.name===n)return true;
+  return (ast.isLabeledStatement(p)||ast.isBreakStatement(p)||ast.isContinueStatement(p))&&p.label===n;
+}
+
+export function privateRuntimeName(file: ast.SourceFile): string {
+  // Identifier.text is decoded by the native scanner (including Unicode escapes).
+  // Check authored bindings too: a macro may quite legitimately name one __rt.
+  const identifiers = new Set<string>();
+  function visit(n: ast.Node): void {
+    if (ast.isIdentifier(n)) identifiers.add(n.text);
+    n.forEachChild(visit);
+  }
+  visit(file);
+  let name = "__rt";
+  while (identifiers.has(name)) name += "_";
+  return name;
+}
+
+/** Resolve each authored token before releasing the native snapshot. Only
+ * serializable binding metadata is carried forward to the runtime. */
+export function analyzeStaging(filename: string, map: SourceMap, file: ast.SourceFile, c: Checker,
+    metaFile: ast.SourceFile, runtimeName: string, relocated: readonly RelocatedWitness[]) {
+  const witness = witnessScopes(file, c, map, relocated);
+  const edits: Rewrite[] = [], annotations: Annotation[] = [];
+  const diagnostics: DefinitionDiagnostic[] = [];
+  const scopes = new Map<string, Range>();
+  const canonicalModule = c.getSymbolOfSourceFile(metaFile.fileName)!;
+  const metaExports = new Map(c.getExportsOfModule(canonicalModule).map(s => [s.id, s.name]));
+
+  function canonicalExport(symbol: TsSymbol | undefined) {
+    if (!symbol) return;
+    const target = symbol.flags & SymbolFlags.Alias ? c.getAliasedSymbol(symbol) : symbol;
+    return metaExports.get(target.id);
+  }
+  function importedReflection(expression: ast.Expression): boolean {
+    // A value whose *type* is typeof Meta can be an entirely different object.
+    // Inspect the binding of the receiver, not just the selected member symbol.
+    let callee = expression;
+    while (ast.isParenthesizedExpression(callee)) callee = callee.expression;
+    if (ast.isIdentifier(callee)) {
+      const value = c.getSymbolAtLocation(callee);
+      return !!(value && value.flags & SymbolFlags.Alias && canonicalExport(value) === "getTypeArg");
+    }
+    if (!ast.isPropertyAccessExpression(callee) && !ast.isElementAccessExpression(callee)) return false;
+    const name = ast.isPropertyAccessExpression(callee) ? callee.name :
+      ast.isStringLiteral(callee.argumentExpression) ? callee.argumentExpression : undefined;
+    let base = callee.expression;
+    while (ast.isParenthesizedExpression(base)) base = base.expression;
+    if (!name || name.text !== "getTypeArg" || !ast.isIdentifier(base)) return false;
+    const receiver = c.getSymbolAtLocation(base);
+    return !!(receiver && receiver.flags & SymbolFlags.Alias && c.getAliasedSymbol(receiver).id === canonicalModule.id);
+  }
+  function sourceLocation(n: ast.Node, message: string): DefinitionLocation | undefined {
+    const start = map.fromGenerated(n.getStart());
+    if (!start) return;
+    return { file: filename, start: start.start, length: n.end - n.getStart(), message };
+  }
+  function report(n: ast.Node, code: DefinitionDiagnostic["code"], message: string, cause?: ast.Node) {
+    const location = sourceLocation(n, message);
+    if (!location) return;
+    const related = cause && sourceLocation(cause, "Declared here.");
+    diagnostics.push({ ...location, code, related: related ? [related] : [] });
+  }
+  function receiverOwner(n: ast.Node) {
+    let p = n.parent;
+    while (p && !ast.isSourceFile(p)) {
+      if (ast.isFunctionLike(p) && !ast.isArrowFunction(p) || ast.isClassLikeDeclaration(p)) return p;
+      p = p.parent;
+    }
+  }
+  function lexicalSymbol(n: ast.Identifier) {
+    const p = n.parent;
+    return ast.isShorthandPropertyAssignment(p) && p.name === n
+      ? c.getShorthandAssignmentValueSymbol(p) : c.getSymbolAtLocation(n);
+  }
+  function checkReceiver(n: ast.Node, mapped: { start: number; stage: number }) {
+    // Projection arrows don't supply a receiver. Shorthand {arguments} has
+    // the same value symbol as a bare read, distinct from its property key.
+    if (ast.isIdentifier(n) && lexicalSymbol(n)?.declarations.length) return;
+    // TS resolves new.target to its actual constructor/function, even when
+    // anonymous. The 'target' token is *not* a lexical identifier to rename.
+    const nativeOwner = ast.isMetaProperty(n) ? c.getSymbolAtLocation(n)?.declarations[0]?.resolve() : undefined;
+    const owner = nativeOwner ?? receiverOwner(n);
+    const atHole = witness.receiver(mapped.start, owner);
+    const actual = atHole ? receiverOwner(atHole) : owner;
+    if ((actual ? map.fromGenerated(actual.getStart())?.stage : 0) !== mapped.stage) {
+      report(n, "MP_STAGE", `Stage error: '${n.getText()}' cannot capture a receiver across stages`,
+        actual && (nameOf(actual) ?? actual.getFirstToken()));
+    }
+  }
+  function checkPrivateBrand(n: ast.PrivateIdentifier, mapped: { start: number; stage: number }) {
+    const symbol = witness.privateBrand(n, mapped.start, c.getSymbolAtLocation(n));
+    const declaration = symbol?.declarations[0]?.resolve();
+    const name = declaration && nameOf(declaration);
+    const binding = name && name.getSourceFile() === file && map.fromGenerated(name.getStart());
+    if (binding && binding.stage !== mapped.stage) {
+      report(n, "MP_STAGE", `Stage error: the private brand '${n.text}' belongs to a class at stage ${binding.stage}, not stage ${mapped.stage}.`, name);
+    }
+  }
+  function walk(n: ast.Node): void {
+    const mapped = map.fromGenerated(n.getStart());
+    if (mapped && (n.kind === ast.SyntaxKind.ThisKeyword || n.kind === ast.SyntaxKind.SuperKeyword ||
+        ast.isMetaProperty(n) && n.keywordToken === ast.SyntaxKind.NewKeyword ||
+        ast.isIdentifier(n) && n.text === "arguments" && !nonReference(n))) checkReceiver(n, mapped);
+    if (mapped && ast.isPrivateIdentifier(n)) checkPrivateBrand(n, mapped);
+    if(ast.isIdentifier(n)&&mapped&&!nonReference(n)){
+      const p=n.parent;
+      const shorthand=ast.isShorthandPropertyAssignment(p)&&p.name===n;
+      const projected = lexicalSymbol(n);
+      const symbol = witness.resolve(n, mapped.start, projected);
+      const decl=symbol?.declarations[0]?.resolve();
+      const name=decl&&nameOf(decl);
+      const local=decl?.getSourceFile().fileName===file.fileName;
+      const bound=name&&local&&map.fromGenerated(name.getStart());
+      if(symbol && decl && lexicalDeclaration(decl) && bound && mapped.stage!==bound.stage) {
+        const hint = mapped.stage === 0 ? "Keep it in generated code, or pass a quote of it to a build-time helper." :
+          ast.isTypeParameterDeclaration(decl) ? `Capture getTypeArg<${n.text}>() at build time and splice its type witness.` :
+          ast.isPartOfTypeNode(n) ? "Use an application-stage type or splice an explicit type witness." :
+          "Splice admissible build-time data or syntax instead of capturing the binding.";
+        report(n, "MP_STAGE", `Stage error: '${n.text}' is declared at stage ${bound.stage} but referenced at stage ${mapped.stage}. ${hint}`, name);
+      }
+      else if (symbol && symbol.id !== projected?.id && bound) {
+        report(n, "MP_STAGE", `The moved witness would change the binding of '${n.text}'. Bind it explicitly at the build stage.`, name);
+      }
+      if(symbol && decl && name && lexicalDeclaration(decl) && mapped.stage>0){
+        const originalEnd=mapped.start+(n.end-n.getStart());
+        if(bound){
+          const declaration=name.getStart()===n.getStart();
+          const id="b"+bound.start;
+          const bindShorthand=declaration&&ast.isBindingElement(p)&&!p.propertyName&&!p.dotDotDotToken&&ast.isObjectBindingPattern(p.parent);
+          annotations.push({start:mapped.start,end:originalEnd,name:n.text,id,role:bindShorthand?"bindShorthand":declaration?"declare":shorthand?"shorthand":"ref"});
+          const scope=bindingScope(decl);
+          scopes.set(id,{start:scope.getStart(),end:scope.end});
+        }else if(!local){
+          annotations.push({start:mapped.start,end:originalEnd,name:n.text,id:n.text,role:"global"});
+        }
+      }
+    }
+    if (mapped && mapped.stage === 0 && ast.isCallExpression(n)) {
+      const callee = n.expression;
+      if (importedReflection(callee)) {
+        const t = n.typeArguments?.[0];
+        const param = t && ast.isTypeReferenceNode(t) && ast.isIdentifier(t.typeName) && !t.typeArguments?.length
+          ? c.getSymbolAtLocation(t.typeName)?.declarations[0]?.resolve() : undefined;
+        const def = param?.parent;
+        if (n.arguments.length || n.typeArguments?.length !== 1 || !param || !ast.isTypeParameterDeclaration(param) ||
+            !def || !ast.isFunctionDeclaration(def) || !ast.isSourceFile(def.parent) ||
+            !def.modifiers?.some(m => m.kind === ast.SyntaxKind.ExportKeyword)) {
+          report(t ?? callee, "MP_INTRINSIC", "getTypeArg<T>() needs a declared type parameter of the enclosing macro.");
+        } else {
+          const end = map.fromGenerated(n.end - 1);
+          if (end) edits.push({ start: mapped.start, end: end.start + 1, text: `${runtimeName}.getTypeArg(${JSON.stringify(param.name.text)})` });
+          else report(callee, "MP_INTRINSIC", "Could not locate the authored reflection call.");
+        }
+      }
+    }
+    n.forEachChild(walk);
+  }
+  walk(file);
+  return {
+    edits, diagnostics,
+    meta(_quoteStart:number,chunks:readonly Range[],holes:readonly Range[]){
+      return {
+        chunks:chunks.map(chunk=>annotations.filter(a=>a.start>=chunk.start&&a.end<=chunk.end)
+          .map(a=>({...a,start:a.start-chunk.start,end:a.end-chunk.start}))),
+        visible:holes.map(hole=>{
+          const pos=map.closestGenerated(hole.start);
+          return [...scopes.entries()].filter(([,scope])=>scope.start<=pos&&pos<=scope.end).map(([id])=>id);
+        })
+      };
+    }
+  };
+}

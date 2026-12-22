@@ -1,0 +1,9 @@
+{
+  "name": "TypeScript Staged Macros",
+  "scopeName": "source.tmacro",
+  "patterns": [
+    {"name":"keyword.control.quote.tmacro","match":"\\bquote\\b(?=\\s*\\{)"},
+    {"name":"keyword.operator.splice.tmacro","match":"~(?=\\s*\\{)"},
+    {"include":"source.ts"}
+  ]
+}

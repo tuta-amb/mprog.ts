@@ -1,0 +1,108 @@
+/**
+ * TypeScript 7.1 content mapper. This process sees *text*, never a capability
+ * to invoke a macro. In particular do not use the executable module loader here.
+ */
+import {
+  createMessageConnection, ResponseError, ErrorCodes, StreamMessageReader, StreamMessageWriter,
+} from "vscode-jsonrpc/node.js";
+import { originalRange, projectMacro } from "./projection.ts";
+import { makeShim, MacroContractError } from "./compiler-shim.ts";
+
+type SourceSegment = [virtualStart:number, virtualLength:number, sourceStart:number, sourceLength:number, kind:0, features?:number];
+interface VirtualFile { text:string; extension:".ts"; mappings:SourceSegment[] }
+interface MapperDiagnostic { messageText:string; start:number; length:number; code:number }
+interface Transform extends VirtualFile { supplemental?:VirtualFile[]; diagnostics?:MapperDiagnostic[] }
+
+/** Remove only the rejected project-wide effects. Spaces preserve UTF-16
+ * geometry and line endings; no editable segment may cover those spaces. */
+function isolateEffects(file: VirtualFile, effects: MacroContractError["projectEffects"]): VirtualFile {
+  if (!effects.length) return file;
+  let pos = 0, text = "";
+  for (const { start, end } of effects) { // disjoint top-level declarations in source order
+    text += file.text.slice(pos, start) + file.text.slice(start, end).replace(/[^\r\n\u2028\u2029]/g, " ");
+    pos = end;
+  }
+  const mappings: SourceSegment[] = [];
+  for (const [v, size, s] of file.mappings) {
+    let cursor = v;
+    const until = (end: number) => {
+      if (cursor < end) mappings.push([cursor, end-cursor, s+cursor-v, end-cursor, 0]);
+    };
+    for (const effect of effects) {
+      if (effect.end <= cursor) continue;
+      if (effect.start >= v+size) break;
+      until(effect.start);
+      cursor = effect.end;
+    }
+    until(v+size);
+  }
+  return { ...file, text: text + file.text.slice(pos), mappings };
+}
+
+/**
+ * A caller imports the canonical file, so it sees the expanded return types.
+ * TypeScript checks the supplemental implementation and routes editor requests
+ * into its verbatim spans. Only those spans can accept source edits.
+ */
+export function transformMacro(source: string): Transform {
+  const projected = projectMacro(source);
+  const implementation: VirtualFile = {
+    extension: ".ts",
+    text: projected.text,
+    // Every listed span is copied text, not a guess at a source location.
+    // Omit synthetic glue entirely so the host cannot edit it.
+    mappings: projected.spans.filter(s => s.length > 0)
+      .map(s => [s.generatedStart, s.length, s.sourceStart, s.length, 0]),
+  };
+  const diagnostics = projected.diagnostics.map(d => ({
+    code: 1001, messageText: d.message, start: d.start, length: d.length,
+  }));
+  const supplemental = [implementation];
+  try {
+    const { shim, names } = makeShim(projected.text.slice(0, projected.implementationEnd));
+    const bindings: SourceSegment[] = [];
+    for (const n of names) {
+      const r = originalRange(projected, n.projectedStart, n.length);
+      if (!r || source.slice(r.start, r.end) !== shim.slice(n.shimStart, n.shimStart + n.length)) continue;
+      // TS 7.1 SpanMapFeature: definition, type definition, implementation,
+      // references, highlights and rename. Author-side hover, signature help and
+      // completion belong to the supplemental implementation, not the erased ABI.
+      const bindingFeatures = 8 | 16 | 32 | 64 | 128 | 256;
+      bindings.push([n.shimStart, n.length, r.start, n.length, 0, bindingFeatures]);
+    }
+    return { extension: ".ts", text: shim, mappings: bindings, supplemental, diagnostics };
+  } catch (error) {
+    if (!(error instanceof MacroContractError)) throw error;
+    // Malformed/incomplete signatures do not turn build-phase code into application
+    // exports. Keep the editable body even when there is no safe public signature.
+    const r = originalRange(projected, error.projectedStart, error.length);
+    if (!diagnostics.length || error.projectEffects.length) diagnostics.push({
+      code: 1003, messageText: error.message, start: r?.start ?? 0, length: r ? r.end - r.start : 0,
+    });
+    return { extension: ".ts", text: "export {};", mappings: [], supplemental: [isolateEffects(implementation, error.projectEffects)], diagnostics };
+  }
+}
+
+export function serveMapper():void {
+  const server=createMessageConnection(new StreamMessageReader(process.stdin),new StreamMessageWriter(process.stdout));
+  const projects=new Set<string>();
+  server.onRequest("initialize", (params:{positionEncodings:string[]})=>{
+    if(!params.positionEncodings.includes("utf-16")) {
+      throw new ResponseError(ErrorCodes.InvalidParams,"mprog requires UTF-16 source positions");
+    }
+    return {positionEncoding:"utf-16",diagnosticSource:"mprog"};
+  });
+  server.onRequest("openProject",(params:{projectHandle:string; options?:Record<string,unknown>})=>{
+    projects.add(params.projectHandle);
+    return {optionDiagnostics:Object.keys(params.options??{}).map(key=>({
+      path:[key],messageText:`Unknown mprog content mapper option: ${key}`,code:1002,
+    }))};
+  });
+  server.onRequest("transform",(params:{projectHandle:string;content:string})=>{
+    if(!projects.has(params.projectHandle)) throw new ResponseError(ErrorCodes.InvalidParams,"Project not open");
+    return transformMacro(params.content);
+  });
+  server.onRequest("closeProject",(params:{projectHandle:string})=>{projects.delete(params.projectHandle);return null;});
+  server.listen();
+}
+if(import.meta.main) serveMapper();

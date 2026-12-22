@@ -1,0 +1,8 @@
+node_modules/
+dist/
+out/
+*.tgz
+.ts-macros-cache/
+.DS_Store
+.mprog-build-*/
+.mprog-previous-dist-*/

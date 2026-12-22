@@ -1,0 +1,110 @@
+/** Static .tmacro compilation. This module knows nothing about executing builders. */
+import * as ast from "typescript/ast";
+import { createFileSystemWithLib } from "typescript/fs";
+import { API, flattenDiagnosticMessage, ModuleKind, ModuleResolutionKind, type Diagnostic } from "typescript/sync";
+import { META_SPECIFIER, loadMetaDeclarations } from "./ambient.ts";
+import { checkMacroContract, type MacroShim, MacroContractError } from "./compiler-shim.ts";
+import { MacroDefinitionError, type DefinitionDiagnostic, type DefinitionLocation } from "./definition-diagnostic.ts";
+import { projectMacro } from "./projection.ts";
+import { analyzeStaging, privateRuntimeName, SourceMap, type Rewrite } from "./staging.ts";
+
+const CHECK = "/__macro/check.ts";
+const PKG = "/__macro/node_modules/mprog.ts";
+const META = PKG + "/meta.d.ts";
+
+export function analyzeMacroDefinition(filename: string, source: string) {
+  const sources = new Map([[filename, source]]);
+  const projection = projectMacro(source);
+  if (projection.diagnostics.length) {
+    throw new MacroDefinitionError(projection.diagnostics.map(d => ({
+      ...d, code: "MP_READ", file: filename, related: []
+    })), sources);
+  }
+  const map = new SourceMap(projection.spans);
+  const authored = (pos: number, end: number, message: string): DefinitionLocation => {
+    const start = map.closestSource(pos);
+    const last = end > pos && map.fromGenerated(end - 1);
+    // Synthetic gaps are anchors, not editable ranges. In particular avoid
+    // spanning unrelated authored code when a projected witness was relocated.
+    const length = last && last.start >= start && last.start - start < end - pos ? last.start + 1 - start : 0;
+    return { file: filename, start, length, message };
+  };
+  const metaSource = loadMetaDeclarations();
+  sources.set(META_SPECIFIER, metaSource);
+  function nativeLocation(d: Diagnostic): DefinitionLocation {
+    const message = flattenDiagnosticMessage(d, "\n");
+    if (!d.fileName || d.fileName === CHECK) return authored(d.pos, d.end, message);
+    return { file: d.fileName === META ? META_SPECIFIER : d.fileName, start: d.pos, length: d.end - d.pos, message };
+  }
+  const nativeDiagnostics = (list: readonly Diagnostic[]): DefinitionDiagnostic[] => list.map(d => ({
+    ...nativeLocation(d), code: `TS${d.code}`, related: (d.relatedInformation ?? []).map(nativeLocation)
+  }));
+  const files: [string, string][] = [
+    [CHECK, projection.text], [META, metaSource],
+    [PKG + "/package.json", JSON.stringify({name: "mprog.ts", type: "module", exports: {"./meta": {types: "./meta.d.ts"}}})]
+  ];
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createFileSystemWithLib(files),
+    createPrograms: [{rootFiles: [CHECK, META], compilerOptions: {
+      strict: true, target: ast.ScriptTarget.ES2022, types: [], module: ModuleKind.ESNext, moduleResolution: ModuleResolutionKind.Bundler
+    }}]
+  });
+  const {program, checker} = snapshot.getProjects()[0]!;
+  const file = program.getSourceFile(CHECK)!, meta = program.getSourceFile(META)!;
+  const syntax = nativeDiagnostics([...program.getGlobalDiagnostics(), ...program.getProgramDiagnostics(),
+    ...program.getSyntacticDiagnostics([CHECK, META])]);
+  if (syntax.length) throw new MacroDefinitionError(syntax, sources);
+
+  const runtimeName = privateRuntimeName(file);
+  const imports: Rewrite[] = [];
+  const bindings: string[] = [];
+  const diagnostics: DefinitionDiagnostic[] = [];
+  for (const stmt of file.statements) {
+    // The projection's own type helpers are not authored import edges.
+    if (stmt.getStart() >= projection.implementationEnd) break;
+    if (ast.isImportDeclaration(stmt) && ast.isStringLiteral(stmt.moduleSpecifier) &&
+        stmt.moduleSpecifier.text === META_SPECIFIER && !stmt.attributes) {
+      const clause = stmt.importClause;
+      // The package is compile-only. Keep checked binding names but never
+      // ask JavaScript to load a fictitious runtime package at invocation.
+      if (!clause || clause.name) {
+        diagnostics.push({...authored(stmt.getStart(), stmt.end, "Use a named or namespace import from mprog.ts/meta."),
+          code: "MP_IMPORT", related: []});
+        continue;
+      }
+      const named = clause.namedBindings;
+      if (!ast.isTypeOnlyImportDeclaration(clause) && named) {
+        if (ast.isNamespaceImport(named)) bindings.push(`const ${named.name.getText()} = ${runtimeName}.meta;`);
+        else for (const element of named.elements) {
+          const imported = (element.propertyName ?? element.name).text;
+          if (!element.isTypeOnly && (imported === "getTypeArg" || imported === "freshIdentifier")) {
+            bindings.push(`const ${element.name.getText()} = ${runtimeName}.meta.${imported};`);
+          }
+        }
+      }
+      imports.push({start: map.closestSource(stmt.getStart()), end: map.closestSource(stmt.end), text: ""});
+    } else if (ast.isImportDeclaration(stmt) || ast.isImportEqualsDeclaration(stmt) ||
+        ast.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
+      diagnostics.push({...authored(stmt.getStart(), stmt.end,
+        "Standalone macro checking supports imports from mprog.ts/meta only; project dependency linking is not available here."),
+        code: "MP_IMPORT", related: []});
+    }
+  }
+  const semantics = analyzeStaging(filename, map, file, checker, meta, runtimeName, projection.relocated);
+  diagnostics.push(...semantics.diagnostics);
+  let contract: MacroShim | undefined;
+  try { contract = checkMacroContract(file, checker, meta, program); }
+  catch (error) {
+    if (!(error instanceof MacroContractError)) throw error;
+    diagnostics.push({...authored(error.projectedStart, error.projectedStart + error.length, error.message), code: "MP_CONTRACT", related: []});
+  }
+  diagnostics.push(...nativeDiagnostics(program.getSemanticDiagnostics([CHECK, META])));
+  if (diagnostics.length || !contract) throw new MacroDefinitionError(diagnostics, sources);
+  return { contract, lowering: { edits: [...imports, ...semantics.edits], meta: semantics.meta, runtimeName, rewriteReflect: false }, bindings };
+}
+
+/** Check every public macro, used or unused, without compiling or invoking JS. */
+export function checkMacroDefinition(filename: string, source: string) {
+  return analyzeMacroDefinition(filename, source).contract;
+}

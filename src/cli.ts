@@ -1,0 +1,109 @@
+#!/usr/bin/env node
+import { readFile, readdir, lstat, mkdir, writeFile, rename, unlink, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+
+const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
+
+  build   Type-check, expand macros, and emit JavaScript under --out-dir
+  check   Check macro definitions, invocations, and expanded code; write nothing
+  expand  Print the fully expanded TypeScript entry to stdout; write nothing
+
+  --root <directory>      Source root (default: directory containing entry)
+  --out-dir <directory>   Output directory within source root (default: dist)
+  --max-rounds <number>   Maximum expansion passes before reporting an error
+  -h, --help              Show this help
+  -v, --version           Print version
+
+Build only projects and macros you trust: compilation executes macro code.
+`;
+class UsageError extends Error {}
+type Command = "build" | "check" | "expand";
+function options(argv: string[]) {
+  const [command, ...rest] = argv;
+  if (!["build","check","expand"].includes(command ?? "")) throw new UsageError("Expected build, check, or expand.");
+  let entry: string | undefined; const flags = new Map<string,string>();
+  for (let i=0;i<rest.length;i++) {
+    const arg=rest[i];
+    if (!arg.startsWith("-")) { if (entry) throw new UsageError("Expected exactly one entry file."); entry=arg; continue; }
+    if (!["--root","--out-dir","--max-rounds"].includes(arg)) throw new UsageError("Unknown option: "+arg);
+    if (flags.has(arg)) throw new UsageError("Repeated option: "+arg);
+    const value=rest[++i];
+    if (!value || value.startsWith("--")) throw new UsageError("Missing value for "+arg);
+    flags.set(arg,value);
+  }
+  if (!entry || !entry.endsWith(".ts") || entry.endsWith(".d.ts")) throw new UsageError("Specify a .ts entry file.");
+  if (flags.has("--out-dir") && command !== "build") throw new UsageError("--out-dir is only valid with build.");
+  const maxRounds=flags.has("--max-rounds") ? Number(flags.get("--max-rounds")) : undefined;
+  if (maxRounds !== undefined && (!Number.isSafeInteger(maxRounds) || maxRounds<1 || maxRounds>1024)) throw new UsageError("--max-rounds must be an integer between 1 and 1024.");
+  return {command:command as Command,entry:resolve(entry),root:resolve(flags.get("--root") ?? dirname(entry)),outDir:flags.get("--out-dir") ?? "dist",maxRounds};
+}
+function inside(parent:string,target:string) {
+  const r=relative(parent,target);
+  return r !== "" && r !== ".." && !r.startsWith(".."+sep) && !isAbsolute(r);
+}
+function key(root:string,p:string) { return relative(root,p).split(sep).join("/"); }
+function missing(e:unknown) { return (e as NodeJS.ErrnoException)?.code==="ENOENT"; }
+async function noLinkedPath(root:string,path:string) {
+  let component=root;
+  for (const part of relative(root,path).split(sep)) {
+    component=join(component,part);
+    try { if ((await lstat(component)).isSymbolicLink()) throw new Error("Refusing a symbolic link: "+component); }
+    catch(e) { if (missing(e)) return; throw e; }
+  }
+}
+async function collect(root:string,out:string) {
+  const files:Record<string,string>=Object.create(null);
+  async function walk(dir:string) {
+    for (const d of (await readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))) {
+      const path=join(dir,d.name);
+      if (d.name.startsWith(".") || d.name==="node_modules" || d.name==="dist" || path===out || d.isSymbolicLink()) continue;
+      if (d.isDirectory()) await walk(path);
+      else if (d.isFile() && /\.(?:ts|tmacro)$/.test(d.name)) files[key(root,path)]=await readFile(path,"utf8");
+    }
+  }
+  await walk(root); return files;
+}
+async function cli(argv:string[]) {
+  if (argv.length===1 && ["--help","-h","help"].includes(argv[0])) { process.stdout.write(HELP);return; }
+  if (argv.length===1 && ["--version","-v"].includes(argv[0])) {
+    console.log(JSON.parse(await readFile(new URL("../package.json",import.meta.url),"utf8")).version);return;
+  }
+  const opts=options(argv);
+  if (!inside(opts.root,opts.entry)) throw new UsageError("Entry must be inside --root.");
+  const root=await realpath(opts.root);
+  const entry=key(opts.root,opts.entry), out=resolve(root,opts.outDir);
+  if (!inside(root,out) || relative(root,out).split(sep).some(part=>part.startsWith(".")||part==="node_modules")) throw new UsageError("Output must be a non-hidden subdirectory of the source root.");
+  if (inside(out,resolve(root,entry))) throw new UsageError("Entry cannot be inside the output directory.");
+  if (opts.command==="build") await noLinkedPath(root,out);
+  const files=await collect(root,out);
+  if (!(entry in files)) throw new Error("Entry not found in source root: "+entry);
+  const {compileProject} = await import("./compiler.ts");
+  const result=await compileProject({entry,files,maxRounds:opts.maxRounds});
+  if (opts.command==="expand") {
+    if (result.expanded[entry]===undefined) throw new Error("Compiler returned no expanded source for "+entry);
+    process.stdout.write(result.expanded[entry].replace(/\n?$/,"\n"));return;
+  }
+  if (opts.command==="check") return;
+  const outputs=Object.entries(result.js);
+  if (!outputs.length) throw new Error("Compiler returned no JavaScript files.");
+  for (const [name] of outputs) {
+    const dest=resolve(out,name);
+    if (!inside(out,dest) || !/\.m?js$/.test(name)) throw new Error("Invalid compiler output path: "+name);
+    await noLinkedPath(root,dest);
+  }
+  for (const [name,source] of outputs) {
+    const dest=resolve(out,name);
+    await mkdir(dirname(dest),{recursive:true});
+    const tmp=join(dirname(dest), "."+basename(dest)+"."+randomUUID()+".tmp");
+    try { await writeFile(tmp,source,{encoding:"utf8",flag:"wx"});await rename(tmp,dest); }
+    finally { await unlink(tmp).catch(e=>{if(!missing(e)) throw e;}); }
+  }
+  process.stderr.write(`Built ${outputs.length} JavaScript file${outputs.length===1?"":"s"} in ${out}\n`);
+}
+
+cli(process.argv.slice(2)).catch((e:unknown)=>{
+  const usage=e instanceof UsageError;
+  process.stderr.write("mprog: "+(e instanceof Error ? e.message : String(e))+"\n"+(usage?"Run mprog --help for usage.\n":""));
+  process.exitCode=usage?2:1;
+});

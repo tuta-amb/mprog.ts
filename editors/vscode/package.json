@@ -1,0 +1,17 @@
+{
+  "name": "typescript-staged-macros",
+  "displayName": "TypeScript Staged Macros",
+  "description": "Edit .tmacro files using your project's TypeScript 7 content mapper.",
+  "publisher": "tuta-amb",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.110.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.cjs",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onLanguage:tmacro"],
+  "capabilities": {"untrustedWorkspaces":{"supported":"limited","description":"Highlighting works without trust. The TypeScript mapper runs only in a trusted workspace."}},
+  "contributes": {
+    "languages": [{"id":"tmacro","aliases":["TypeScript Macro","tmacro"],"extensions":[".tmacro"],"configuration":"./language-configuration.json"}],
+    "grammars": [{"language":"tmacro","scopeName":"source.tmacro","path":"./syntaxes/tmacro.tmLanguage.json"}]
+  }
+}

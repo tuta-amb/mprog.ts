@@ -1,18 +1,55 @@
 # mprog.ts
 
-**Staged metaprogramming for TypeScript 7.**
+Write TypeScript at build time to produce TypeScript for runtime. A **quote** builds a piece of syntax; a **splice** fills a hole in it. TypeScript still checks the ordinary code on both sides.
 
-The goal is a small, composable macro language with hygienic, typed quotation and splicing, compile-time type reflection, and native TypeScript editor support. Rather than fork TypeScript, mprog.ts builds on its parser, checker, compiler API, and content mappers.
+```ts
+// math.tmacro (build time)
+import type { Quote } from "mprog.ts/meta";
 
-## Design principles
+export function plusOne(n: number): Quote<number> {
+  return quote { ~{n + 1} };
+}
+```
 
-- **Small surface, deep composition.** Prefer a few orthogonal primitives over special-purpose generators.
-- **Respect TypeScript.** Delegate ordinary language syntax, typing, control flow, and editor services to the native toolchain.
-- **Stage and scope are explicit.** Reject invalid cross-stage references and prevent accidental identifier capture.
-- **Editor-first, not editor-executed.** Completion and diagnostics should work without running macro code while typing.
-- **Check before and after expansion.** Generated code must meet the same type obligations as handwritten code.
-- **Reproducible by default.** Versioned toolchain, lockfile, deterministic outputs, clean-install tests, and CI are integral to the design.
+```ts
+// app.ts (application)
+import { plusOne } from "./math.tmacro" with { type: "macro" };
 
-## Status
+export const answer = plusOne(41); // emits the number 42, not a runtime macro call
+```
 
-Design and experimental validation are in progress. The specification will precede implementation milestones; the repository is not a released library yet.
+**Status:** the [language contract](docs/SPEC.md) is ratified, not a release announcement. The compiler, validator example and native editor fixtures are under development. See the [acceptance gates](docs/design/quality-gates.md) for the difference between a working example and a supported feature. This repository does not imply an npm package or VS Code Marketplace release.
+
+## Run it from a checkout
+
+Use Node **24.24.0** (also in `.node-version`) and **npm 11.21.3**. `npm ci` installs the pinned **TypeScript 7.1.2** native compiler and its API; no global TypeScript, custom compiler fork or floating nightly is needed.
+
+```sh
+npm ci
+npm run demo
+# Bob, John, Alice
+```
+
+The [example builder](examples/validator/macros.tmacro) inspects a type and emits a validator. The [application](examples/validator/main.ts) imports it as a macro. To see what the driver produces, run:
+
+```sh
+npm run build
+node dist/cli.js expand examples/validator/main.ts
+```
+
+`expand` prints TypeScript. `check` validates without writing application output; `build` emits JavaScript. **All three driver commands execute trusted macro code.** Do not run them on untrusted projects. The separate TypeScript content mapper reads and projects source without invoking macro bodies. The installed native mapper test explicitly opts in to running the mapper package; that permission is not a blanket trust recommendation.
+
+## Development
+
+| Command | What it checks |
+| --- | --- |
+| `npm test` | Strict project check, compiled output and all serial source/CLI/native-editor and conformance tests. |
+| `npm run test:conformance` | The nested language and package contract fixtures, without the larger regression suite. |
+| `npm run test:pack` | A real tarball installed in an unrelated path with spaces, with no dev dependencies or source-tree links. Runs the installed compiler's mapper, checks the public types, builds using the installed CLI, then executes the result. |
+| `npm run demo` | The validator example end to end. |
+
+The package build replaces the repository’s generated `dist/` only after TypeScript compiles successfully. Keep hand-written files elsewhere. An unmarked pre-existing `dist/` is preserved at the path printed by the build; a symlink at `dist/` is refused. This does not change the application CLI’s output directory.
+
+The driver currently targets closed projects. Do not assume it can adopt an arbitrary monorepo configuration, infer every reflected type, safely execute third-party builders, or install a production editor extension. The [architecture](docs/design/architecture.md) explains the intended boundaries; the complete public language is in the [specification](docs/SPEC.md).
+
+Released into the public domain under the [Unlicense](LICENSE).
