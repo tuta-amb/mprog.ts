@@ -2,6 +2,7 @@ node_modules/
 dist/
 out/
 *.tgz
+*.vsix
 .ts-macros-cache/
 .DS_Store
 .mprog-build-*/

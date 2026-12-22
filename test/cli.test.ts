@@ -50,7 +50,8 @@ test("refuses symlink output directories and does not follow linked source trees
 test("the real validator project narrows unknown and checks each array member at runtime", t=>{
   const cwd=project(t);
   const fixture=fileURLToPath(new URL("../examples/validator/",import.meta.url));
-  for(const name of ["macros.tmacro","main.ts","package.json"]) writeFileSync(join(cwd,name),readFileSync(join(fixture,name)));
+  writeFileSync(join(cwd,"package.json"), JSON.stringify({ type: "module" }));
+  for(const name of ["macros.tmacro","main.ts"]) writeFileSync(join(cwd,name),readFileSync(join(fixture,name)));
   const built=run(cwd,"build","main.ts"); assert.equal(built.status,0,built.stderr);
   const js=readFileSync(join(cwd,"dist/main.js"),"utf8"); assert.doesNotMatch(js,/\.tmacro|getTypeArg|plusOne|Reflect\.Quote|~\{/);
   const driver=`

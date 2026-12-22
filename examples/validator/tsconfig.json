@@ -1,5 +1,5 @@
 {
   "compilerOptions": { "strict": true, "target": "es2023", "module": "nodenext", "noEmit": true },
-  "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }],
+  "contentMappers": [{ "package": "../..", "extensions": [".tmacro"] }],
   "include": ["main.ts", "*.tmacro"]
 }

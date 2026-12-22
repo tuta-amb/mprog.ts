@@ -41,6 +41,8 @@ node dist/cli.js expand examples/validator/main.ts
 
 ## Development
 
+The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. See the [VS Code setup notes](editors/vscode/README.md).
+
 | Command | What it checks |
 | --- | --- |
 | `npm test` | Strict project check, compiled output and all serial source/CLI/native-editor and conformance tests. |

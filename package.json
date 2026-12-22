@@ -18,21 +18,26 @@
       "import": "./dist/compiler.js"
     },
     "./meta": {
-      "types": "./meta.d.ts"
+      "types": "./types/meta.d.ts"
     }
   },
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "dist/**/*.js.map",
-    "meta.d.ts",
-    "examples/validator/*.tmacro",
-    "examples/validator/*.ts",
-    "examples/validator/package.json",
+    "types/meta.d.ts",
+    "examples/validator/main.ts",
+    "examples/validator/macros.tmacro",
     "examples/validator/tsconfig.json",
-    "editors",
+    "editors/vscode/README.md",
+    "editors/vscode/package.json",
+    "editors/vscode/extension.cjs",
+    "editors/vscode/language-configuration.json",
+    "editors/vscode/syntaxes/tmacro.tmLanguage.json",
     "README.md",
-    "docs"
+    "docs/SPEC.md",
+    "docs/design/architecture.md",
+    "docs/design/quality-gates.md"
   ],
   "typescript": {
     "contentMapper": {
@@ -49,12 +54,13 @@
   "scripts": {
     "check": "tsc -p tsconfig.json",
     "build": "node scripts/build.mjs",
-    "test": "npm run check && npm run build && node --test --test-concurrency=1 test.ts \"test/**/*.test.ts\"",
+    "test": "npm run check && npm run check:example && node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:conformance": "npm run build && node --test --test-concurrency=1 \"test/conformance/**/*.test.ts\"",
     "test:cli": "node --test --test-concurrency=1 test/cli.test.ts",
     "test:pack": "node --test --test-concurrency=1 test/pack.test.mjs",
     "demo": "node src/cli.ts build examples/validator/main.ts && node examples/validator/dist/main.js",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "check:example": "npm run build && tsc -p examples/validator/tsconfig.json --runExternalCode --noEmit"
   },
   "dependencies": {
     "typescript": "7.1.2",

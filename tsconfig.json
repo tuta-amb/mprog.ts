@@ -10,5 +10,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["meta.d.ts", "src/**/*.ts", "test/**/*.ts", "expand.ts", "validator.ts", "demo.ts", "test.ts"]
+  "include": ["types/**/*.d.ts", "src/**/*.ts", "test/**/*.ts"]
 }

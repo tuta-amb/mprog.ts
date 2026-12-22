@@ -39,10 +39,11 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   // npm pack exercises prepack; this consumer has no source-tree symlinks.
   const [pack] = JSON.parse(npm(["pack", "--json", "--silent", "--pack-destination", work], root));
   const names = new Set(pack.files.map(f => f.path));
-  for (const path of ["dist/cli.js", "dist/compiler.js", "dist/compiler.d.ts", "dist/mapper.js", "meta.d.ts", "LICENSE", "package.json"]) {
+  for (const path of ["dist/cli.js", "dist/compiler.js", "dist/compiler.d.ts", "dist/mapper.js", "types/meta.d.ts", "LICENSE", "package.json"]) {
     assert.ok(names.has(path), `package omitted ${path}`);
   }
-  assert.ok(![...names].some(p => /(?:^|\/)(?:node_modules|\.git)(?:\/|$)|^examples\/.*\/dist\/|\.tgz$/.test(p)));
+  assert.ok(!names.has("meta.d.ts"), "the package must contain only the canonical types/meta.d.ts");
+  assert.ok(![...names].some(p => /^test\/|^docs\/design\/draft-|\.vsix$|(?:^|\/)(?:node_modules|\.git)(?:\/|$)|^examples\/.*\/dist\/|\.tgz$/.test(p)));
   await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "mprog-consumer", type: "module", private: true }));
   npm(["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", join(work, pack.filename)], consumer);
   const installed = join(consumer, "node_modules", "mprog.ts");
@@ -93,7 +94,7 @@ test("removing a source module produces the same tarball as a clean build", asyn
   t.after(() => rm(work, { recursive: true, force: true }));
   // The build fixture shares only the toolchain. Its sources, output and
   // package lifecycle are local; the installed-consumer test above shares none.
-  for (const path of ["src", "package.json", "tsconfig.json", "tsconfig.build.json", "meta.d.ts"]) {
+  for (const path of ["src", "types", "package.json", "tsconfig.json", "tsconfig.build.json"]) {
     await cp(join(root, path), join(work, path), { recursive: true });
   }
   await cp(join(root, "scripts"), join(work, "scripts"), { recursive: true });
@@ -109,7 +110,12 @@ test("removing a source module produces the same tarball as a clean build", asyn
   assert.ok(existsSync(join(work, "dist/former-module.js")));
   await rm(source);
   const pack = () => JSON.parse(npm(["pack", "--dry-run", "--json", "--silent"], work))[0];
+  await mkdir(join(work, "editors/vscode"), { recursive: true });
+  await mkdir(join(work, "docs/design"), { recursive: true });
+  await writeFile(join(work, "editors/vscode/local-preview.vsix"), "a developer build");
+  await writeFile(join(work, "docs/design/draft-unused.md"), "a draft, not package documentation");
   const dirty = pack();
+  assert.ok(!dirty.files.some(f => /\.vsix$|^docs\/design\/draft-/.test(f.path)), "checkout-only artifacts must not ship");
   assert.ok(!dirty.files.some(f => f.path.startsWith("dist/former-module.")), "removed module leaked into the tarball");
   await rm(join(work, "dist"), { recursive: true });
   assert.match(dirty.integrity, /^sha512-/);

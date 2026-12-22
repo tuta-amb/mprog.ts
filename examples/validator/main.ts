@@ -2,7 +2,8 @@ import { makeValidatorArr, plusOne } from "./macros.tmacro" with { type: "macro"
 
 interface Person { name: string; age: number }
 
-export const validatePeople = makeValidatorArr<Person>(plusOne(plusOne(1)));
+export const validatePeople: (input: unknown) => asserts input is Person[] =
+  makeValidatorArr<Person>(plusOne(plusOne(1)));
 
 export function names(input: unknown): string[] {
   validatePeople(input);

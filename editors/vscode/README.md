@@ -4,6 +4,13 @@ This local companion registers `.tmacro` with the native TypeScript language
 server. It does **not** execute your macro definitions. No separate language
 server or extension account is needed.
 
+For the checked-in example, run `npm ci && npm run check:example` in the
+repository root. Open **that root** in VS Code, then open
+`examples/validator/macros.tmacro`. The example loads the local mapper from
+`../..`; opening only the example folder puts the mapper outside the workspace.
+For a standalone project, install the tarball there and use the package name
+`mprog.ts` as in step 3.
+
 1. Install/enable a TypeScript **7.1+** language server with the content mapper
    API (the TypeScript 7 extension is supported). The workspace package and
    language server should use compatible versions; this repository tests 7.1.2.

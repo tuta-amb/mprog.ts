@@ -32,3 +32,24 @@ test("empty arrays and unsupported values produce useful runtime diagnostics",as
   assert.throws(()=>check(null),/array/);assert.throws(()=>check([]),/length 1/);
   assert.throws(()=>check([null]),/object at index 0/);assert.throws(()=>check([{name:"a",age:false}]),/number in age at index 0/);
 });
+
+test("the validator's native signature rejects a string length", async () => {
+  await assert.rejects(compile('interface Person { age: number } const check = make<Person>("1");'), /TS2345/);
+});
+test("generated validator code never captures a caller binding named Array", async () => {
+  await assert.rejects(compile("interface Person { age: number } const Array = 1; const check = make<Person>(1);"),
+    /Global 'Array' is shadowed/);
+});
+test("a shorthand property cannot make a macro into a runtime value", async () => {
+  await assert.rejects(compile("export const escaped = { add };"), /macro binding must be called directly/i);
+});
+test("the build narrows an unannotated validator result without hiding other diagnostics", async () => {
+  const source = `
+    interface Person { name: string }
+    const check = make<Person>(1);
+    export function first(input: unknown) { check(input); return input[0].name.toUpperCase(); }
+  `;
+  const built = await load(source);
+  assert.equal(built.first([{ name: "Alice" }]), "ALICE");
+  await assert.rejects(compile(source + 'const unrelated: number = "no";'), /TS2322/);
+});
