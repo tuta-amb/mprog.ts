@@ -1,6 +1,7 @@
 /** One fresh, trusted process per explicit build. This is a lifecycle and I/O
  * boundary, not a sandbox. Only the supervisor can publish checked artifacts. */
 import { type ChildProcess, execFile, fork } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { CompileResult, CompilerOptions } from "./api.ts";
@@ -160,9 +161,14 @@ export async function runBuild(
       stop(new Error(`${where()}: build worker disconnected without a result`));
     }
   });
+  let subscription: Disposable | undefined;
   try {
     try {
-      signal?.addEventListener("abort", abort);
+      if (signal) {
+        // Node's one-shot listener survives stopImmediatePropagation. It only
+        // uses our public signal's methods; keep Node's wider type private.
+        subscription = addAbortListener(signal as AbortSignal, abort);
+      }
       if (signal?.aborted) {
         abort();
       }
@@ -181,8 +187,12 @@ export async function runBuild(
       // a listener. Never strand an already-forked worker awaiting its input.
       stop(new Error(`Cannot start build worker: ${text(error)}`, { cause: error }));
     }
-    await Promise.race([interrupted, closed]);
-    // A busy caller may not have serviced the timer yet.
+    const status = await Promise.race([interrupted, closed]);
+    // Recheck the caller's state at acceptance: a structural adapter may
+    // expose cancellation before delivering its event, and timers may be late.
+    if (!failure && signal?.aborted) {
+      abort();
+    }
     if (!failure && performance.now() >= deadline) {
       timeout();
     }
@@ -212,16 +222,20 @@ export async function runBuild(
       }
       throw failure;
     }
-    const status = await closed;
-    if (status.code !== 0 || !reply) {
+    if (status?.code !== 0 || !reply) {
       throw new Error(
-        `${where()}: build worker closed without a valid result (exit ${status.signal ?? status.code})`,
+        `${where()}: build worker closed without a valid result (exit ${status?.signal ?? status?.code ?? "unknown"})`,
       );
     }
     return terminal(reply);
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
+    if (subscription) {
+      subscription[Symbol.dispose]();
+    } else {
+      // A structural implementation may have registered *and then* thrown.
+      signal?.removeEventListener("abort", abort);
+    }
   }
 }
 

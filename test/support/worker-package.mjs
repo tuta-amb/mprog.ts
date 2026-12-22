@@ -43,7 +43,7 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
   });
   await t.test(
     "installed CLI and API worker preserve native ESM conditions, never launcher eval",
-    async () => {
+    async (cases) => {
       const dir = join(consumer, "worker project");
       await mkdir(dir);
       await writeFile(
@@ -74,6 +74,8 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
               import: { development: "./dev.js", default: "./normal.js" },
               require: "./wrong.js",
             },
+            "./addons": { "node-addons": "./on.js", default: "./off.js" },
+            "./sync": { "module-sync": "./on.js", default: "./off.cjs" },
             "./second": {
               import: { "qa=west": "./qa.js", default: "./normal.js" },
               require: "./wrong.js",
@@ -86,9 +88,16 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
         ["normal", "default"],
         ["qa", "qa-west"],
         ["wrong", "wrong-loader"],
+        ["on", "on"],
+        ["off", "off"],
       ]) {
-        await writeFile(join(helper, file + ".js"), `export default ${JSON.stringify(value)};`);
+        await writeFile(
+          join(helper, file + ".js"),
+          `export const value = ${JSON.stringify(value)}; export default value;`,
+        );
       }
+      // This real fallback remains require-able when require(esm) is disabled.
+      await writeFile(join(helper, "off.cjs"), 'exports.value = "off";');
       const [packed] = JSON.parse(
         npm(["pack", "--ignore-scripts", "--json", "--pack-destination", work], helper),
       );
@@ -113,7 +122,9 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
         `
       import first from "worker-condition-probe";
       import second from "worker-condition-probe/second";
-      export const value = first + "/" + second;`,
+      import addons from "worker-condition-probe/addons";
+      import {value as sync} from "worker-condition-probe/sync";
+      export const value = [first, second, addons, sync].join("/");`,
       );
       await writeFile(
         join(dir, "observe.tmacro"),
@@ -127,6 +138,10 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
         const value=process.getBuiltinModule("node:module").createRequire(${JSON.stringify(select)})("./select.mjs").value;
         return quote {~{value}};
       }
+      export function moduleCondition():Quote<string> {
+        const value=process.getBuiltinModule("node:module").createRequire(${JSON.stringify(select)})("worker-condition-probe/sync").value;
+        return quote {~{value}};
+      }
       export function hostPid():Quote<number> {return quote {~{process.pid}};}`,
       );
       await writeFile(
@@ -136,7 +151,6 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
       export default [selected(),hostPid()] as const;`,
       );
 
-      const workerPids = [];
       function launch(args, nodeOptions) {
         const p = spawnSync(process.execPath, args, {
           cwd: dir,
@@ -155,81 +169,113 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
         assert.equal(p.status, 0, p.stderr);
         return p;
       }
-      for (const [i, [args, value]] of [
-        [[], "default/default"],
-        [["--conditions", "development", "--conditions=qa=west"], "development/qa-west"],
-      ].entries()) {
-        const p = run([...args, join(installed, bin), "build", "app.ts"]);
-        const emitted = await import(pathToFileURL(join(dir, "dist/app.js")).href + `?build=${i}`);
-        assert.equal(emitted.default[0], value);
-        workerPids.push([emitted.default[1], p.pid]);
-      }
-      // Node accepts conditions supplied by a config file. A supervisor that
-      // doesn't support that launch mode must reject *before* initializing a
-      // builder, not silently compile against a different default export.
-      const config = join(dir, "node-flags.json");
-      await writeFile(config, JSON.stringify({ nodeOptions: { conditions: ["development"] } }));
-      await rm(initialized);
-      const oracle = run([
-        "--experimental-config-file=" + config,
-        "--input-type=module",
-        "--eval",
-        'import {value} from "./select.mjs"; process.stdout.write(value)',
-      ]);
-      assert.equal(
-        oracle.stdout,
-        "development/default",
-        "the native ESM control must actually select development",
-      );
-      const configured = launch([
-        "--experimental-config-file=" + config,
-        join(installed, bin),
-        "build",
-        "app.ts",
-      ]);
-      if (configured.status === 0) {
-        const emitted = await import(
-          pathToFileURL(join(dir, "dist/app.js")).href + "?build=config"
-        );
-        assert.equal(emitted.default[0], "development/default");
-        workerPids.push([emitted.default[1], configured.pid]);
-      } else {
-        assert.ok(configured.status !== null);
-        assert.match(
-          configured.stderr,
-          /unsupported|not supported|cannot (?:preserve|forward|represent)/iu,
-        );
-        assert.match(configured.stderr, /config|condition/iu);
-        assert.equal(existsSync(initialized), false);
-      }
-      const p = run(
-        [
-          "-C",
-          "qa=west",
-          "--input-type=module",
-          "--eval",
-          `
+      const oracle = join(dir, "native.mjs");
+      const launcher = join(dir, "api.mjs");
+      const apiSource = `
       if (process.send) throw Error("launcher eval replayed in worker");
       const {compileProject}=await import("mprog.ts");
       const {readFileSync}=await import("node:fs");
       const files=Object.fromEntries(["app.ts","observe.tmacro"].map(k=>[k,readFileSync(k,"utf8")]));
       const {js}=await compileProject({entry:"app.ts",files});
       const app=await import("data:text/javascript,"+encodeURIComponent(js["app.js"]));
-      process.stdout.write(JSON.stringify(app.default));`,
+      process.stdout.write(JSON.stringify(app.default));`;
+      await writeFile(oracle, 'import {value} from "./select.mjs"; process.stdout.write(value);');
+      await writeFile(launcher, apiSource);
+      const cliArgs = [join(installed, bin), "build", "app.ts"];
+      let buildId = 0;
+      async function observation(job, cli) {
+        if (!cli) {
+          return JSON.parse(job.stdout);
+        }
+        return (await import(pathToFileURL(join(dir, "dist/app.js")).href + `?build=${++buildId}`))
+          .default;
+      }
+      function check(job, [value, worker], expected) {
+        assert.equal(value, expected);
+        assert.ok(Number.isSafeInteger(worker) && worker > 1);
+        assert.notEqual(worker, job.pid, "installed macro unexpectedly ran in the launcher itself");
+      }
+      // Compare exports actually loaded by an installed ESM package, not an
+      // inferred option set. In particular CLI flags override inherited NODE_OPTIONS.
+      for (const [label, args, env, cli, expected] of [
+        ["default CLI", [], undefined, true, "default/default/on/on"],
+        [
+          "named CLI conditions",
+          ["--conditions", "development", "--conditions=qa=west"],
+          undefined,
+          true,
+          "development/qa-west/on/on",
         ],
+        [
+          "optional print before an API condition",
+          ["-p", "--conditions=development", "-C", "qa=west"],
+          undefined,
+          false,
+          "development/qa-west/on/on",
+        ],
+        ["CLI enables node-addons", ["--addons"], "--no-addons", true, "default/default/on/on"],
+        ["API disables node-addons", ["--no-addons"], "--addons", false, "default/default/off/on"],
+        [
+          "API enables module-sync",
+          ["--require-module"],
+          "--no-require-module",
+          false,
+          "default/default/on/on",
+        ],
+        [
+          "CLI enables module-sync via legacy alias",
+          ["--experimental_require_module"],
+          "--no-require-module",
+          true,
+          "default/default/on/on",
+        ],
+      ]) {
+        await cases.test(label, async () => {
+          const native = run([...args, oracle], env);
+          assert.equal(native.stdout, expected);
+          const job = run([...args, ...(cli ? cliArgs : [launcher])], env);
+          check(job, await observation(job, cli), native.stdout);
+        });
+      }
+      await cases.test("CLI disables module-sync and loads the installed fallback", async () => {
+        const flags = ["--no-require-module"];
+        const env = "--require-module";
+        assert.equal(run([...flags, oracle], env).stdout, "default/default/on/off");
+        await writeFile(
+          join(dir, "sync.ts"),
+          'import {moduleCondition,hostPid} from "./observe.tmacro" with {type:"macro"}; export default [moduleCondition(),hostPid()];',
+        );
+        const job = run([...flags, join(installed, bin), "build", "sync.ts"], env);
+        const emitted = await import(pathToFileURL(join(dir, "dist/sync.js")).href);
+        check(job, emitted.default, "off");
+      });
+      // Unsupported config forms fail *before* the project's initializer. An
+      // optional print switch must never swallow the following config option.
+      const config = join(dir, "node-flags.json");
+      await writeFile(config, JSON.stringify({ nodeOptions: { conditions: ["development"] } }));
+      for (const [label, args, cli] of [
+        ["config from CLI", ["--experimental-config-file=" + config], true],
+        ["optional print before API config", ["--print", "--config-file=" + config], false],
+      ]) {
+        await cases.test(label, async () => {
+          await rm(initialized, { force: true });
+          assert.equal(run([...args, oracle]).stdout, "development/default/on/on");
+          const job = launch([...args, ...(cli ? cliArgs : [launcher])]);
+          assert.notEqual(job.status, null);
+          assert.notEqual(job.status, 0, "unsupported config silently accepted");
+          assert.match(
+            job.stderr,
+            /unsupported|not supported|cannot (?:preserve|forward|represent)/iu,
+          );
+          assert.match(job.stderr, /config|condition/iu);
+          assert.equal(existsSync(initialized), false, "reject before initializing the project");
+        });
+      }
+      const evaluated = run(
+        ["-C", "qa=west", "--input-type=module", "--eval", apiSource],
         "--conditions=development",
       );
-      const [value, worker] = JSON.parse(p.stdout);
-      assert.equal(value, "development/qa-west");
-      workerPids.push([worker, p.pid]);
-      for (const [actual, supervisor] of workerPids) {
-        assert.ok(Number.isSafeInteger(actual) && actual > 1);
-        assert.notEqual(
-          actual,
-          supervisor,
-          "installed macro unexpectedly ran in the launcher itself",
-        );
-      }
+      check(evaluated, JSON.parse(evaluated.stdout), "development/qa-west/on/on");
     },
   );
   await t.test(

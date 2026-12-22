@@ -74,6 +74,21 @@ test("launcher conditions are opaque and repeatable; source/inspector arguments 
     ]),
     ["--conditions=qa=west", "--conditions=one", "--conditions=two"],
   );
+  assert.deepEqual(workerArguments(["-p", "--conditions=dev", "-C", "x=y"]), [
+    "--conditions=dev",
+    "--conditions=x=y",
+  ]);
+  assert.deepEqual(workerArguments(["--print", "2+2", "--conditions=dev"]), ["--conditions=dev"]);
+  assert.throws(() => workerArguments(["--print", "--config-file=flags.json"]), /config/iu);
+  const builtin = [
+    "--no-addons",
+    "--addons",
+    "--no-require-module",
+    "--require-module",
+    "--no-experimental-require-module",
+    "--experimental_require_module",
+  ];
+  assert.deepEqual(workerArguments(builtin), builtin);
   assert.throws(() => workerArguments(["--experimental-default-config-file"]), /config/iu);
   assert.throws(() => workerArguments(["--config-file=flags.json"]), /config/iu);
 });
@@ -159,9 +174,10 @@ test("a structural signal that cannot register never strands an idle worker", ()
       "--eval",
       `
     import assert from 'node:assert/strict'; import {compileProject} from ${JSON.stringify(api)};
-    const signal={aborted:false,addEventListener(){throw Error('registration failed')},removeEventListener(){}};
+    const registered=new Set();
+    const signal={aborted:false,addEventListener(type,fn){registered.add(fn);throw Error('registration failed')},removeEventListener(type,fn){registered.delete(fn)}};
     await assert.rejects(compileProject({entry:'a.ts',files:{'a.ts':'export const a=1'},signal}),/registration failed/);
-    process.stdout.write('rejected');`,
+    assert.equal(registered.size,0); process.stdout.write('rejected');`,
     ],
     { timeout: 6000, windowsHide: true, encoding: "utf8" },
   );

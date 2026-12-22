@@ -150,31 +150,35 @@ export function workerArguments(argv: readonly string[]) {
       result.push(`--conditions=${value}`);
     } else if (
       [
+        "--addons",
+        "--no-addons",
+        "--require-module",
+        "--no-require-module",
+        "--experimental-require-module",
+        "--no-experimental-require-module",
+      ].includes(name)
+    ) {
+      // These switches control Node's built-in node-addons/module-sync exports.
+      // Forward the actual options in order so they can override NODE_OPTIONS.
+      result.push(arg);
+    } else if (
+      [
         "--config-file",
         "--experimental-config-file",
         "--experimental-default-config-file",
-        "--no-addons",
-        "--no-require-module",
-        "--no-experimental-require-module",
       ].includes(name)
     ) {
       throw new Error(`Unsupported Node worker resolution configuration: ${name}`);
     } else if (
       eq < 0 &&
-      [
-        "-e",
-        "--eval",
-        "-p",
-        "--print",
-        "-r",
-        "--require",
-        "--import",
-        "--experimental-loader",
-        "--loader",
-      ].includes(name)
+      ["-e", "--eval", "-r", "--require", "--import", "--experimental-loader", "--loader"].includes(
+        name,
+      )
     ) {
-      i++; // Its argument is application code or a path, not a Node switch.
+      i++; // Its required argument is source or a path, not a Node switch.
     }
+    // Do not consume an argument for -p/--print: its optional source is a
+    // non-option (already ignored here). A following switch still applies.
   }
   return result;
 }

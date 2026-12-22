@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -302,6 +302,84 @@ test("abort stops active synchronous nested work and its child, without cancelli
     await bounded(ended, 10_000, "release the controlled builder");
     await stoppedFixtureProcesses(dir);
   }
+});
+
+test("native abort cannot be suppressed by an earlier observer while a real builder is busy", {
+  timeout: 30_000,
+}, async (t) => {
+  const dir = directory(t);
+  const entered = join(dir, "entered");
+  const escaped = join(dir, "escaped");
+  const controller = new AbortController();
+  let observations = 0;
+  function observer(event: Event) {
+    observations++;
+    event.stopImmediatePropagation();
+  }
+  controller.signal.addEventListener("abort", observer);
+  const outcome = compileProject({
+    ...project(
+      fixtureModule(
+        "mark(path:string):void",
+        `
+    export function outer(): Quote<number> {
+      probe.mark(${JSON.stringify(entered)});
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,3000);
+      probe.mark(${JSON.stringify(escaped)});
+      return quote {42};
+    }`,
+      ),
+    ),
+    signal: controller.signal,
+    timeoutMs: 20_000,
+  }).then(
+    () => "unexpected success",
+    (err: unknown) => String(err),
+  );
+  try {
+    await until(() => existsSync(entered), 15_000, "worker never entered the finite busy builder");
+    controller.abort();
+    assert.match(await bounded(outcome, 8000, "abort a busy worker"), /abort|cancel/iu);
+    assert.equal(
+      existsSync(escaped),
+      false,
+      "not enough to reject after the busy builder finishes",
+    );
+    assert.equal(observations, 1);
+    assert.deepEqual(
+      getEventListeners(controller.signal, "abort"),
+      [observer],
+      "remove only the build's own subscription",
+    );
+  } finally {
+    controller.abort();
+    await outcome;
+    controller.signal.removeEventListener("abort", observer);
+  }
+});
+
+test("a structural signal's final aborted state vetoes an otherwise complete result", async () => {
+  const external = () => {};
+  const listeners = new Set([external]);
+  const signal = {
+    aborted: false,
+    addEventListener(_type: "abort", listener: () => void) {
+      listeners.add(listener);
+    },
+    removeEventListener(_type: "abort", listener: () => void) {
+      listeners.delete(listener);
+    },
+  };
+  const result = compileProject({
+    entry: "app.ts",
+    files: { "app.ts": "export default 42;" },
+    signal,
+  });
+  assert.equal(listeners.size, 2);
+  // A structural adapter can observe cancellation before delivering its event.
+  signal.aborted = true;
+  await assert.rejects(result, /abort|cancel/iu);
+  assert.deepEqual([...listeners], [external]);
 });
 
 test("a real CLI wall deadline preserves the last good build and unrelated files", {
