@@ -23,6 +23,8 @@ export interface BindingEdit {
   readonly id: string;
   readonly name: string;
   readonly meaning?: GlobalMeaning;
+  /** TS parameter properties are simultaneously local bindings and observable keys. */
+  readonly fixedKey?: boolean;
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
@@ -37,6 +39,7 @@ interface Binding {
   hint: string;
   dynamic: boolean;
   fresh: boolean;
+  fixedKey?: boolean;
 }
 type Piece =
   | string
@@ -201,7 +204,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         if (e.role === "declare" || e.role === "bindShorthand") {
           let binding = own.get(e.id);
           if (!binding) {
-            binding = { hint: e.name, dynamic: false, fresh: true };
+            binding = { hint: e.name, dynamic: false, fresh: true, fixedKey: e.fixedKey };
             own.set(e.id, binding);
           }
           bound.add(binding);
@@ -230,6 +233,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
         parts.push("(");
       }
       for (const p of tree.parts) {
+        if (
+          typeof p !== "string" &&
+          "global" in p &&
+          p.meaning === "value" &&
+          [...visible].some((b) => b.fixedKey && b.hint === p.global)
+        ) {
+          throw new Error(
+            `Global '${p.global}' would bind to a generated parameter property at this splice`,
+          );
+        }
         if (typeof p === "string" || !("bind" in p)) {
           parts.push(p);
         } else {
@@ -253,7 +266,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
             throw new Error(`Binding '${edit.name}' escaped its lexical scope`);
           }
           if (edit.role === "shorthand" || edit.role === "bindShorthand") {
-            parts.push(s.slice(edit.start, edit.end), ": ");
+            // Colon-form __proto__ is a prototype setter in an object literal;
+            // shorthand is always an own data property, even for this key.
+            const key =
+              edit.role === "shorthand" && edit.name === "__proto__"
+                ? '["__proto__"]'
+                : s.slice(edit.start, edit.end);
+            parts.push(key, ": ");
           }
           atom(b, edit.role === "declare" || edit.role === "bindShorthand");
         }
@@ -361,6 +380,8 @@ export function createRuntime(options: RuntimeOptions = {}) {
         for (const m of source.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
           used.add(m[0]);
         }
+      } else if ("bind" in p && p.bind.fixedKey) {
+        used.add(p.bind.hint);
       } else if ("global" in p) {
         if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
@@ -371,6 +392,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
     let n = 0;
     const names = new Map<Binding, string>();
     function nameFor(b: Binding) {
+      if (b.fixedKey) {
+        return b.hint;
+      }
       let name = names.get(b);
       if (name) {
         return name;

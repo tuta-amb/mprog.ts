@@ -15,7 +15,13 @@ export interface MappedSpan {
 }
 type Range = { start: number; end: number };
 type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & { id: string; name: string; role: Role; meaning?: GlobalMeaning };
+type Annotation = Range & {
+  id: string;
+  name: string;
+  role: Role;
+  meaning?: GlobalMeaning;
+  fixedKey?: boolean;
+};
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -465,7 +471,15 @@ export function analyzeStaging(
           } else {
             role = shorthand ? "shorthand" : "ref";
           }
-          annotations.push({ start: mapped.start, end: originalEnd, name: n.text, id, role });
+          const fixedKey = declaration && ast.isParameterPropertyDeclaration(decl, decl.parent);
+          annotations.push({
+            start: mapped.start,
+            end: originalEnd,
+            name: n.text,
+            id,
+            role,
+            fixedKey: fixedKey || undefined,
+          });
           const scope = bindingScope(decl);
           scopes.set(id, { start: scope.getStart(), end: scope.end });
         }
