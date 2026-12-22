@@ -58,3 +58,7 @@ An additional [two-reviewer, ten-lens audit](spec-audit.md) records the follow-o
 ## Stage C design supplements
 
 The independently reviewed implementation proposals are [invocation-scoped reflection](reflection.md), [native result ABI](result-abi.md), and [one trusted worker per explicit build](trusted-worker.md). Three review swarms refined their native evidence, lifetime, cancellation, and key-domain boundaries. These are accepted design proposals, not shipped guarantees; their acceptance cases must still go through the actual compiler, installed package, and supported hosts.
+
+## Stage D design supplement
+
+The [native configured project and publication proposal](native-project.md) was refined by three independent design review swarms. Its native probes and acceptance controls distinguish the checked application graph, physically checked builder instances, prospective output ownership and loader metadata, and the current editor project revision. It is an accepted design, not proof of shipped project support.
