@@ -573,7 +573,7 @@ export function analyzeStaging(
   // longer representable by name within the inner one. Ordinary declarations
   // stay available through alpha-renaming, regardless of spelling.
   const ordered = [...scopes].sort(([, a], [, b]) => b.start - a.start || a.end - b.end);
-  const ownership = owners.finish(ordered.some(([, s]) => s.pinned !== undefined));
+  const ownership = owners.finish();
   return {
     edits,
     diagnostics,
