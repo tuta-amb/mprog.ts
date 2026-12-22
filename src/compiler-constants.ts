@@ -11,15 +11,18 @@ const numeric = (v: Constant): v is number | bigint =>
 
 export class ConstantAdmissionError extends Error {
   readonly node: ast.Node;
-  constructor(node: ast.Node, reason: string, cause?: ConstantAdmissionError) {
-    super(
-      reason +
-        ": " +
-        node.getText().slice(0, 160) +
-        ". Use a Quote<T> parameter for runtime syntax.",
-      cause ? { cause } : undefined,
-    );
+  readonly reason: string;
+  readonly hint: string;
+  constructor(
+    node: ast.Node,
+    reason: string,
+    options: { cause?: ConstantAdmissionError; hint?: string } = {},
+  ) {
+    const { cause, hint = cause?.hint ?? "Use a Quote<T> parameter for runtime syntax." } = options;
+    super(`${reason}: ${node.getText().slice(0, 160)}. ${hint}`, cause ? { cause } : undefined);
     this.node = node;
+    this.reason = cause?.reason ?? reason;
+    this.hint = hint;
   }
 }
 function fail(node: ast.Node, reason = "expected a compile-time constant"): never {
@@ -36,8 +39,7 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
     !ast.isVariableDeclarationList(list) ||
     (list.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const ||
     (decl.flags & ast.NodeFlags.Ambient) !== 0 ||
-    !ast.isVariableStatement(list.parent) ||
-    !ast.isIdentifier(decl.name)
+    !ast.isVariableStatement(list.parent)
   ) {
     return false;
   }
@@ -116,6 +118,22 @@ export function constantValue(
   // Cache only completed immutable aliases, in this one snapshot/read.
   const aliases = new Map<number, Atom>();
   let nodes = 0;
+  function checked(node: ast.Expression): void {
+    // A native recovery type can arrive via a suppressed type alias outside
+    // this expression. It is not the ordinary, deliberately authored TS any.
+    if (
+      checker.getTypeAtLocation(node).isErrorType() ||
+      checker.getContextualType(node)?.isErrorType()
+    ) {
+      throw new ConstantAdmissionError(
+        node,
+        "cannot certify data with a TypeScript error-recovery type",
+        {
+          hint: "Fix the type declaration before passing this value.",
+        },
+      );
+    }
+  }
   function binding(n: ast.Identifier, sym: NativeSymbol | undefined, depth: number): Atom {
     if (sym && checker.isUndefinedSymbol(sym)) {
       return undefined;
@@ -125,6 +143,7 @@ export function constantValue(
       !sym ||
       !decl ||
       !ast.isVariableDeclaration(decl) ||
+      !ast.isIdentifier(decl.name) ||
       !decl.initializer ||
       active.has(sym.id) ||
       !initializedBefore(decl, n)
@@ -138,6 +157,7 @@ export function constantValue(
       return aliases.get(sym.id);
     }
     proof?.verifyAlias?.(decl);
+    checked(decl.name);
     active.add(sym.id);
     try {
       const value = read(decl.initializer, depth + 1);
@@ -152,8 +172,10 @@ export function constantValue(
       if (error instanceof ConstantAdmissionError && error.node !== n) {
         throw new ConstantAdmissionError(
           n,
-          "the binding's initializer is not an admissible compile-time constant",
-          error,
+          "the binding's initializer is not an admissible compile-time constant (" +
+            error.reason +
+            ")",
+          { cause: error },
         );
       }
       throw error;
@@ -166,6 +188,9 @@ export function constantValue(
       return fail(n, "constant expression exceeds the nesting or size budget");
     }
     const inner = (x: ast.Expression) => read(x, depth + 1);
+    // Check only materialized nodes. A missing optional property or an arm
+    // not visited by the lazy operators imposes no extra value dependency.
+    checked(n);
     const nested = transparentOperand(n);
     if (nested) {
       return inner(nested);
@@ -220,6 +245,7 @@ export function constantValue(
           ast.isIdentifier(p.name) &&
           !p.objectAssignmentInitializer
         ) {
+          checked(p.name);
           entries.push([
             p.name.text,
             binding(p.name, checker.getShorthandAssignmentValueSymbol(p), depth),

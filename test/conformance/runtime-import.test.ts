@@ -22,7 +22,7 @@ for (const arg of [
 test("the native compiler still rewrites an ordinary helper and leaves dynamic selectors alone", (t) => {
   const app = buildFixture(t, {
     "main.ts":
-      'import "./helper.ts"; export const dynamic = (name: string) => import(name); console.log((await import(`./helper.ts`)).value);',
+      'export const dynamic = (name: string) => import(name); console.log((await import(`./helper.ts`)).value, (await dynamic("./helper.js")).value);',
     "helper.ts": "export const value=42;",
     "m.tmacro": macro,
   });
@@ -30,5 +30,5 @@ test("the native compiler still rewrites an ordinary helper and leaves dynamic s
   assert.equal(result.status, 0, result.stderr);
   const runtime = app.app();
   assert.equal(runtime.status, 0, runtime.stderr);
-  assert.equal(runtime.stdout.trim(), "42");
+  assert.equal(runtime.stdout.trim(), "42 42");
 });
