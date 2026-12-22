@@ -2,6 +2,7 @@
 import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+import { receiverOwner } from "./lexical-owner.ts";
 import { type RelocatedWitness, witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -291,60 +292,6 @@ export function analyzeStaging(
     }
     const related = cause && sourceLocation(cause, "Declared here.");
     diagnostics.push({ ...location, code, related: related ? [related] : [] });
-  }
-  function receiverOwner(n: ast.Node, meaning: "value" | "type" = "value") {
-    let current = n;
-    while (current.parent && !ast.isSourceFile(current)) {
-      const parent = current.parent;
-      // A class and its members do not provide a receiver for the expressions
-      // that decorate them. Nested ordinary functions have already been seen.
-      if (ast.isDecorator(current)) {
-        const cls = ast.isClassLikeDeclaration(parent) ? parent : parent.parent;
-        if (ast.isClassLikeDeclaration(cls)) {
-          current = cls;
-          continue;
-        }
-      }
-      // A member's key is evaluated while constructing the object/class, not
-      // by calling its method or initializing a field on an instance. Only
-      // bypass these owners on the *name* edge; defaults and bodies keep them.
-      if (
-        nameOf(parent) === current &&
-        (ast.isFunctionLike(parent) || ast.isClassElement(parent))
-      ) {
-        current = ast.isClassLikeDeclaration(parent.parent) ? parent.parent : parent;
-        continue;
-      }
-      // Likewise, 'extends expr' runs in the surrounding lexical context.
-      if (
-        ast.isClassLikeDeclaration(parent) &&
-        ast.isHeritageClause(current) &&
-        current.token === ast.SyntaxKind.ExtendsKeyword
-      ) {
-        current = parent;
-        continue;
-      }
-      if (
-        ast.isClassLikeDeclaration(parent) ||
-        (meaning === "type" && ast.isInterfaceDeclaration(parent))
-      ) {
-        return parent;
-      }
-      if (
-        ast.isFunctionLike(parent) &&
-        !ast.isArrowFunction(parent) &&
-        !ast.isFunctionOrConstructorTypeNode(parent) &&
-        (meaning === "value" || ("body" in parent && parent.body))
-      ) {
-        // A polymorphic 'this' in a member names its containing type, not
-        // the method or the runtime value passed in that method's this slot.
-        if (meaning === "type" && ast.isClassLikeDeclaration(parent.parent)) {
-          return parent.parent;
-        }
-        return parent;
-      }
-      current = parent;
-    }
   }
   function lexicalSymbol(n: ast.Identifier) {
     const p = n.parent;
