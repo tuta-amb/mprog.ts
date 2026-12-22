@@ -205,7 +205,7 @@ export function privateRuntimeName(file: ast.SourceFile): string {
   }
   visit(file);
   let name = "__rt";
-  while (identifiers.has(name)) {
+  while (identifiers.has(name) || identifiers.has(`${name}$scope`)) {
     name += "_";
   }
   return name;

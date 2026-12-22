@@ -81,12 +81,12 @@ function escaped(b: Binding, at = ""): never {
   throw new Error(`${at}Binding '${b.hint}' escaped its lexical scope`);
 }
 
-// A build-time helper can call another helper or a thunk authored at an outer
-// splice. Its dynamic ancestry supplies stamps for constructing *open* values,
-// never evidence that the resulting value fits the helper's current syntax.
+// The compiler passes this immutable lexical frame through the generated
+// splice parameter. An authored JS closure then captures it by ordinary
+// lexical scope, even when a later evaluation calls that same closure.
 interface Scope {
-  bindings: ReadonlyMap<string, Binding>;
-  parent?: Scope;
+  readonly bindings: ReadonlyMap<string, Binding>;
+  readonly parent?: Scope;
 }
 function bindingIn(scope: Scope | undefined, id: string, instance?: Binding) {
   for (let frame = scope; frame; frame = frame.parent) {
@@ -160,34 +160,37 @@ export function createRuntime(options: RuntimeOptions = {}) {
   const reflection = createReflectionFrame(options.typeArgs);
   // Every invocation gets its own dynamic stack; only the current hole's
   // lexical environment is inherited by the code constructing nested quotes.
-  let active: Scope | undefined;
   function quote(
     kind: "expr",
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Quote;
   function quote(
     kind: "stmt",
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Statements;
   function quote(
     kind: QuoteKind,
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta?: QuoteMeta,
+    parents?: Scope,
   ): Quote | Statements;
   function quote(
     kind: QuoteKind,
     chunks: readonly string[],
-    holes: readonly (() => unknown)[],
+    holes: readonly ((scope: Scope) => unknown)[],
     categories?: readonly SpliceCategory[],
     meta: QuoteMeta = {},
+    parents?: Scope,
   ): Quote | Statements {
     if (kind !== "expr" && kind !== "stmt") {
       throw new Error("Invalid quote kind");
@@ -203,7 +206,6 @@ export function createRuntime(options: RuntimeOptions = {}) {
         "Quote chunks, splices, categories or scope metadata have incompatible lengths",
       );
     }
-    const parents = active;
     const own = new Map<string, Binding>();
     const bound = new Set<Binding>();
     const refs = new Set<Binding>();
@@ -351,13 +353,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
           env.set(id, b);
         }
       }
-      active = { bindings: env, parent: parents };
-      let value: unknown;
-      try {
-        value = holes[i]();
-      } finally {
-        active = parents;
-      }
+      const value = holes[i]({ bindings: env, parent: parents });
       const category = categories?.[i] ?? "expr";
       const visible = new Set(env.values());
       const tt = object(value) ? trees.get(value) : undefined;

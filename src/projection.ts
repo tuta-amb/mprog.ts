@@ -208,7 +208,9 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
     }
     return ret + source.slice(pos, end);
   }
-  function convert(lo: number, hi: number, children: Region[]): string {
+  const runtimeName = options.runtimeName ?? "__rt";
+  const frameName = `${runtimeName}$scope`;
+  function convert(lo: number, hi: number, children: Region[], parentFrame?: string): string {
     let out = "";
     let pos = lo;
     for (const r of children) {
@@ -223,7 +225,10 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
       for (const h of holes) {
         chunks.push({ start, end: h.start });
         start = h.end;
-        values.push("()=>(" + convert(h.bodyStart, h.bodyEnd, h.children) + "\n)");
+        // Ordinary JS closure capture, including user callbacks saved for
+        // later, preserves the exact enclosing evaluation of each binder.
+        const frame = options.meta && h.children.length ? frameName : undefined;
+        values.push(`(${frame ?? ""})=>(${convert(h.bodyStart, h.bodyEnd, h.children, frame)}\n)`);
       }
       chunks.push({ start, end: r.bodyEnd });
       const staticParts = chunks.map((c) => slice(c.start, c.end));
@@ -238,7 +243,7 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
         };
       }
       out +=
-        (options.runtimeName ?? "__rt") +
+        runtimeName +
         ".quote(" +
         JSON.stringify(r.kind) +
         "," +
@@ -247,7 +252,8 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
         values.join(",") +
         "]," +
         JSON.stringify(holes.map((h) => h.category)) +
-        (meta === undefined ? "" : "," + JSON.stringify(meta)) +
+        (meta === undefined && !parentFrame ? "" : "," + JSON.stringify(meta ?? {})) +
+        (parentFrame ? "," + parentFrame : "") +
         ")";
       pos = r.end;
     }
