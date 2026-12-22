@@ -89,6 +89,7 @@ export function needsValueBoundary(call: ast.CallExpression): boolean {
         ast.isAsExpression(p) ||
         ast.isNonNullExpression(p) ||
         ast.isTypeAssertion(p) ||
+        ast.isExpressionWithTypeArguments(p) ||
         ast.isSatisfiesExpression(p)) &&
       p.expression === n
     ) {

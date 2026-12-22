@@ -18,9 +18,10 @@ export function buildFixture(t: TestContext, sources: Readonly<Record<string, st
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, source);
   }
-  function run(...args: string[]) {
+  function run(args: readonly string[], env?: NodeJS.ProcessEnv) {
     const r = spawnSync(process.execPath, args, {
       cwd: dir,
+      env,
       encoding: "utf8",
       timeout: 30_000,
       windowsHide: true,
@@ -29,8 +30,8 @@ export function buildFixture(t: TestContext, sources: Readonly<Record<string, st
     return r;
   }
   return {
-    build: () => run(cli, "build", "main.ts"),
-    expand: () => run(cli, "expand", "main.ts"),
-    app: () => run("dist/main.js"),
+    build: (env?: NodeJS.ProcessEnv) => run([cli, "build", "main.ts"], env),
+    expand: () => run([cli, "expand", "main.ts"]),
+    app: () => run(["dist/main.js"]),
   };
 }

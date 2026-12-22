@@ -16,6 +16,7 @@ import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, needsValueBoundary, nextInvocation } from "./compiler-demand.ts";
+import { boundaryDiagnostics, dataWitnessPrefix, verifiesDataWitness } from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
 import type {
   CompileResult,
@@ -237,8 +238,16 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   }
   const sources = new Map<string, string>();
   const definitions = new Map<string, string>();
-  for (const [raw, text] of Object.entries(options.files)) {
-    const path = key(raw);
+  // Applications in distinct files have observable builder order. Use normalized
+  // project keys, never the caller's object enumeration or the process's locale.
+  const inputs = Object.entries(options.files).map(([raw, text]) => [key(raw), text] as const);
+  inputs.sort(([a], [b]) => {
+    if (a === b) {
+      return 0;
+    }
+    return a < b ? -1 : 1;
+  });
+  for (const [path, text] of inputs) {
     const map = path.endsWith(".tmacro") ? definitions : sources;
     if (map.has(path)) {
       throw new Error("Duplicate project path: " + path);
@@ -299,7 +308,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   // A demanded data child temporarily carries a checked, contextual type
   // witness. After the next native semantic check its scaffolding is removed
   // without moving the operand, its bindings or the public result type.
-  let proof: { file: string; seal: CaptureEdit[] } | undefined;
+  let proof:
+    | { file: string; start: number; end: number; publicTypeFlags: number; seal: CaptureEdit[] }
+    | undefined;
   let rounds = 0;
   let erased = false;
   while (true) {
@@ -309,24 +320,26 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         entries.push([abs(shimPath(k)), modules.get(k)?.shim ?? "export {};"]);
       }
     }
-    using snap = api.createSnapshot({
-      fileSystem: createProjectFileSystem(entries),
-      createPrograms: [
-        {
-          rootFiles: [abs(entry)],
-          compilerOptions: {
-            strict: true,
-            target: ast.ScriptTarget.ES2022,
-            module: ModuleKind.ESNext,
-            moduleResolution: ModuleResolutionKind.Bundler,
-            rewriteRelativeImportExtensions: true,
-            allowArbitraryExtensions: true,
-            types: [],
-            skipLibCheck: false,
+    const open = (rows: readonly [string, string][]) =>
+      api.createSnapshot({
+        fileSystem: createProjectFileSystem([...rows]),
+        createPrograms: [
+          {
+            rootFiles: [abs(entry)],
+            compilerOptions: {
+              strict: true,
+              target: ast.ScriptTarget.ES2022,
+              module: ModuleKind.ESNext,
+              moduleResolution: ModuleResolutionKind.Bundler,
+              rewriteRelativeImportExtensions: true,
+              allowArbitraryExtensions: true,
+              types: [],
+              skipLibCheck: false,
+            },
           },
-        },
-      ],
-    });
+        ],
+      });
+    using snap = open(entries);
     const { program, checker } = firstProject(snap);
     const live = [...sources].flatMap(([file, text]) => {
       const parsed = program.getSourceFile(abs(file));
@@ -362,8 +375,48 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
     }
+    function attest(plans: readonly Scan[]) {
+      const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
+      const files = live.flatMap(({ file, parsed }) => {
+        const roots = rootsByFile.get(file) ?? [];
+        if (!revised.has(file) && roots.length === 0) {
+          return [];
+        }
+        return [
+          {
+            source: parsed,
+            contains: (position: number) =>
+              ledger.depth(file, position) > 0 ||
+              roots.some(({ node }) => node.getStart() <= position && position < node.end),
+          },
+        ];
+      });
+      diagnostics(
+        boundaryDiagnostics(files, (overlays) =>
+          open(
+            entries.map(([path, text]) => {
+              // Node's disk spelling and the native compiler's rooted filename
+              // can differ in slash style on Windows. Match the native source.
+              const native = nativePaths.get(relativeKey(path));
+              return [path, (native && overlays.get(native)) ?? text];
+            }),
+          ),
+        ),
+      );
+    }
     if (proof) {
       diagnostics(program.getSemanticDiagnostics());
+      attest([]);
+      const source = program.getSourceFile(abs(proof.file));
+      if (
+        !source ||
+        !verifiesDataWitness(source, proof.start, proof.end, proof.publicTypeFlags, checker)
+      ) {
+        const location = ledger.origin(proof.file, proof.start);
+        throw new Error(
+          `${location.file}:${location.line}:${location.column}: Cannot verify the strict child's declared result type here; use a nameable application type`,
+        );
+      }
       apply(proof.file, proof.seal);
       proof = undefined;
       continue;
@@ -380,6 +433,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       continue;
     }
     diagnostics(program.getSemanticDiagnostics());
+    attest(plans);
     const p = plans.find((plan) => plan.roots.length);
     if (p) {
       let call = p.roots[0];
@@ -424,11 +478,8 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         if (typeof result.text !== "string" || !result.text.trim()) {
           throw new Error("Macro must return an expression");
         }
-        const contract = checker.typeToString(
-          checker.getReturnTypeOfSignature(signature),
-          node,
-          TypeFormatFlags.NoTruncation,
-        );
+        const publicType = checker.getReturnTypeOfSignature(signature);
+        const contract = checker.typeToString(publicType, node, TypeFormatFlags.NoTruncation);
         const start = node.getStart();
         // Native checking and public type sealing are separate: a preceding
         // primitive const alias must not reveal a narrower generated literal.
@@ -440,20 +491,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           // it the exact PUBLIC result: an outer generic/overload must not
           // re-infer from this child's literal. A function expression (not an
           // arrow) parses even when the return annotation is a named alias.
-          const fresh = (base: string) => {
-            let name = base;
-            while (site.reservedNames.has(name)) {
-              name += "_";
-            }
-            return name;
-          };
-          const t = fresh("__mprogT");
-          const v = fresh("__mprogV");
-          before = `(function<${t} extends (${contract})>(${v}: ${t}): (${contract}) { return ${v}; })((`;
+          before = dataWitnessPrefix(contract);
           after = "))";
           const end = start + before.length + result.text.length;
           proof = {
             file: p.file,
+            start,
+            publicTypeFlags: publicType.flags,
+            end: end + after.length,
             seal: [
               { start, end: start + before.length, text: "((" },
               { start: end, end: end + after.length, text: `) as (${contract}))` },

@@ -34,3 +34,32 @@ test("a method body across the same boundary is still deferred", (t) => {
   assert.equal(built.status, 1, built.stderr);
   assert.match(built.stderr, /constant|dominat/iu);
 });
+
+test("an immediately evaluated class name or heritage may use a dominated const", (t) => {
+  const example = buildFixture(t, {
+    "m.tmacro": moduleSource,
+    "main.ts": `${header}
+      const key = 7;
+      class Base {} class Alt {}
+      class Example extends (constant(key) === 7 ? Base : Alt) {
+        [constant(key)]() { return "never called"; }
+      }
+      console.log(new Example() instanceof Base, Object.hasOwn(Example.prototype, "7"));`,
+  });
+  const built = example.build();
+  assert.equal(built.status, 0, built.stderr);
+  const result = example.app();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "true true");
+});
+
+test("a class instance initializer stays in its own execution region", (t) => {
+  const example = buildFixture(t, {
+    "m.tmacro": moduleSource,
+    "main.ts": `${header}
+const key = 7; class Example { field = constant(key); }`,
+  });
+  const built = example.build();
+  assert.equal(built.status, 1, built.stderr);
+  assert.match(built.stderr, /completed initialization dominates/u);
+});

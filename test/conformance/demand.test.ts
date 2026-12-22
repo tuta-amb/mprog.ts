@@ -68,7 +68,7 @@ test("named generic data results preserve their public type while native proof i
   assert.equal(app.stdout.trim(), "7 8");
   const expanded = project.expand();
   assert.equal(expanded.status, 0, expanded.stderr);
-  assert.doesNotMatch(expanded.stdout, /__mprogT|__mprogV/u);
+  assert.doesNotMatch(expanded.stdout, /\bfunction\s*</u);
 });
 
 test("lookalike generic identity calls never become constant data", (t) => {
@@ -169,4 +169,24 @@ test("dropping, duplicating and binding syntax control application effects, not 
     "app read",
     "0,0,3,2,6,3",
   ]);
+});
+
+test("native type instantiation is transparent to a public callee, tag and typeof boundary", (t) => {
+  const project = buildFixture(
+    t,
+    files(`
+    const obj = {
+      method<T>(this: unknown, ..._args: unknown[]) { return this === undefined ? "value" : "method"; },
+    };
+    declare const absent: <T>() => T;
+    console.log((id(obj.method)<number>)(), (id(obj.method)<number>)?.(),
+      (id(obj.method)<number>)\`tag\`, (id(obj).method<number>)());
+    try { console.log(typeof (id(absent)<number>)); } catch (e) { console.log(e instanceof ReferenceError); }
+  `),
+  );
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.deepEqual(app.stdout.trim().split(/\r?\n/u), ["value value value method", "true"]);
 });
