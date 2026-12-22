@@ -12,6 +12,9 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { runBuild } from "./build-worker.ts";
+import { DEFAULT_TIMEOUT_MS, validTimeout } from "./worker-protocol.ts";
+
 const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
 
   build   Type-check, expand macros, and emit JavaScript under --out-dir
@@ -21,6 +24,7 @@ const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
   --root <directory>      Source root (default: directory containing entry)
   --out-dir <directory>   Output directory within source root (default: dist)
   --max-rounds <number>   Maximum expansion passes before reporting an error
+  --timeout-ms <number>   Whole checked-build deadline (default: ${DEFAULT_TIMEOUT_MS} ms)
   -h, --help              Show this help
   -v, --version           Print version
 
@@ -44,7 +48,7 @@ function options(argv: string[]) {
       entry = arg;
       continue;
     }
-    if (!["--root", "--out-dir", "--max-rounds"].includes(arg)) {
+    if (!["--root", "--out-dir", "--max-rounds", "--timeout-ms"].includes(arg)) {
       throw new UsageError("Unknown option: " + arg);
     }
     if (flags.has(arg)) {
@@ -69,7 +73,14 @@ function options(argv: string[]) {
   ) {
     throw new UsageError("--max-rounds must be an integer between 1 and 1024.");
   }
+  const timeoutMs = flags.has("--timeout-ms")
+    ? Number(flags.get("--timeout-ms"))
+    : DEFAULT_TIMEOUT_MS;
+  if (!validTimeout(timeoutMs)) {
+    throw new UsageError("--timeout-ms must be an integer between 1 and 2147483647.");
+  }
   return {
+    timeoutMs,
     command: command as Command,
     entry: resolve(entry),
     root: resolve(flags.get("--root") ?? dirname(entry)),
@@ -139,6 +150,18 @@ async function cli(argv: string[]) {
     return;
   }
   const opts = options(argv);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.on("SIGINT", abort);
+  process.on("SIGTERM", abort);
+  try {
+    await run(opts, controller.signal);
+  } finally {
+    process.off("SIGINT", abort);
+    process.off("SIGTERM", abort);
+  }
+}
+async function run(opts: ReturnType<typeof options>, signal: AbortSignal) {
   if (!inside(opts.root, opts.entry)) {
     throw new UsageError("Entry must be inside --root.");
   }
@@ -163,8 +186,11 @@ async function cli(argv: string[]) {
   if (!(entry in files)) {
     throw new Error("Entry not found in source root: " + entry);
   }
-  const { compileProject } = await import("./compiler.ts");
-  const result = await compileProject({ entry, files, maxRounds: opts.maxRounds });
+  const result = await runBuild(
+    { entry, files, maxRounds: opts.maxRounds, timeoutMs: opts.timeoutMs, signal },
+    opts.command === "expand",
+  );
+  signal.throwIfAborted();
   if (opts.command === "expand") {
     if (result.expanded[entry] === undefined) {
       throw new Error("Compiler returned no expanded source for " + entry);
@@ -186,6 +212,8 @@ async function cli(argv: string[]) {
     }
     await noLinkedPath(root, dest);
   }
+  // This is the publication boundary, after validation and before any write.
+  signal.throwIfAborted();
   for (const [name, source] of outputs) {
     const dest = resolve(out, name);
     await mkdir(dirname(dest), { recursive: true });

@@ -96,3 +96,37 @@ test("the build narrows an unannotated validator result without hiding other dia
   assert.equal(built.first([{ name: "Alice" }]), "ALICE");
   await assert.rejects(compile(source + 'const unrelated: number = "no";'), /TS2322/);
 });
+
+test("the validator rejects a sparse array even if its prototype supplies a valid row", async () => {
+  const { check } = await load("interface Row { name: string } export const check = make<Row>(2);");
+  const rows = [{ name: "first" }, { name: "second" }];
+  check(rows);
+  // Give this single array its own prototype; never mutate Array.prototype.
+  const inherited = Object.create(Array.prototype, { 1: { value: { name: "inherited" } } });
+  Object.setPrototypeOf(rows, inherited);
+  check(rows); // A non-default prototype does not make an own element a hole.
+  assert.equal(Reflect.deleteProperty(rows, "1"), true);
+  assert.equal(rows.length, 2);
+  assert.equal(Object.hasOwn(rows, 1), false);
+  assert.equal(rows[1].name, "inherited");
+  assert.throws(() => check(rows), /sparse|index 1|missing.*element/iu);
+});
+
+for (const [form, row] of [
+  ["literal-key Record", 'Record<"score" | "age", number>'],
+  ["Pick", 'Pick<{score:number; age:number; other:string}, "score" | "age">'],
+  ["computed and quoted keys", '{["score"]:number; "age":number}'],
+  [
+    "closed remapped keys",
+    `{[P in "stable" | "other" as P extends "stable" ? "score" : K]: number}`,
+  ],
+] as const) {
+  test(`the actual validator checks both numeric fields expressed with ${form}`, async () => {
+    const { check } = await load(
+      `type Row<K extends string> = ${row}; export const check = make<Row<"age">>(1);`,
+    );
+    check([{ score: 7, age: 22 }]);
+    assert.throws(() => check([{ score: 7 }]), /number in age at index 0/u);
+    assert.throws(() => check([{ score: "no", age: 22 }]), /number in score at index 0/u);
+  });
+}

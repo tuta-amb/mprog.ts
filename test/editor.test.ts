@@ -410,3 +410,44 @@ test("only verbatim text is editable, including the raw spelling of a navigable 
     "escaped export should navigate to the actual source token",
   );
 });
+
+test("mapped completions retain string names after filtering mixed reflected fields", {
+  timeout: 30000,
+}, async (t) => {
+  const filter = ".filter(f => f.name !== undefined)";
+  const complete = [
+    'import {getTypeArg, type Quote} from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function keys<T>(): Quote<string> {",
+    "  const t = getTypeArg<T>();",
+    "  if (t.finiteRecord) { const finiteKeys: string[] = t.fields.map(f => f.name); void finiteKeys; }",
+    `  const words: string[] = t.fields${filter}.map(f => f.name.toUpperCase());`,
+    '  return quote { ~{words.join(",")} };',
+    "}",
+    "",
+  ].join("\r\n");
+  const caller =
+    'import {keys} from "./definition.tmacro" with {type:"macro"}; export const k = keys<{x: number}>();';
+  const { editor, uri, didExecute } = await project(t, complete, caller);
+  const partial = complete.replace("toUpperCase", "toUp");
+  await editor.open(uri, partial, "tmacro");
+  const start = partial.indexOf("toUp");
+  const items = await editor.completions(uri, pos(partial, start + "toUp".length));
+  const applied = accept(partial, items, "toUpperCase", start, start + "toUp".length);
+  assert.equal(applied, complete);
+  await editor.change(uri, applied, 2);
+  assert.deepEqual(
+    await editor.diagnostics(uri),
+    [],
+    "both the filter and finite-record branch must narrow",
+  );
+  const mixed = applied.replace(filter, "");
+  await editor.change(uri, mixed, 3);
+  const missing = (await editor.diagnostics(uri)).filter((d) => d.code === 18048);
+  const access = mixed.indexOf("f.name.toUpperCase");
+  assert.deepEqual(
+    missing.map((d) => d.range),
+    [{ start: pos(mixed, access), end: pos(mixed, access + "f.name".length) }],
+  );
+  assert.equal(didExecute(), false);
+});

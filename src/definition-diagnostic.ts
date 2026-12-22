@@ -19,9 +19,19 @@ export interface DefinitionDiagnostic extends DefinitionLocation {
 export class MacroDefinitionError extends Error {
   readonly diagnostics: readonly DefinitionDiagnostic[];
 
-  constructor(diagnostics: readonly DefinitionDiagnostic[], sources: ReadonlyMap<string, string>) {
+  static fromWorker(
+    message: string,
+    diagnostics: readonly DefinitionDiagnostic[],
+  ): MacroDefinitionError {
+    return new MacroDefinitionError(diagnostics, message);
+  }
+
+  constructor(
+    diagnostics: readonly DefinitionDiagnostic[],
+    sources: ReadonlyMap<string, string> | string,
+  ) {
     function format(location: DefinitionLocation) {
-      const source = sources.get(location.file);
+      const source = typeof sources !== "string" ? sources.get(location.file) : undefined;
       if (source === undefined) {
         return location.file;
       }
@@ -29,14 +39,16 @@ export class MacroDefinitionError extends Error {
       return `${location.file}:${lines.length}:${lines[lines.length - 1].length + 1}`;
     }
     super(
-      diagnostics
-        .map((d) =>
-          [
-            `${format(d)}: ${d.code}: ${d.message}`,
-            ...d.related.map((r) => `  ${format(r)}: ${r.message}`),
-          ].join("\n"),
-        )
-        .join("\n"),
+      typeof sources === "string"
+        ? sources
+        : diagnostics
+            .map((d) =>
+              [
+                `${format(d)}: ${d.code}: ${d.message}`,
+                ...d.related.map((r) => `  ${format(r)}: ${r.message}`),
+              ].join("\n"),
+            )
+            .join("\n"),
     );
     this.name = "MacroDefinitionError";
     this.diagnostics = diagnostics;
