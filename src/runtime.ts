@@ -240,6 +240,11 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (b.owner) {
             throw new Error(`${at ? at + ": " : ""}Splice would change the owner of its ${b.hint}`);
           }
+          if (b.fixedKey) {
+            throw new Error(
+              `${at ? at + ": " : ""}Generated parameter property '${b.hint}' would escape or be captured by a different binding at this splice`,
+            );
+          }
           escaped(b);
         }
         if (b.owner) {

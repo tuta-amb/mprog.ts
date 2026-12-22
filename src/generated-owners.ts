@@ -80,9 +80,9 @@ export function generatedOwners(
     }
     roles.add(role);
   }
-  function finish() {
+  function finish(needSpliceLocations: boolean) {
     const result = new Map<number, QuoteOwners>();
-    if (!roles.size) {
+    if (!roles.size && !needSpliceLocations) {
       return result;
     }
     const lines = ts.computeLineStarts(source);
