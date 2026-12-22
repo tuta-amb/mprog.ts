@@ -19,8 +19,14 @@ import type { RenderedExpression } from "./capture-types.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
-import { checkedResultOperand, resultWitnessPrefix, verifyBoundaries } from "./compiler-proof.ts";
+import {
+  checkedResultOperand,
+  type ResultBoundary,
+  resultWitnessPrefix,
+  verifyBoundaries,
+} from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
+import { callerTypeSpelling } from "./compiler-result.ts";
 import type {
   CompileResult,
   CompilerOptions,
@@ -314,7 +320,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         file: string;
         start: number;
         end: number;
-        publicTypeFlags: number;
+        boundary: ResultBoundary;
         directNever: boolean;
         seal: CaptureEdit[];
       }
@@ -425,8 +431,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           .filter((d) => start <= d.pos && d.pos < end),
       );
       attest([]);
-      let operand =
-        source && checkedResultOperand(source, start, end, proof.publicTypeFlags, checker);
+      let operand = source && checkedResultOperand(source, proof.boundary, checker);
       if (!operand) {
         const location = ledger.origin(proof.file, start);
         throw new Error(
@@ -518,16 +523,32 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         if (!typeNode) {
           throw new Error("Cannot express the declared result type at this application");
         }
-        const contract = api.printer.printNode(typeNode);
+        const contract =
+          callerTypeSpelling(checker, publicType, node) ?? api.printer.printNode(typeNode);
         const start = node.getStart();
-        const before = resultWitnessPrefix(contract);
-        const after = "))";
+        const decl = signature.declaration;
+        if (!decl || checker.isUnknownSignature(signature)) {
+          throw new Error("Cannot identify the macro's public signature");
+        }
+        // The original call remains in its contextual position. A second arm
+        // is typed never, so it cannot widen that call or suggest a different
+        // overload. Both arms are live to TS: a literal false would discard
+        // incoming narrowing in the generated operand. Nothing here executes.
+        const prefix = "((function(): boolean { return true; })() ? ";
+        const original = { start: start + prefix.length, end: node.end + prefix.length };
+        const left = prefix + node.getText() + " : (";
+        const before = left + resultWitnessPrefix(contract);
         const operandEnd = start + before.length + result.text.length;
+        const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
         proof = {
           file: p.file,
           start,
           end: operandEnd + after.length,
-          publicTypeFlags: publicType.flags,
+          boundary: {
+            original,
+            witness: { start: start + left.length, end: operandEnd + 2 },
+            declaration: { path: decl.path, index: decl.index },
+          },
           directNever:
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           seal: [

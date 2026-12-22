@@ -252,3 +252,64 @@ test("runtime typeof on the macro value is not an erased type query", (t) => {
   assert.equal(built.status, 1, built.stdout);
   assert.match(built.stderr, /called directly|runtime value|does not exist at runtime/iu);
 });
+
+test("a same-spelling caller type cannot certify the inaccessible return of an inferred generic", async () => {
+  const files = {
+    "ops.tmacro": `${meta}
+      export function dishonest<T>(v: Quote<T>): Quote<T> {
+        return quote { ({ score: 42 }) } as unknown as Quote<T>;
+      }`,
+    "dep.ts": `declare const hidden: unique symbol;
+      interface Private { readonly [hidden]: true }
+      export declare function source(): Private;`,
+    "main.ts": `${marked("dishonest")}
+      import { source } from "./dep.js";
+      type Private = { score: number };
+      dishonest(source());`,
+  };
+  await assert.rejects(
+    compileProject({ entry: "main.ts", files }),
+    /declared result|public result|nameable|assignable|scope|type.*(?:represented|reif)/iu,
+  );
+});
+
+test("an accessible imported type is retained even when its exported name is shadowed", async () => {
+  const files = {
+    "ops.tmacro": `${meta} export function same<T>(v: Quote<T>): Quote<T> { return v; }`,
+    "dep.ts": `declare const token: unique symbol;
+      export interface Model { readonly [token]: true }
+      export declare function source(): Model;`,
+    "main.ts": `${marked("same")}
+      import { source, type Model as External } from "./dep.js";
+      type Model = { other: true };
+      export const result = same(source());
+      const checked: External = result;`,
+  };
+  const built = await compileProject({ entry: "main.ts", files });
+  const consumer = `import { result } from "./main.js";
+    import type { Model } from "./dep.js";
+    const genuine: Model = result;
+    // @ts-expect-error Do not acquire a caller-local type of the same name.
+    result.other;`;
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+});
+
+test("a result-only type parameter is inferred from its original assignment context", async () => {
+  const macro = `${meta} export function value<T>(): Quote<T> {
+    return quote { 42 } as unknown as Quote<T>;
+  }`;
+  const run = (target: string) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": macro,
+        "main.ts": `${marked("value")}export const result: ${target} = value();`,
+      },
+    });
+  const built = await run("number");
+  assert.deepEqual(
+    consume(declarations(built.expanded), 'import { result } from "./main.js"; result.toFixed();'),
+    [],
+  );
+  await assert.rejects(run("string"), /assignable|declared result|result.*contract/iu);
+});
