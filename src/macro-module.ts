@@ -7,7 +7,7 @@ import type { BuilderId } from "./host-calls.ts";
 import { type Builders, initialize } from "./host-module.ts";
 import { type HostSource, hostSources, openHostProject } from "./host-project.ts";
 import { lowerMacro } from "./projection.ts";
-import { createRuntime } from "./runtime.ts";
+import { createRuntime, isExpressionQuote } from "./runtime.ts";
 
 export { checkMacroDefinition } from "./definition.ts";
 export { MacroDefinitionError } from "./definition-diagnostic.ts";
@@ -181,6 +181,13 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
     args: readonly unknown[],
     slots: readonly ReflectedType[],
   ) {
+    for (const [i, p] of m.analysis.contract.parameters[name].entries()) {
+      if (p.mode === "syntax" && !isExpressionQuote(args[i])) {
+        throw new Error(
+          `${m.unit.key}: Macro '${name}' expects an authentic expression quote for '${p.name}'`,
+        );
+      }
+    }
     const parent = context();
     return run(m, name, args, slots, (_rt, value) => parent.runtime.promote(value));
   }

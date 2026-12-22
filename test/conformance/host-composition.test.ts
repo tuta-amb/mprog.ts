@@ -11,8 +11,8 @@ function project(
 ) {
   return buildFixture(t, {
     ...other,
-    "ops.tmacro": meta + "\n" + module,
-    "main.ts": 'import {outer} from "./ops.tmacro" with {type:"macro"};\n' + caller,
+    "ops.tmacro": `${meta}\n${module}`,
+    "main.ts": `import {outer} from "./ops.tmacro" with {type:"macro"};\n${caller}`,
   });
 }
 function output(app: ReturnType<typeof project>, marker?: string) {
@@ -108,7 +108,7 @@ for (const [label, action, expected] of [
   test(`a ${label} uses its own instantiation, not the enclosing boolean`, (t) => {
     const app = project(
       t,
-      higherOrder + `export function outer<T>(): Quote<string> { ${action} }`,
+      `${higherOrder}export function outer<T>(): Quote<string> { ${action} }`,
       "console.log(outer<boolean>());",
     );
     assert.equal(output(app, "inner-body-ran"), expected);
@@ -157,4 +157,125 @@ test("a bare erased generic callback without type evidence fails before the buil
     /frame|speciali[sz]ation|type (?:argument|witness)|direct (?:macro )?call/iu,
   );
   assert.doesNotMatch(built.stdout + built.stderr, /inner-body-ran/u);
+});
+
+test("a callback held by the child reads the still-live outer recursion frame", (t) => {
+  const app = project(
+    t,
+    `let read: () => string;
+    export function outer<T>(depth: number): Quote<string> {
+      if (depth) {
+        read = () => getTypeArg<T>().kind;
+        return outer<number>(depth - 1);
+      }
+      return quote { ~{getTypeArg<T>().kind + ":" + read()} };
+    }`,
+    "console.log(outer<boolean>(1));",
+  );
+  assert.equal(output(app), "number:boolean");
+});
+
+test("a retained callback cannot revive its closed creator in a same-declaration call", (t) => {
+  const app = project(
+    t,
+    `let original: () => string;
+    export function outer<T>(first: boolean): Quote<string> {
+      if (first) {
+        original = () => getTypeArg<T>().kind;
+        return quote { "first" };
+      }
+      return quote { ~{original()} };
+    }`,
+    "console.log(outer<number>(true),outer<string>(false));",
+  );
+  const built = app.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /expired macro invocation/iu);
+});
+
+test("plain JS evaluation order, defaults, rest, arguments and local shadows stay native", (t) => {
+  const app = project(
+    t,
+    `const trace: string[]=[];
+    function mark(x:number) { trace.push(String(x)); return x; }
+    export function child<T>(x:number=mark(17),...r:number[]): Quote<string> {
+      const data=[x,...r,arguments.length,getTypeArg<T>().kind].join("/");
+      return quote { ~{data} };
+    }
+    export function outer<T>(): Quote<string> {
+      const a=child<T>(mark(3),mark(5)), b=child<string>();
+      function shadow() {
+        const child=(x:number)=>mark(x+1); return child(6);
+      }
+      const n=shadow();
+      return quote { [~{a},~{b},~{n},~{trace.join(",")}].join(";") };
+    }`,
+    "console.log(outer<boolean>());",
+  );
+  assert.equal(output(app), "3/5/2/boolean;17/0/string;7;3,5,17,7");
+});
+
+test("unframed calls cannot enter even default parameter initializers", (t) => {
+  const app = project(
+    t,
+    `function use(f:()=>Quote<number>) {return f();}
+    export function inner<T>(x:number=(console.log("unexpected-default-effect"),1)): Quote<number> {
+      return quote { ~{x} };
+    }
+    export function outer(): Quote<number> { return use(inner); }`,
+    "console.log(outer());",
+  );
+  const built = app.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /ops\.tmacro:\d+:\d+: Generic macro 'inner'/u);
+  assert.doesNotMatch(built.stdout, /unexpected-default-effect/u);
+});
+
+test("a closed host alias is inspectable; a composite free slot is not a closed type", (t) => {
+  const header = `type Box<T>={value:T};
+    export function nested<T>():Quote<string> {return quote {~{getTypeArg<T>().fields[0].type.kind}};}
+    `;
+  const good = project(
+    t,
+    `${header}export function outer():Quote<string>{return nested<Box<number>>();}`,
+    "console.log(outer());",
+  );
+  assert.equal(output(good), "number");
+  const bad = project(
+    t,
+    `${header}export function outer<T>():Quote<string>{return nested<Box<T>>();}`,
+    "console.log(outer<number>());",
+  );
+  const built = bad.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /MP_INTRINSIC.*unsupported generic substitution/u);
+});
+
+test("a forged syntax argument is rejected before the child body even if discarded", (t) => {
+  const app = project(
+    t,
+    `export function inner(_x:Quote<number>):Quote<number>{
+      console.log("unexpected-child-effect"); return quote{9};
+    }
+    export function outer():Quote<number>{return inner(0 as unknown as Quote<number>);}`,
+    "console.log(outer());",
+  );
+  const built = app.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /authentic expression quote|authenticated (?:expression|syntax)/iu);
+  assert.doesNotMatch(built.stdout, /unexpected-child-effect/u);
+});
+
+test("a child cannot return a statement where a genuine expression result is required", (t) => {
+  const app = project(
+    t,
+    `export function inner():Quote<number>{
+      return quote statements { const x=1; } as unknown as Quote<number>;
+    }
+    export function outer():Quote<number>{inner();return quote{9};}`,
+    "console.log(outer());",
+  );
+  const built = app.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /authentic expression quote/iu);
 });

@@ -76,6 +76,10 @@ function storeTree(tree: Tree): Quote | Statements {
   trees.set(token, tree);
   return token;
 }
+/** Only opaque expression tokens are valid builder-to-builder syntax inputs. */
+export function isExpressionQuote(value: unknown): value is Quote {
+  return object(value) && trees.get(value)?.kind === "expr";
+}
 /** Compiler-only entry. A lookalike object returned by a builder is not a quote. */
 export function captureExpression(capture: CapturedExpression): Quote {
   return storeTree({
