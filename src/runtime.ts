@@ -5,7 +5,12 @@
  */
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
-import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type {
+  CapturedExpression,
+  CaptureOccurrence,
+  RenderedExpression,
+  ResidualCallee,
+} from "./capture-types.ts";
 import type { QuoteOwners } from "./generated-owners.ts";
 import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
 import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
@@ -26,7 +31,8 @@ export interface BindingEdit {
   readonly meaning?: GlobalMeaning;
   /** TS parameter properties are simultaneously local bindings and observable keys. */
   readonly fixedKey?: boolean;
-  readonly role: "declare" | "ref" | "global";
+  readonly role: "declare" | "ref" | "global" | "macro";
+  readonly callee?: ResidualCallee;
   /** A shorthand key belongs to this syntax occurrence, not to its symbol. */
   readonly key?: "object" | "binding";
   /** Only a native catch parameter may share its printed name with this var. */
@@ -58,6 +64,7 @@ type Piece =
   | { bind: Binding; decl: boolean }
   | { global: string; meaning: GlobalMeaning }
   | { capture: CapturedExpression }
+  | { callee: ResidualCallee }
   | { type: Type };
 interface Tree {
   kind: QuoteKind;
@@ -368,7 +375,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
       let pos = 0;
       for (const edit of edits[i]) {
         parts.push(s.slice(pos, edit.start));
-        if (edit.role === "global") {
+        if (edit.role === "macro" && edit.callee) {
+          parts.push({ callee: edit.callee });
+        } else if (edit.role === "global") {
           parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
           const b = own.get(edit.id) ?? bindingIn(parents, edit.id);
@@ -533,10 +542,22 @@ export function createRuntime(options: RuntimeOptions = {}) {
       return name;
     }
     const occurrences: CaptureOccurrence[] = [];
+    const callees: ResidualCallee[] = [];
+    let residualIndex = 0;
+
     let text = tree.kind === "expr" ? "(" : "";
     for (const piece of tree.parts) {
       if (typeof piece === "string") {
         text += piece;
+      } else if ("callee" in piece) {
+        let alias: string;
+        do {
+          alias = `$mprog$ref${++residualIndex}`;
+        } while (used.has(alias));
+        used.add(alias);
+        const start = text.length;
+        text += alias;
+        callees.push({ ...piece.callee, start, end: text.length });
       } else if ("capture" in piece) {
         const start = text.length;
         text += piece.capture.text;
@@ -550,7 +571,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
     if (tree.kind === "expr") {
       text += ")";
     }
-    return { text, occurrences };
+    return { text, occurrences, ...(callees.length ? { callees } : {}) };
   }
   function render(value: unknown, reservedNames?: Iterable<string>): string {
     return renderAnnotated(value, reservedNames).text;

@@ -5,6 +5,9 @@ import { posix } from "node:path";
 import * as ts from "typescript/ast";
 import { API, ModuleKind, ModuleResolutionKind } from "typescript/sync";
 import { loadMetaDeclarations } from "./ambient.ts";
+import type { ResidualCallee } from "./capture-types.ts";
+import { planResidualViews } from "./host-residual.ts";
+
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { type Projection, projectMacro } from "./projection.ts";
@@ -18,6 +21,7 @@ export interface HostSource {
   readonly projection: Projection;
   readonly path: string;
   readonly bridge: string;
+  readonly callees?: ReadonlyMap<number, ResidualCallee>;
 }
 export function hostSources(definitions: ReadonlyMap<string, string>) {
   return new Map(
@@ -28,7 +32,11 @@ export function hostSources(definitions: ReadonlyMap<string, string>) {
     }),
   );
 }
-export function openHostProject(sources: ReadonlyMap<string, HostSource>, entry: string) {
+function openGraph(
+  sources: ReadonlyMap<string, HostSource>,
+  entry: string,
+  shims: ReadonlyMap<string, string> = new Map(),
+) {
   const root = sources.get(entry);
   if (!root) {
     throw new Error(`Unknown macro module: ${entry}`);
@@ -45,6 +53,7 @@ export function openHostProject(sources: ReadonlyMap<string, HostSource>, entry:
       }),
     ],
   ];
+  entries.push(...shims);
   for (const u of sources.values()) {
     entries.push(
       [u.path, u.projection.text],
@@ -108,4 +117,17 @@ export function openHostProject(sources: ReadonlyMap<string, HostSource>, entry:
     [Symbol.dispose]: () => owned.dispose(),
   };
 }
-export type HostProject = ReturnType<typeof openHostProject>;
+export type HostProject = ReturnType<typeof openGraph>;
+export function openHostProject(
+  sources: ReadonlyMap<string, HostSource>,
+  entry: string,
+): HostProject {
+  using lifetime = new DisposableStack();
+  const discovered = lifetime.use(openGraph(sources, entry));
+  const views = planResidualViews(discovered, sources);
+  if (!views) {
+    const owned = lifetime.move();
+    return { ...discovered, [Symbol.dispose]: () => owned.dispose() };
+  }
+  return openGraph(views.sources, entry, views.shims);
+}

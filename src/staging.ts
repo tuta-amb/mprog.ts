@@ -1,6 +1,7 @@
 /** Staging operates on native TypeScript symbols; no textual binding heuristics. */
 import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
+import type { ResidualCallee } from "./capture-types.ts";
 import { catchWrite } from "./catch-binding.ts";
 import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
@@ -216,6 +217,7 @@ export function analyzeStaging(
   runtimeName: string,
   projection: Projection,
   source: string,
+  residual?: (n: ast.Identifier, start: number) => ResidualCallee | undefined,
 ) {
   const witness = witnessScopes(file, c, map, projection.relocated);
   const owners = generatedOwners(filename, source, file, c, map, projection);
@@ -430,6 +432,18 @@ export function analyzeStaging(
       checkPrivateBrand(n, mapped);
     }
     if (ast.isIdentifier(n) && mapped && !query && !nonReference(n)) {
+      const callee = mapped.stage > 0 ? residual?.(n, mapped.start) : undefined;
+      if (callee) {
+        annotations.push({
+          start: callee.start,
+          end: callee.end,
+          name: n.text,
+          id: "",
+          role: "macro",
+          callee,
+        });
+        return;
+      }
       const p = n.parent;
       const shorthand = ast.isShorthandPropertyAssignment(p) && p.name === n;
       const projected = lexicalSymbol(n);
@@ -467,7 +481,7 @@ export function analyzeStaging(
         const originalEnd = mapped.start + (n.end - n.getStart());
         if (bound) {
           const declaration = name.getStart() === n.getStart();
-          const id = "b" + bound.start;
+          const id = `b${bound.start}`;
           const caught = catchWrite(c, n, symbol);
           if (caught) {
             const at = map.fromGenerated(caught.getStart());

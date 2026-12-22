@@ -10,7 +10,20 @@ export interface CaptureOccurrence {
   readonly end: number;
   readonly capture: CapturedExpression;
 }
+/** An authenticated direct macro reference in generated application syntax.
+ * None of these names or source ranges come from inspecting user strings. */
+export interface ResidualTarget {
+  readonly file: string;
+  readonly name: string;
+}
+export interface ResidualCallee {
+  readonly start: number;
+  readonly end: number;
+  readonly target: ResidualTarget;
+  readonly at: string;
+}
 export interface RenderedExpression {
+  readonly callees?: readonly ResidualCallee[];
   readonly text: string;
   readonly occurrences: readonly CaptureOccurrence[];
 }

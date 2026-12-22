@@ -45,6 +45,18 @@ function exported(project: HostProject, declaration: ts.Node | undefined) {
     return { declaration, id: { file: u.key, name: declaration.name.text } };
   }
 }
+export function builderReference(project: HostProject, expr: ts.Expression) {
+  if (!ts.isIdentifier(expr)) {
+    return;
+  }
+  const c = project.checker;
+  const symbol = c.getSymbolAtLocation(expr);
+  const actual = symbol && (symbol.flags & SymbolFlags.Alias ? c.getAliasedSymbol(symbol) : symbol);
+  return actual?.declarations.length === 1
+    ? exported(project, actual.declarations[0].resolve())
+    : undefined;
+}
+
 function literalOrIntrinsic(t: Type) {
   return (
     isLiteralType(t) ||
@@ -123,23 +135,12 @@ export function hostCalls(
   const calls: HostCall[] = [];
   const edits: Rewrite[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
-  function target(expr: ts.Expression) {
-    if (!ts.isIdentifier(expr)) {
-      return;
-    }
-    const symbol = c.getSymbolAtLocation(expr);
-    const actual =
-      symbol && (symbol.flags & SymbolFlags.Alias ? c.getAliasedSymbol(symbol) : symbol);
-    return actual?.declarations.length === 1
-      ? exported(project, actual.declarations[0].resolve())
-      : undefined;
-  }
   function plan(
     n: ts.CallExpression | ts.ExpressionWithTypeArguments,
     sig: Signature | undefined,
     span: ts.Node,
   ) {
-    const macro = target(n.expression);
+    const macro = builderReference(project, n.expression);
     if (!macro) {
       return;
     }
@@ -205,14 +206,14 @@ export function hostCalls(
     if (
       ts.isCallExpression(n) &&
       map.fromGenerated(n.getStart())?.stage === 0 &&
-      target(n.expression)
+      builderReference(project, n.expression)
     ) {
       plan(n, c.getResolvedSignature(n), n.expression);
     } else if (
       ts.isExpressionWithTypeArguments(n) &&
       !ts.isHeritageClause(n.parent) &&
       map.fromGenerated(n.getStart())?.stage === 0 &&
-      target(n.expression)
+      builderReference(project, n.expression)
     ) {
       const sigs = c.getSignaturesOfType(c.getTypeAtLocation(n), SignatureKind.Call);
       plan(n, sigs.length === 1 ? sigs[0] : undefined, n);

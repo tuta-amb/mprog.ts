@@ -73,19 +73,39 @@ export {};
 `;
 }
 
-export function projectMacro(source: string): Projection {
+export interface CheckedCallee extends Range {
+  /** Private native type from the canonical caller shim, never emitted. */
+  readonly view: string;
+}
+export function projectMacro(source: string, callees: readonly CheckedCallee[] = []): Projection {
   const { roots, quotes, diagnostics, names } = readMacro(source);
   const relocated: Projection["relocated"] = [];
   const holeSites = new Map<number, number>();
   const p = helperPrefix(source, names);
   const spans: VerbatimSpan[] = [];
   let text = "";
-  function raw(lo: number, hi: number, stage: number) {
+  function verbatim(lo: number, hi: number, stage: number) {
     if (hi <= lo) {
       return;
     }
     spans.push({ sourceStart: lo, generatedStart: text.length, length: hi - lo, stage });
     text += source.slice(lo, hi);
+  }
+  function raw(lo: number, hi: number, stage: number) {
+    let pos = lo;
+    if (stage > 0) {
+      for (const call of callees) {
+        if (call.start < pos || call.end > hi) {
+          continue;
+        }
+        verbatim(pos, call.start, stage);
+        text += "(";
+        verbatim(call.start, call.end, stage);
+        text += ` as unknown as ${call.view})`;
+        pos = call.end;
+      }
+    }
+    verbatim(pos, hi, stage);
   }
   function body(lo: number, hi: number, children: Region[], stage: number, owner?: QuoteRegion) {
     function copy(start: number, end: number) {
@@ -118,14 +138,14 @@ export function projectMacro(source: string): Projection {
     if (h.category === "type" || name !== undefined) {
       holeSites.set(h.start, text.length);
       relocated.push({ sourceStart: h.bodyStart, sourceEnd: h.bodyEnd, generatedUse: text.length });
-      text += (name ?? `${p}type<typeof ${p}t${h.start}>`) + " ";
+      text += `${name ?? `${p}type<typeof ${p}t${h.start}>`} `;
       return;
     }
     if (h.groupCall) {
       text += "(";
     }
     holeSites.set(h.start, text.length);
-    text += p + (h.category === "stmt" ? "stmt" : "expr") + "((";
+    text += `${p + (h.category === "stmt" ? "stmt" : "expr")}((`;
     contents(h, stage - 1);
     text += h.groupCall ? "\n)))" : "\n))";
   }
@@ -151,9 +171,9 @@ export function projectMacro(source: string): Projection {
     bindings.set(q, names);
     const witnesses = q.holes.filter((h) => h.category === "type" || names.has(h));
     if (witnesses.length) {
-      text += p + "scope(()=>{";
+      text += `${p}scope(()=>{`;
       for (const h of witnesses) {
-        text += h.category === "type" ? `const ${p}t${h.start}=(` : p + "id((";
+        text += h.category === "type" ? `const ${p}t${h.start}=(` : `${p}id((`;
         contents(h, stage);
         text += h.category === "type" ? "\n);" : "\n));";
       }
@@ -180,9 +200,7 @@ export function projectMacro(source: string): Projection {
 export function lowerMacro(source: string, options: LowerOptions = {}): string {
   const { roots, quotes, diagnostics } = readMacro(source);
   if (diagnostics.length) {
-    throw new SyntaxError(
-      diagnostics.map((d) => d.message + " (offset " + d.start + ")").join("\n"),
-    );
+    throw new SyntaxError(diagnostics.map((d) => `${d.message} (offset ${d.start})`).join("\n"));
   }
   const edits: SourceEdit[] = [...(options.edits ?? [])];
   for (const { inertSemicolon: pos, holes } of quotes) {
@@ -252,8 +270,8 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
         values.join(",") +
         "]," +
         JSON.stringify(holes.map((h) => h.category)) +
-        (meta === undefined && !parentFrame ? "" : "," + JSON.stringify(meta ?? {})) +
-        (parentFrame ? "," + parentFrame : "") +
+        (meta === undefined && !parentFrame ? "" : `,${JSON.stringify(meta ?? {})}`) +
+        (parentFrame ? `,${parentFrame}` : "") +
         ")";
       pos = r.end;
     }

@@ -11,6 +11,7 @@ import {
 } from "./definition-diagnostic.ts";
 import { hostCalls } from "./host-calls.ts";
 import { type HostProject, type HostSource, hostSources, openHostProject } from "./host-project.ts";
+import { verifyResidual } from "./host-residual.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { analyzeStaging, privateRuntimeName, type Rewrite, SourceMap } from "./staging.ts";
 
@@ -76,6 +77,26 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   const dependencies = new Set<string>();
   const bindings: string[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
+  // A marked import used exclusively as generated application syntax is not
+  // a build-time dependency: discarded syntax cannot initialize that module.
+  const buildUses = new Set<number>();
+  function read(n: ast.Node) {
+    if (ast.isImportDeclaration(n) || n.getStart() >= projection.implementationEnd) {
+      return;
+    }
+    if (
+      ast.isIdentifier(n) &&
+      map.fromGenerated(n.getStart())?.stage === 0 &&
+      !ast.isPartOfTypeNode(n)
+    ) {
+      const symbol = checker.getSymbolAtLocation(n);
+      if (symbol) {
+        buildUses.add(symbol.id);
+      }
+    }
+    n.forEachChild(read);
+  }
+  read(file);
   for (const stmt of file.statements) {
     // The projection's own type helpers are not authored import edges.
     if (stmt.getStart() >= projection.implementationEnd) {
@@ -149,9 +170,10 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
         continue;
       }
       if (!ast.isTypeOnlyImportDeclaration(stmt.importClause)) {
-        dependencies.add(target.key);
         for (const item of stmt.importClause.namedBindings.elements) {
-          if (!item.isTypeOnly) {
+          const symbol = checker.getSymbolAtLocation(item.name);
+          if (!item.isTypeOnly && symbol && buildUses.has(symbol.id)) {
+            dependencies.add(target.key);
             bindings.push(
               `const ${item.name.getText()}=${runtimeName}.binding(${JSON.stringify(target.key)},${JSON.stringify((item.propertyName ?? item.name).text)});`,
             );
@@ -188,6 +210,7 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     runtimeName,
     projection,
     source,
+    (n, start) => verifyResidual(project, unit, n, start),
   );
   const host = hostCalls(project, unit, file, map, runtimeName);
   diagnostics.push(...semantics.diagnostics, ...host.diagnostics);
