@@ -164,3 +164,34 @@ test("a captured await cannot retarget another async function", () => {
   relocate(source, `((${hole}) + 1)`);
   assert.throws(() => relocate(source, `(async () => (${hole}))()`), /owner.*await/i);
 });
+
+test("a function expression keeps its contextual this type even when its own lexical owner moves intact", () => {
+  const source = `export {};
+interface A {flag: "a"}; interface B {flag: "b"};
+type WithReceiver<T> = (this:T) => string;
+declare function mark(f:WithReceiver<A>):void;
+mark(function() {return this.flag;});`;
+  relocate(source, `((${hole}) satisfies WithReceiver<A>)`);
+  assert.throws(
+    () => relocate(source, `((${hole}) satisfies WithReceiver<B>)`),
+    /(?:owner|context).*this/i,
+  );
+});
+
+test("a union callable must retain the whole native group, not just its first signature", () => {
+  const source =
+    prelude +
+    `
+    type A = (x:number) => 1;
+    type B = (x:number) => 2;
+    type C = (x:number) => 3;
+    declare const a:A, b:B, c:C;
+    let f:A|B|C = Math.random() ? a : b;
+    mark(f(1));
+  `;
+  relocate(source, `(() => {f = Math.random() ? a : b; return (${hole})})()`);
+  assert.throws(
+    () => relocate(source, `(() => {f = Math.random() ? a : c; return (${hole})})()`),
+    /native overload/i,
+  );
+});

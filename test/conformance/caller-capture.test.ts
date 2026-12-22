@@ -82,3 +82,53 @@ test("saved caller syntax may not bind a same-named local in another function", 
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /main\.ts:2:45:.*binding.*x/i);
 });
+
+test("a saved class-field receiver cannot switch between the constructor and an instance", (t) => {
+  const fixture = buildFixture(t, {
+    "ops.tmacro": macros,
+    "main.ts": `${header}
+class C {
+  static value = 1;
+  value = 2;
+  static store = stash(this.value);
+  observed = recall();
+}
+console.log(new C().observed);`,
+  });
+  const result = fixture.build();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /main\.ts:5:24:.*(?:context|owner).*this/i);
+});
+
+test("same-side field receivers are portable across initializers; super cannot switch sides", (t) => {
+  const base = `class Base {static get score() {return 11} get score() {return 22}}`;
+  const same = buildFixture(t, {
+    "ops.tmacro": macros,
+    "main.ts": `${header}
+${base}
+class C extends Base {
+  static stored = stash(super.score);
+  static restored = recall();
+  stored = stash(super.score);
+  restored = recall();
+}
+console.log(C.restored, new C().restored);
+console.log(id({v:3, read() {return this.v}}).read());`,
+  });
+  const built = same.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = same.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.deepEqual(app.stdout.trim().split(/\r?\n/u), ["11 22", "3"]);
+  const changed = buildFixture(t, {
+    "ops.tmacro": macros,
+    "main.ts": `${header}
+${base}
+class C extends Base {
+  static stored = stash(super.score);
+  restored = recall();
+}`,
+  }).build();
+  assert.notEqual(changed.status, 0);
+  assert.match(changed.stderr, /main\.ts:4:25:.*owner.*super/i);
+});

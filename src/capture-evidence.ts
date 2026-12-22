@@ -105,11 +105,34 @@ export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Fa
     label: `owner of '${n.getText()}'`,
     atoms: [node ? anchor(node) : "module:" + n.getSourceFile().fileName],
   });
-  if (
-    n.kind === ts.SyntaxKind.ThisKeyword ||
-    n.kind === ts.SyntaxKind.SuperKeyword ||
-    (ts.isMetaProperty(n) && n.keywordToken === ts.SyntaxKind.NewKeyword)
-  ) {
+  const valueReceiver = (): Facts => {
+    const frame = receiverOwner(n);
+    const identity = owner(frame);
+    // A function expression may acquire a different contextual this type
+    // without changing lexical owner. The two sides of a class also differ.
+    let type = checker.getTypeAtLocation(n);
+    if (frame && ts.isObjectLiteralExpression(frame.parent) && type.isObjectType()) {
+      // A native result check can describe a method's own object via an
+      // equivalent type literal. Use the real object's occurrence only when
+      // TS agrees in both directions; do not erase a changed explicit receiver.
+      const self = checker.getTypeAtLocation(frame.parent);
+      if (
+        self.isObjectType() &&
+        checker.isTypeAssignableTo(type, self) &&
+        checker.isTypeAssignableTo(self, type) &&
+        checker.typeToString(type, undefined, TypeFormatFlags.NoTruncation) ===
+          checker.typeToString(self, undefined, TypeFormatFlags.NoTruncation)
+      ) {
+        type = self;
+      }
+    }
+    identity.atoms.push(...typeFacts(type, checker, anchor));
+    return identity;
+  };
+  if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
+    return valueReceiver();
+  }
+  if (ts.isMetaProperty(n) && n.keywordToken === ts.SyntaxKind.NewKeyword) {
     return owner(receiverOwner(n));
   }
   if (ts.isThisTypeNode(n)) {
@@ -130,6 +153,11 @@ export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Fa
     return { label: `private brand '${n.text}'`, atoms: symbolFacts(symbol, anchor) };
   }
   if (ts.isIdentifier(n) && !isLiteralName(n)) {
+    // In a native type query, the value receiver is an Identifier rather
+    // than a ThisKeyword. A declared this pseudo-parameter is not a read.
+    if (n.text === "this" && !(ts.isParameterDeclaration(n.parent) && n.parent.name === n)) {
+      return valueReceiver();
+    }
     const symbol =
       ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
         ? checker.getShorthandAssignmentValueSymbol(n.parent)
@@ -156,6 +184,23 @@ export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Fa
     const atoms: Atom[] = [declaration ? anchor(declaration) : "synthetic"];
     for (const type of checker.getTypeArgumentsForResolvedSignature(signature)) {
       atoms.push("argument", ...typeFacts(type, checker, anchor));
+    }
+    const callee = ts.isTaggedTemplateExpression(n) ? n.tag : n.expression;
+    const target = checker.getTypeAtLocation(callee);
+    if (target.isUnionType() || target.isIntersectionType()) {
+      // A union's resolved signature may expose only the first constituent's
+      // declaration. Keep its actual candidate group, inputs and result too.
+      atoms.push(
+        "group",
+        ...typeFacts(target, checker, anchor),
+        "result",
+        ...typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor),
+      );
+      if (!ts.isTaggedTemplateExpression(n)) {
+        for (const arg of n.arguments ?? []) {
+          atoms.push("input", ...typeFacts(checker.getTypeAtLocation(arg), checker, anchor));
+        }
+      }
     }
     return { label: "native overload or instantiation", atoms };
   }
