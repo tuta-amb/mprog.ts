@@ -28,5 +28,9 @@ export function buildFixture(t: TestContext, sources: Readonly<Record<string, st
     assert.ifError(r.error);
     return r;
   }
-  return { build: () => run(cli, "build", "main.ts"), app: () => run("dist/main.js") };
+  return {
+    build: () => run(cli, "build", "main.ts"),
+    expand: () => run(cli, "expand", "main.ts"),
+    app: () => run("dist/main.js"),
+  };
 }

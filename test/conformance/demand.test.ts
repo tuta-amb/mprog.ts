@@ -62,6 +62,9 @@ test("named generic data results preserve their public type while native proof i
   const app = project.app();
   assert.equal(app.status, 0, app.stderr);
   assert.equal(app.stdout.trim(), "7 8");
+  const expanded = project.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  assert.doesNotMatch(expanded.stdout, /__mprogT|__mprogV/u);
 });
 
 test("lookalike generic identity calls never become constant data", (t) => {
@@ -99,4 +102,26 @@ test("public syntax results remain values under typeof and as callees; untouched
   const app = project.app();
   assert.equal(app.status, 0, app.stderr);
   assert.deepEqual(app.stdout.trim().split(/\r?\n/u), ["true", "undefined", "true true"]);
+});
+
+test("a strict child cannot supply an unchecked structural result", (t) => {
+  const project = buildFixture(t, {
+    ...files(`import { wrong } from "./bad.tmacro" with {type:"macro"};
+      type Shape = {n: number};
+      read(wrong<Shape>());`),
+    "bad.tmacro": `import type { Quote } from "mprog.ts/meta";
+      export function wrong<T>(): Quote<T> { return quote { ({other: 3}) } as unknown as Quote<T>; }`,
+  });
+  const build = project.build();
+  assert.equal(build.status, 1, build.stdout);
+  assert.match(build.stderr, /TS(?:2345|2353|2741)/u);
+  assert.match(build.stderr, /main\.ts\(6,12\)/u);
+});
+
+test("invalid operands remain native errors even if a syntax formal would discard them", (t) => {
+  const project = buildFixture(t, files('drop(add("bad", tick()));'));
+  const build = project.build();
+  assert.equal(build.status, 1, build.stdout);
+  assert.match(build.stderr, /TS2345/u);
+  assert.doesNotMatch(build.stdout, /init|tick|add/u);
 });

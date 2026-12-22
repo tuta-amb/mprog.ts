@@ -1,3 +1,4 @@
+import type { CompilerOptions as PublicCompilerOptions } from "./api.ts";
 import type { RenderedExpression } from "./capture-types.ts";
 import type { MacroShim } from "./compiler-shim.ts";
 
@@ -61,17 +62,10 @@ export interface PreparedMacroModule {
     site: InvocationSite,
   ): string | Promise<string>;
 }
-export interface CompilerOptions {
-  readonly entry: string;
-  readonly files: Readonly<Record<string, string>>;
-  readonly maxRounds?: number;
+export interface CompilerOptions extends PublicCompilerOptions {
   readonly prepareModule?: (
     filename: string,
     source: string,
   ) => PreparedMacroModule | Promise<PreparedMacroModule>;
 }
-export interface CompileResult {
-  readonly expanded: Record<string, string>;
-  readonly js: Record<string, string>;
-  readonly rounds: number;
-}
+export type { CompileResult } from "./api.ts";

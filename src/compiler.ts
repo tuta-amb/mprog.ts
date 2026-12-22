@@ -23,6 +23,7 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
 import { firstProject } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
@@ -257,16 +258,33 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     (async (file: string, text: string) =>
       (await import("./macro-module.ts")).prepareMacroModule(file, text));
   using api = new API();
-  const diagnostics = (ds: readonly Diagnostic[]) => {
-    if (ds.length) {
-      throw new Error(
-        formatDiagnostics(ds, api)
-          .replaceAll(virtualRoot + sep, "")
-          .trim(),
-      );
-    }
-  };
   const ledger = new CaptureLedger();
+  const revised = new Set<string>();
+  const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
+  const diagnostics = (ds: readonly Diagnostic[]) => {
+    if (!ds.length) {
+      return;
+    }
+    const mapped = ds.map((diagnostic) => {
+      const file = diagnostic.fileName && relativeKey(diagnostic.fileName);
+      if (!file || !revised.has(file)) {
+        return diagnostic;
+      }
+      const p = ledger.origin(file, diagnostic.pos);
+      return {
+        ...diagnostic,
+        fileName: nativePaths.get(p.file) ?? diagnostic.fileName,
+        startPosition: { line: p.line - 1, character: p.column - 1 },
+      };
+    });
+    throw new Error(
+      formatDiagnostics(mapped, {
+        getCurrentDirectory: () => virtualRoot,
+        getCanonicalFileName: (file) => api.getCanonicalFileName(file),
+        getNewLine: () => api.getNewLine(),
+      }).trim(),
+    );
+  };
   function apply(file: string, changes: readonly CaptureEdit[]) {
     const source = sources.get(file);
     if (source === undefined) {
@@ -274,6 +292,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     const text = edited(source, changes);
     ledger.apply(file, changes);
+    revised.add(file);
     sources.set(file, text);
   }
   // A demanded data child temporarily carries a checked, contextual type
@@ -312,6 +331,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       const parsed = program.getSourceFile(abs(file));
       return parsed ? [{ file, text, parsed }] : [];
     });
+    for (const { file, parsed } of live) {
+      nativePaths.set(file, parsed.fileName);
+    }
     diagnostics([
       ...program.getGlobalDiagnostics(),
       ...program.getProgramDiagnostics(),
@@ -324,6 +346,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           try {
             modules.set(k, await prepare(k, text));
           } catch (e) {
+            if (e instanceof MacroDefinitionError) {
+              throw e;
+            }
             throw new Error(k + ": " + (e instanceof Error ? e.message : String(e)), { cause: e });
           }
           prepared = true;
