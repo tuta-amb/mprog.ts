@@ -1,37 +1,169 @@
 import * as ast from "typescript/ast";
-import type { Checker } from "typescript/sync";
+import type { Checker, Symbol as NativeSymbol } from "typescript/sync";
 
 const K = ast.SyntaxKind;
-type Constant =
-  | string
-  | number
-  | boolean
-  | bigint
-  | null
-  | readonly Constant[]
-  | { readonly [key: string]: Constant };
-/** Interpret data, never user calls. In particular, a literal *type* is not a pure expression. */
-export function constantValue(checker: Checker, input: ast.Expression): Constant {
+type Atom = string | number | boolean | bigint | null | undefined;
+type Constant = Atom | readonly Constant[] | { readonly [key: string]: Constant };
+const atom = (v: Constant): v is Atom => v === null || typeof v !== "object";
+const numeric = (v: Constant): v is number | bigint =>
+  typeof v === "number" || typeof v === "bigint";
+
+export class ConstantAdmissionError extends Error {
+  readonly node: ast.Node;
+  constructor(node: ast.Node, reason: string, cause?: ConstantAdmissionError) {
+    super(
+      reason +
+        ": " +
+        node.getText().slice(0, 160) +
+        ". Use a Quote<T> parameter for runtime syntax.",
+      cause ? { cause } : undefined,
+    );
+    this.node = node;
+  }
+}
+function fail(node: ast.Node, reason = "expected a compile-time constant"): never {
+  throw new ConstantAdmissionError(node, reason);
+}
+function finite(node: ast.Node, v: number): number {
+  return Number.isFinite(v) ? v : fail(node, "expected a finite numeric constant");
+}
+function wrapper(n: ast.Expression): ast.Expression | undefined {
+  if (
+    ast.isParenthesizedExpression(n) ||
+    ast.isAsExpression(n) ||
+    ast.isSatisfiesExpression(n) ||
+    ast.isNonNullExpression(n) ||
+    ast.isTypeAssertion(n)
+  ) {
+    return n.expression;
+  }
+}
+
+/** Source order proves completion only after proving the execution region.
+ * A hoisted function/class body, a namespace or another switch clause is not that region. */
+function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): boolean {
+  const list = decl.parent;
+  if (
+    !ast.isVariableDeclarationList(list) ||
+    (list.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const ||
+    (decl.flags & ast.NodeFlags.Ambient) !== 0 ||
+    !ast.isVariableStatement(list.parent) ||
+    !ast.isIdentifier(decl.name)
+  ) {
+    return false;
+  }
+  const statement = list.parent;
+  const scope = statement.parent;
+  if (
+    !(
+      ast.isSourceFile(scope) ||
+      ast.isBlock(scope) ||
+      ast.isModuleBlock(scope) ||
+      ast.isCaseOrDefaultClause(scope)
+    )
+  ) {
+    return false;
+  }
+  for (let n: ast.Node | undefined = use; n; n = n.parent) {
+    if (
+      ast.isSourceFile(n) ||
+      ast.isModuleBlock(n) ||
+      ast.isFunctionLike(n) ||
+      ast.isClassLikeDeclaration(n)
+    ) {
+      return false;
+    }
+    if (n.parent === scope) {
+      return n === statement ? decl.end <= use.getStart() : statement.end <= n.getStart();
+    }
+  }
+  return false;
+}
+
+const binary = new Set<ast.SyntaxKind>([
+  K.AmpersandAmpersandToken,
+  K.BarBarToken,
+  K.QuestionQuestionToken,
+  K.EqualsEqualsEqualsToken,
+  K.ExclamationEqualsEqualsToken,
+  K.PlusToken,
+  K.MinusToken,
+  K.AsteriskToken,
+  K.SlashToken,
+  K.PercentToken,
+  K.AsteriskAsteriskToken,
+  K.LessThanToken,
+  K.GreaterThanToken,
+  K.LessThanEqualsToken,
+  K.GreaterThanEqualsToken,
+]);
+
+/** Only a demanded, directly bound macro can suspend this AST-directed read.
+ * No application call is ever run, regardless of its native return type. */
+export function constantValue(
+  checker: Checker,
+  input: ast.Expression,
+  demand?: (node: ast.CallExpression) => void,
+): Constant {
   const active = new Set<number>();
-  function fail(node: ast.Node, msg = "expected a compile-time constant"): never {
-    throw new Error(`${msg}: ${node.getText().slice(0, 160)}`);
+  // Cache only completed immutable aliases, in this one snapshot/read.
+  const aliases = new Map<number, Atom>();
+  let nodes = 0;
+  function binding(n: ast.Identifier, sym: NativeSymbol | undefined, depth: number): Atom {
+    if (sym && checker.isUndefinedSymbol(sym)) {
+      return undefined;
+    }
+    const decl = sym?.valueDeclaration?.resolve();
+    if (
+      !sym ||
+      !decl ||
+      !ast.isVariableDeclaration(decl) ||
+      !decl.initializer ||
+      active.has(sym.id) ||
+      !initializedBefore(decl, n)
+    ) {
+      return fail(
+        n,
+        "expected a primitive constant whose completed initialization dominates this use",
+      );
+    }
+    if (aliases.has(sym.id)) {
+      return aliases.get(sym.id);
+    }
+    active.add(sym.id);
+    try {
+      const value = read(decl.initializer, depth + 1);
+      if (!atom(value)) {
+        return fail(n, "mutable object aliases are not compile-time constants");
+      }
+      aliases.set(sym.id, value);
+      return value;
+    } catch (error) {
+      // A failed alias proof belongs at the supplied argument, not only at its
+      // (possibly much earlier) initializer. A pending macro force is not a failure.
+      if (error instanceof ConstantAdmissionError && error.node !== n) {
+        throw new ConstantAdmissionError(
+          n,
+          "the binding's initializer is not an admissible compile-time constant",
+          error,
+        );
+      }
+      throw error;
+    } finally {
+      active.delete(sym.id);
+    }
   }
   function read(n: ast.Expression, depth: number): Constant {
-    if (depth > 128) {
-      return fail(n, "constant expression is too deep");
+    if (depth > 128 || ++nodes > 65_536) {
+      return fail(n, "constant expression exceeds the nesting or size budget");
     }
     const inner = (x: ast.Expression) => read(x, depth + 1);
-    if (
-      ast.isParenthesizedExpression(n) ||
-      ast.isAsExpression(n) ||
-      ast.isSatisfiesExpression(n) ||
-      ast.isNonNullExpression(n) ||
-      ast.isTypeAssertion(n)
-    ) {
-      return inner(n.expression);
+    const nested = wrapper(n);
+    if (nested) {
+      return inner(nested);
     }
     if (ast.isNumericLiteral(n)) {
-      return Number(n.text);
+      return finite(n, Number(n.text));
     }
     if (ast.isBigIntLiteral(n)) {
       return BigInt(n.text.replace(/n$/, ""));
@@ -49,38 +181,43 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
       return null;
     }
     if (ast.isIdentifier(n)) {
-      const sym = checker.getSymbolAtLocation(n);
-      const decl = sym?.valueDeclaration?.resolve();
-      if (
-        !sym ||
-        !decl ||
-        !ast.isVariableDeclaration(decl) ||
-        !decl.initializer ||
-        !(decl.parent.flags & ast.NodeFlags.Const) ||
-        decl.getSourceFile() !== n.getSourceFile() ||
-        decl.end > n.getStart() ||
-        active.has(sym.id)
-      ) {
-        return fail(n);
-      }
-      active.add(sym.id);
-      try {
-        const value = inner(decl.initializer);
-        // Const bindings don't freeze their contents. Only primitive aliases are stable.
-        if (value !== null && typeof value === "object") {
-          return fail(n, "mutable object aliases are not compile-time constants");
+      return binding(n, checker.getSymbolAtLocation(n), depth);
+    }
+    if (ast.isVoidExpression(n)) {
+      let operand = n.expression;
+      for (let i = depth; i < 128; i++) {
+        const nested = wrapper(operand);
+        if (!nested) {
+          break;
         }
-        return value;
-      } finally {
-        active.delete(sym.id);
+        operand = nested;
       }
+      if (ast.isNumericLiteral(operand) && Number(operand.text) === 0) {
+        return undefined;
+      }
+      return fail(n, "only void 0 is a compile-time constant");
     }
     if (ast.isArrayLiteralExpression(n)) {
-      return Object.freeze(n.elements.map((x) => inner(x)));
+      const invalid = n.elements.find((e) => ast.isOmittedExpression(e) || ast.isSpreadElement(e));
+      if (invalid) {
+        return fail(invalid, "constant arrays must be dense and contain no spreads");
+      }
+      return Object.freeze(n.elements.map(inner));
     }
     if (ast.isObjectLiteralExpression(n)) {
       const entries: [string, Constant][] = [];
       for (const p of n.properties) {
+        if (
+          ast.isShorthandPropertyAssignment(p) &&
+          ast.isIdentifier(p.name) &&
+          !p.objectAssignmentInitializer
+        ) {
+          entries.push([
+            p.name.text,
+            binding(p.name, checker.getShorthandAssignmentValueSymbol(p), depth),
+          ]);
+          continue;
+        }
         if (
           !ast.isPropertyAssignment(p) ||
           !(
@@ -103,6 +240,13 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
       return inner(n.condition) ? inner(n.whenTrue) : inner(n.whenFalse);
     }
     if (ast.isPrefixUnaryExpression(n)) {
+      if (
+        n.operator !== K.MinusToken &&
+        n.operator !== K.PlusToken &&
+        n.operator !== K.ExclamationToken
+      ) {
+        return fail(n);
+      }
       const v = inner(n.operand);
       if (n.operator === K.ExclamationToken) {
         return !v;
@@ -114,9 +258,6 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
         if (n.operator === K.PlusToken) {
           return v;
         }
-        if (n.operator === K.TildeToken) {
-          return ~v;
-        }
       }
       if (typeof v === "bigint" && n.operator === K.MinusToken) {
         return -v;
@@ -124,8 +265,11 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
       return fail(n);
     }
     if (ast.isBinaryExpression(n)) {
-      const a = inner(n.left);
       const op = n.operatorToken.kind;
+      if (!binary.has(op)) {
+        return fail(n);
+      }
+      const a = inner(n.left);
       if (op === K.AmpersandAmpersandToken) {
         return a && inner(n.right);
       }
@@ -136,31 +280,19 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
         return a ?? inner(n.right);
       }
       const b = inner(n.right);
-      if (op === K.EqualsEqualsEqualsToken) {
-        return a === b;
-      }
-      if (op === K.ExclamationEqualsEqualsToken) {
-        return a !== b;
+      if (op === K.EqualsEqualsEqualsToken || op === K.ExclamationEqualsEqualsToken) {
+        if (!atom(a) || !atom(b)) {
+          return fail(n, "only primitive constants can be compared for equality");
+        }
+        return op === K.EqualsEqualsEqualsToken ? a === b : a !== b;
       }
       if (typeof a === "string" && typeof b === "string" && op === K.PlusToken) {
         return a + b;
       }
-      if (typeof a !== "number" || typeof b !== "number") {
+      if (!numeric(a) || !numeric(b)) {
         return fail(n);
       }
       switch (op) {
-        case K.PlusToken:
-          return a + b;
-        case K.MinusToken:
-          return a - b;
-        case K.AsteriskToken:
-          return a * b;
-        case K.SlashToken:
-          return a / b;
-        case K.PercentToken:
-          return a % b;
-        case K.AsteriskAsteriskToken:
-          return a ** b;
         case K.LessThanToken:
           return a < b;
         case K.GreaterThanToken:
@@ -169,30 +301,27 @@ export function constantValue(checker: Checker, input: ast.Expression): Constant
           return a <= b;
         case K.GreaterThanEqualsToken:
           return a >= b;
-        case K.BarToken:
-          return a | b;
-        case K.AmpersandToken:
-          return a & b;
-        case K.CaretToken:
-          return a ^ b;
-        case K.LessThanLessThanToken:
-          return a << b;
-        case K.GreaterThanGreaterThanToken:
-          return a >> b;
-        case K.GreaterThanGreaterThanGreaterThanToken:
-          return a >>> b;
+      }
+      if (typeof a !== "number" || typeof b !== "number") {
+        return fail(n);
+      }
+      switch (op) {
+        case K.PlusToken:
+          return finite(n, a + b);
+        case K.MinusToken:
+          return finite(n, a - b);
+        case K.AsteriskToken:
+          return finite(n, a * b);
+        case K.SlashToken:
+          return finite(n, a / b);
+        case K.PercentToken:
+          return finite(n, a % b);
+        case K.AsteriskAsteriskToken:
+          return finite(n, a ** b);
       }
     }
-    if (ast.isTemplateExpression(n)) {
-      let s = n.head.text;
-      for (const part of n.templateSpans) {
-        const v = inner(part.expression);
-        if (v !== null && typeof v === "object") {
-          return fail(part);
-        }
-        s += String(v) + part.literal.text;
-      }
-      return s;
+    if (ast.isCallExpression(n)) {
+      demand?.(n);
     }
     return fail(n);
   }
