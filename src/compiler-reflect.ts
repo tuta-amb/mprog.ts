@@ -17,6 +17,7 @@ import { fieldName, finiteRecord } from "./reflection-keys.ts";
 import {
   applicationRecipe,
   closedRecipe,
+  namedRecipe,
   projectionRecipe,
   type ReflectionSite,
   type TypeRecipe,
@@ -109,7 +110,7 @@ export function reflect(
                 name === undefined
                   ? undefined
                   : projectionRecipe(recipe(), name, JSON.stringify(name));
-              return parent ?? closedRecipe(c, type);
+              return parent ?? namedRecipe(c, type, site, application, recipe, p, "field");
             });
           }
           return child;
@@ -176,7 +177,15 @@ export function reflect(
                     closedRecipe(c, v)
                   );
                 }
-                return closedRecipe(c, v);
+                return namedRecipe(
+                  c,
+                  v,
+                  site,
+                  application,
+                  recipe,
+                  v.getAliasSymbol() ?? v.getSymbol(),
+                  "member",
+                );
               }),
             ),
           );

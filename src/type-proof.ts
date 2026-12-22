@@ -5,6 +5,9 @@ import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject } from "./native-project.ts";
 import { literalKeys } from "./reflection-keys.ts";
 import {
+  applicationAnchor,
+  type DeclarationAnchor,
+  declarationKey,
   scalarSpelling,
   type TypeOccurrence,
   type TypeOrigin,
@@ -20,7 +23,12 @@ function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNod
     n = n.parent;
   }
 }
-function authentic(c: Checker, call: ast.CallExpression, origin: TypeOrigin): Type | undefined {
+function authentic(
+  c: Checker,
+  call: ast.CallExpression,
+  origin: TypeOrigin,
+  anchor: DeclarationAnchor,
+): Type | undefined {
   if (!("slot" in origin)) {
     return;
   }
@@ -36,11 +44,22 @@ function authentic(c: Checker, call: ast.CallExpression, origin: TypeOrigin): Ty
     if (typeof step === "string") {
       const field = c.getPropertyOfType(type, step);
       type = field && c.getTypeOfSymbol(field);
-    } else {
+    } else if (typeof step === "number") {
       type =
         type.isTypeReference() && (c.isTupleType(type) || c.isArrayType(type))
           ? c.getTypeArguments(type)[step]
           : undefined;
+    } else if ("field" in step) {
+      const matches = c
+        .getPropertiesOfType(type)
+        .filter((s) => declarationKey(s, anchor) === step.field);
+      type = matches.length === 1 ? c.getTypeOfSymbol(matches[0]) : undefined;
+    } else {
+      const members = type.isUnionType() || type.isIntersectionType() ? type.getTypes() : [];
+      const matches = members.filter(
+        (t) => declarationKey(t.getAliasSymbol() ?? t.getSymbol(), anchor) === step.member,
+      );
+      type = matches.length === 1 ? matches[0] : undefined;
     }
   }
   return type;
@@ -51,6 +70,7 @@ function verified(
   candidate: ast.TypeNode,
   origin: TypeOrigin,
   authored: boolean,
+  anchor: DeclarationAnchor,
 ): boolean {
   const rebound = c.getTypeFromTypeNode(candidate);
   if (rebound.isErrorType()) {
@@ -59,7 +79,7 @@ function verified(
   if ("scalar" in origin) {
     return scalarSpelling(c, rebound) === origin.scalar;
   }
-  const expected = authentic(c, call, origin);
+  const expected = authentic(c, call, origin, applicationAnchor(call, anchor));
   if (!expected || expected.isErrorType()) {
     return false;
   }
@@ -85,11 +105,12 @@ export function verifyTypeOccurrences(
   range: { start: number; end: number },
   uses: readonly TypeOccurrence[],
   caller: () => string,
+  anchor: DeclarationAnchor,
 ): void {
   const original = callAt(source, range);
   for (const use of uses) {
     const node = typeAt(source, use.start, use.end);
-    if (!original || !node || !verified(c, original, node, use.origin, use.authored)) {
+    if (!original || !node || !verified(c, original, node, use.origin, use.authored, anchor)) {
       throw new Error(
         `${caller()}: ${use.at}: cannot reify this type splice here; use an accessible caller type`,
       );
@@ -104,6 +125,7 @@ export function nativeOutputKeys(
   call: ast.CallExpression,
   recipe: TypeRecipe,
   open: (source: string) => Snapshot,
+  anchor: DeclarationAnchor,
 ): ReadonlySet<string> | undefined {
   const file = call.getSourceFile();
   const start = call.getStart();
@@ -119,12 +141,27 @@ export function nativeOutputKeys(
   }
   const original = callAt(source, { start: start + prefix.length, end: call.end + prefix.length });
   const type = typeAt(source, start + left.length, start + left.length + key.length);
+  // This read-only probe did not edit the project's provenance ledger. Only
+  // declarations from original bytes have an identity in it.
+  const bind: DeclarationAnchor = (node) => {
+    const p = node.getStart();
+    if (node.getSourceFile().fileName !== file.fileName || p < start) {
+      return anchor(node);
+    }
+    const end = start + left.length + key.length + suffix.length;
+    if (p >= end) {
+      return anchor(node, p - (end - call.end));
+    }
+    if (p >= start + prefix.length && p < call.end + prefix.length) {
+      return anchor(node, p - prefix.length);
+    }
+  };
   if (
     !original ||
     !type ||
     !ast.isTypeOperatorNode(type) ||
     !ast.isParenthesizedTypeNode(type.type) ||
-    !verified(checker, original, type.type.type, recipe.origin, !!recipe.copy)
+    !verified(checker, original, type.type.type, recipe.origin, !!recipe.copy, bind)
   ) {
     return;
   }

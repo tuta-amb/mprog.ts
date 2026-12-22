@@ -130,3 +130,14 @@ test("the validator rejects a sparse array even if its prototype supplies a vali
   assert.equal(rows[1].name, "inherited");
   assert.throws(() => check(rows), /sparse|index 1|missing.*element/iu);
 });
+
+test("the validator accepts the actual finite output keys of a value-filtering mapped type", async () => {
+  const { check } = await load(`
+    interface Model {score:number; age:number; label:string}
+    type Numeric<T> = {[P in keyof T as T[P] extends number ? P : never]:T[P]};
+    export const check=make<Numeric<Model>>(1);
+  `);
+  check([{ score: 8, age: 4 }]);
+  assert.throws(() => check([{ score: 8 }]), /number in age at index 0/u);
+  assert.throws(() => check([{ score: "bad", age: 4 }]), /number in score at index 0/u);
+});

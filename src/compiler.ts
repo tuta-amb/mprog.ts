@@ -323,11 +323,21 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         start: number;
         end: number;
         boundary: ResultBoundary;
-        types: readonly TypeOccurrence[];
         directNever: boolean;
         seal: CaptureEdit[];
       }
     | undefined;
+  // Distinct from the result's lifetime: certify an insertion before a nested
+  // residual can shift its ranges. Any later transport is a ledger capture.
+  let typeBatch:
+    | {
+        file: string;
+        start: number;
+        original: { start: number; end: number };
+        uses: readonly TypeOccurrence[];
+      }
+    | undefined;
+  const anchor = (node: ast.Node, at?: number) => ledger.declarationId(node, at);
   let rounds = 0;
   let erased = false;
   while (true) {
@@ -392,6 +402,25 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
     }
+    if (typeBatch) {
+      const { file, start, original, uses } = typeBatch;
+      const source = program.getSourceFile(abs(file));
+      if (!source) {
+        throw new Error("Missing application source for a type splice");
+      }
+      verifyTypeOccurrences(
+        checker,
+        source,
+        original,
+        uses,
+        () => {
+          const p = ledger.origin(file, start);
+          return `${p.file}:${p.line}:${p.column}`;
+        },
+        anchor,
+      );
+      typeBatch = undefined;
+    }
     function attest(plans: readonly Scan[]) {
       const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
       const files = live.flatMap(({ file, parsed }) => {
@@ -427,13 +456,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       // A temporary wrapper around a direct never-returning call changes
       // native control flow. Only the witness is an obligation here. The next
       // iteration checks the whole application after the erased seal is in place.
-      const { start, end, file } = proof;
-      if (source && proof.types.length) {
-        verifyTypeOccurrences(checker, source, proof.boundary.original, proof.types, () => {
-          const p = ledger.origin(file, start);
-          return `${p.file}:${p.line}:${p.column}`;
-        });
-      }
+      const { start, end } = proof;
       diagnostics(
         program
           .getSemanticDiagnostics(abs(proof.file))
@@ -505,13 +528,21 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           }
           types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText(), {
             slot: i,
+            anchor,
             print: (n) => api.printer.printNode(n),
             capture: (n, query) => ledger.capture(p.file, n, checker, query),
             keys: (recipe) =>
-              nativeOutputKeys(node, recipe, (text) =>
-                open(
-                  entries.map(([path, original]) => [path, path === abs(p.file) ? text : original]),
-                ),
+              nativeOutputKeys(
+                node,
+                recipe,
+                (text) =>
+                  open(
+                    entries.map(([path, original]) => [
+                      path,
+                      path === abs(p.file) ? text : original,
+                    ]),
+                  ),
+                anchor,
               ),
           });
         });
@@ -568,11 +599,6 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             witness: { start: start + left.length, end: operandEnd + 2 },
             declaration: { path: decl.path, index: decl.index },
           },
-          types: (result.types ?? []).map((h) => ({
-            ...h,
-            start: start + before.length + h.start,
-            end: start + before.length + h.end,
-          })),
           directNever:
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           seal: [
@@ -588,6 +614,18 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             },
           ],
         };
+        if (result.types?.length) {
+          typeBatch = {
+            file: p.file,
+            start,
+            original,
+            uses: result.types.map((h) => ({
+              ...h,
+              start: start + before.length + h.start,
+              end: start + before.length + h.end,
+            })),
+          };
+        }
         apply(p.file, [
           {
             start,

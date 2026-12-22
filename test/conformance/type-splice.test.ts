@@ -168,3 +168,122 @@ test("binding evidence follows an inferred qualified value across its conversion
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.trim(), "1");
 });
+
+for (const source of ["union", "intersection", "symbol-field"] as const) {
+  test(`a named type selected through ${source} reflection retains its native declaration`, (t) => {
+    const pick =
+      source === "symbol-field"
+        ? "t.fields.find(f=>f.name === undefined)?.type"
+        : 't.members.find(part => part.fields.some(f=>f.name === "score"))';
+    const row = {
+      union: "Other | Visible",
+      intersection: "Other & Visible",
+      "symbol-field": "{[key]: Visible}",
+    }[source];
+    const app = buildFixture(t, {
+      "ops.tmacro":
+        meta +
+        `export function check<T>():Quote<number> {
+        const t=getTypeArg<T>(); const part=${pick};
+        if (!part) throw new Error("member not found");
+        return quote { (()=>{const v: ~{part} | null = null; void v; return 12;})() };
+      }`,
+      "main.ts":
+        use +
+        `import type {Item as Visible} from "./model.ts";
+        interface Other {active: boolean} declare const key:unique symbol;
+        console.log(check<${row}>());`,
+      "model.ts": "export interface Item {score:number}",
+    });
+    const built = app.build();
+    assert.equal(built.status, 0, built.stderr);
+    const run = app.app();
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trim(), "12");
+    const expanded = app.expand();
+    assert.equal(expanded.status, 0, expanded.stderr);
+    assert.match(expanded.stdout, /\(Visible\)/u);
+  });
+}
+
+test("a member position is not a proof for two instantiations of the same union declaration", async () => {
+  const input = {
+    entry: "main.ts",
+    files: {
+      "ops.tmacro":
+        meta +
+        `export function check<T>():Quote<number> {
+      const selected = getTypeArg<T>().members.find(m=>m.fields.some(f=>f.type.value === "chosen"));
+      if (!selected) throw new Error("no chosen member");
+      return quote { (()=>{const x: ~{selected} | null=null; void x; return 1;})() };
+    }`,
+      "main.ts": use + `interface Box<T>{v:T} export const x=check<Box<"other">|Box<"chosen">>();`,
+    },
+  };
+  // If evidence cannot distinguish two candidates, stopping is preferable
+  // to selecting whichever constituent happens to be enumerated first.
+  await assert.rejects(compileProject(input), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /main\.ts:\d+:\d+/u);
+    assert.match(error.message, /ops\.tmacro:\d+:\d+/u);
+    assert.match(error.message, /reify this type splice/u);
+    return true;
+  });
+});
+
+test("a nested residual before a reflected type shifts neither its identity nor its application effects", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro":
+      meta +
+      `
+      export function mark<T>(arg:Quote<number>):Quote<number> {
+        console.log("mark"); const w=getTypeArg<T>();
+        return quote { (()=>{ const n=~{arg}; const check: ~{w} | undefined=undefined; void check; return n;})() };
+      }
+      export function shorten(_text:Quote<string>):Quote<number>{console.log("shorten");return quote{21};}
+      export function twice(x:Quote<number>):Quote<number>{return quote{~{x} + ~{x}};}
+      export function drop(_x:Quote<number>):Quote<number>{return quote{44};}
+    `,
+    "main.ts": `import {mark,shorten,twice,drop} from "./ops.tmacro" with {type:"macro"};
+      import type {Data} from "./model.ts";
+      console.log(mark<Data>(shorten("a long source is replaced")),twice(mark<Data>(shorten("moved copies"))),
+        drop(mark<Data>(shorten("never demanded"))));`,
+    "model.ts": "export interface Data {field:number}",
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.deepEqual(built.stdout.trim().split(/\r?\n/u), [
+    "mark",
+    "shorten",
+    "mark",
+    "shorten",
+    "mark",
+    "shorten",
+  ]);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "21 42 44");
+});
+
+test("asking a symbol-keyed child for finiteRecord checks its own native remap, not the outer record", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro":
+      meta +
+      `export function check<T>():Quote<string> {
+      const field=getTypeArg<T>().fields.find(f=>f.name===undefined)?.type;
+      return quote { ~{field?.finiteRecord ? field.fields.map(f=>f.name).join(",") : "open"} };
+    }`,
+    "main.ts":
+      use +
+      `declare const key:unique symbol;
+      type Numeric<T>={[P in keyof T as T[P] extends number ? P:never]:T[P]};
+      interface Model {age:number;label:string}
+      function open<T>() {return check<{[key]:Numeric<T>}>();}
+      console.log(check<{[key]:Numeric<Model>}>(), open<Model>());`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "age open");
+});

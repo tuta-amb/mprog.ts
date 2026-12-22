@@ -66,6 +66,21 @@ missing type leaves an entire conditional uncheckable, the driver rejects it
 even if its selected branch is a literal. An explicitly authored `any` keeps
 its ordinary TypeScript meaning.
 
+### Inspecting and inserting types
+
+`getTypeArg<T>()` reflects the type TypeScript chose at this call, including inference.
+Use `t.name` for display, `t.fields` to inspect properties, and `~{t}` in a type position
+to emit a **checked reference** to that type. For example, `~{t}[]` groups the element
+type correctly even when it is a union. A named property can use its parent's indexed
+access (`(typeof model)["row"]`) when the property's own type is private.
+
+Inspection does not require a printable name. Insertion does require proof in the
+caller's scope. For a union or intersection member, or a field without a string key,
+closed primitive types work directly. Otherwise, a native declaration must distinguish
+it from its siblings: enumeration order and a matching display name are not proof.
+If a hole cannot be reified, give the macro an accessible caller type rather than
+pasting the display string.
+
 ## Development
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).
