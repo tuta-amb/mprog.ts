@@ -1,5 +1,11 @@
 name: Verify
-on: [push, pull_request]
+on:
+  push:
+    # Keep ordinary branch and tag pushes; partial work archives run at integration.
+    branches: ["**", "!work/**", "work/*-integrated"]
+    tags: ["**"]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
