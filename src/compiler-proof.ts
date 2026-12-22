@@ -72,36 +72,37 @@ export function verifyBoundaries(
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
  * where a type query (notably typeof this) could denote a different receiver. */
-export const dataWitnessPrefix = (contract: string): string =>
+export const resultWitnessPrefix = (contract: string): string =>
   `(function<R>() { return function<A extends R>(v:A): R { return v; }; })<(${contract})>()((`;
 
 /** Only the driver-created, range-authenticated proof application may be
  * sealed. Test the actual inferred generic argument, not just two printed types. */
-export function verifiesDataWitness(
+export function checkedResultOperand(
   source: ast.SourceFile,
   start: number,
   end: number,
   publicTypeFlags: number,
   checker: Checker,
-): boolean {
+): ast.Expression | undefined {
   let node: ast.Node | undefined = ast.getTokenAtPosition(source, start);
   while (node && !(ast.isCallExpression(node) && node.getStart() === start && node.end === end)) {
     node = node.parent;
   }
   if (!node || !ast.isCallExpression(node) || node.arguments.length !== 1) {
-    return false;
+    return;
   }
   const bind = node.expression;
   if (!ast.isCallExpression(bind) || bind.typeArguments?.length !== 1) {
-    return false;
+    return;
   }
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);
   const signature = checker.getResolvedSignature(node);
   const [inferred] = checker.getTypeArgumentsForResolvedSignature(signature);
   const operand = checker.getTypeAtLocation(node.arguments[0]);
   const result = checker.getReturnTypeOfSignature(signature);
-  return (
-    !!inferred &&
+  if (
+    inferred &&
+    !checker.isUnknownSignature(signature) &&
     // Native IDs are compared only inside this checker. Carry flags, not a
     // stale native handle, to reject a degraded any/error from the source call.
     rebound.id === result.id &&
@@ -111,5 +112,7 @@ export function verifiesDataWitness(
     !result.isErrorType() &&
     checker.isTypeAssignableTo(operand, inferred) &&
     checker.isTypeAssignableTo(inferred, result)
-  );
+  ) {
+    return node.arguments[0];
+  }
 }

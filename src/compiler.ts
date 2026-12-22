@@ -7,8 +7,10 @@ import {
   formatDiagnostics,
   ModuleKind,
   ModuleResolutionKind,
+  NodeBuilderFlags,
   SignatureKind,
   SymbolFlags,
+  TypeFlags,
   TypeFormatFlags,
   TypePredicateKind,
 } from "typescript/sync";
@@ -17,7 +19,7 @@ import type { RenderedExpression } from "./capture-types.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
-import { dataWitnessPrefix, verifiesDataWitness, verifyBoundaries } from "./compiler-proof.ts";
+import { checkedResultOperand, resultWitnessPrefix, verifyBoundaries } from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
 import type {
   CompileResult,
@@ -305,11 +307,17 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     revised.add(file);
     sources.set(file, text);
   }
-  // A demanded data child temporarily carries a checked, contextual type
-  // witness. After the next native semantic check its scaffolding is removed
-  // without moving the operand, its bindings or the public result type.
+  // Each demanded result receives a native, check-only witness. It occupies
+  // exactly this application slot; its helper is removed before JS emission.
   let proof:
-    | { file: string; start: number; end: number; publicTypeFlags: number; seal: CaptureEdit[] }
+    | {
+        file: string;
+        start: number;
+        end: number;
+        publicTypeFlags: number;
+        directNever: boolean;
+        seal: CaptureEdit[];
+      }
     | undefined;
   let rounds = 0;
   let erased = false;
@@ -406,17 +414,43 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       );
     }
     if (proof) {
-      diagnostics(program.getSemanticDiagnostics());
-      attest([]);
       const source = program.getSourceFile(abs(proof.file));
-      if (
-        !source ||
-        !verifiesDataWitness(source, proof.start, proof.end, proof.publicTypeFlags, checker)
-      ) {
-        const location = ledger.origin(proof.file, proof.start);
+      // A temporary wrapper around a direct never-returning call changes
+      // native control flow. Only the witness is an obligation here. The next
+      // iteration checks the whole application after the erased seal is in place.
+      const { start, end } = proof;
+      diagnostics(
+        program
+          .getSemanticDiagnostics(abs(proof.file))
+          .filter((d) => start <= d.pos && d.pos < end),
+      );
+      attest([]);
+      let operand =
+        source && checkedResultOperand(source, start, end, proof.publicTypeFlags, checker);
+      if (!operand) {
+        const location = ledger.origin(proof.file, start);
         throw new Error(
-          `${location.file}:${location.line}:${location.column}: Cannot verify the strict child's declared result type here; use a nameable application type`,
+          `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
         );
+      }
+      if (proof.directNever) {
+        while (ast.isParenthesizedExpression(operand)) {
+          operand = operand.expression;
+        }
+        if (ast.isCallExpression(operand)) {
+          const signature = checker.getResolvedSignature(operand);
+          if (
+            !checker.isUnknownSignature(signature) &&
+            checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
+          ) {
+            // Even parentheses around the *whole* call disable native never
+            // narrowing. Keep the original callee, arguments and their effects.
+            proof.seal = [
+              { start, end: operand.getStart(), text: "" },
+              { start: operand.end, end, text: "" },
+            ];
+          }
+        }
       }
       apply(proof.file, proof.seal);
       proof = undefined;
@@ -480,32 +514,35 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           throw new Error("Macro must return an expression");
         }
         const publicType = checker.getReturnTypeOfSignature(signature);
-        const contract = checker.typeToString(publicType, node, TypeFormatFlags.NoTruncation);
-        const start = node.getStart();
-        // Native checking and public type sealing are separate: a preceding
-        // primitive const alias must not reveal a narrower generated literal.
-        let before = needsValueBoundary(node) ? "(((void 0, " : "(((";
-        let after = `) satisfies (${contract})) as (${contract}))`;
-        if (ready.strictChild) {
-          // A constrained generic checks structural subtypes, including a fresh
-          // object with extra fields, while contextualizing its argument. Give
-          // it the exact PUBLIC result: an outer generic/overload must not
-          // re-infer from this child's literal. A function expression (not an
-          // arrow) parses even when the return annotation is a named alias.
-          before = dataWitnessPrefix(contract);
-          after = "))";
-          const end = start + before.length + result.text.length;
-          proof = {
-            file: p.file,
-            start,
-            publicTypeFlags: publicType.flags,
-            end: end + after.length,
-            seal: [
-              { start, end: start + before.length, text: "((" },
-              { start: end, end: end + after.length, text: `) as (${contract}))` },
-            ],
-          };
+        const typeNode = checker.typeToTypeNode(publicType, node, NodeBuilderFlags.NoTruncation);
+        if (!typeNode) {
+          throw new Error("Cannot express the declared result type at this application");
         }
+        const contract = api.printer.printNode(typeNode);
+        const start = node.getStart();
+        const before = resultWitnessPrefix(contract);
+        const after = "))";
+        const operandEnd = start + before.length + result.text.length;
+        proof = {
+          file: p.file,
+          start,
+          end: operandEnd + after.length,
+          publicTypeFlags: publicType.flags,
+          directNever:
+            publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
+          seal: [
+            {
+              start,
+              end: start + before.length,
+              text: needsValueBoundary(node) ? "((void 0, (" : "((",
+            },
+            {
+              start: operandEnd,
+              end: operandEnd + after.length,
+              text: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
+            },
+          ],
+        };
         apply(p.file, [
           {
             start,
