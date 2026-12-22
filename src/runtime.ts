@@ -6,6 +6,7 @@
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
 import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
 import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
 
 export type { Identifier, Statements, Type };
@@ -21,6 +22,7 @@ export interface BindingEdit {
   /** Provenance of the declaration, stable across nested quote projections. */
   readonly id: string;
   readonly name: string;
+  readonly meaning?: GlobalMeaning;
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
@@ -37,7 +39,7 @@ interface Binding {
 type Piece =
   | string
   | { bind: Binding; decl: boolean }
-  | { global: string }
+  | { global: string; meaning: GlobalMeaning }
   | { capture: CapturedExpression }
   | { type: Type };
 interface Tree {
@@ -124,6 +126,7 @@ export interface RuntimeOptions {
   readonly typeArgs?: TypeArguments;
   readonly reservedNames?: Iterable<string>;
   readonly shadowedGlobals?: Iterable<string>;
+  readonly preservesGlobal?: PreservesGlobal;
 }
 
 export function createRuntime(options: RuntimeOptions = {}) {
@@ -240,7 +243,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       for (const edit of edits[i]) {
         parts.push(s.slice(pos, edit.start));
         if (edit.role === "global") {
-          parts.push({ global: edit.name });
+          parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
           const b = own.get(edit.id) ?? parents.get(edit.id);
           if (!b) {
@@ -345,7 +348,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
           used.add(m[0]);
         }
       } else if ("global" in p) {
-        if (shadowed.has(p.global)) {
+        if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
         }
         used.add(p.global);

@@ -1,7 +1,9 @@
 /** Staging operates on native TypeScript symbols; no textual binding heuristics. */
 import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
+import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+import type { GlobalMeaning } from "./global-binding.ts";
 import { type RelocatedWitness, witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -12,7 +14,7 @@ export interface MappedSpan {
 }
 type Range = { start: number; end: number };
 type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & { id: string; name: string; role: Role };
+type Annotation = Range & { id: string; name: string; role: Role; meaning?: GlobalMeaning };
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -503,13 +505,26 @@ export function analyzeStaging(
           annotations.push({ start: mapped.start, end: originalEnd, name: n.text, id, role });
           const scope = bindingScope(decl);
           scopes.set(id, { start: scope.getStart(), end: scope.end });
-        } else if (!local) {
+        }
+      }
+      // undefined and globalThis have native symbols but may have no declaration.
+      // A similarly spelled local is never evidence of a definition-site global.
+      if (symbol && !local && mapped.stage > 0) {
+        const flags = meaningOfUse(n);
+        if (c.resolveName(n.text, flags)?.id === symbol.id) {
+          let meaning: GlobalMeaning = "value";
+          if (flags === SymbolFlags.Type) {
+            meaning = "type";
+          } else if (flags === SymbolFlags.Namespace) {
+            meaning = "namespace";
+          }
           annotations.push({
             start: mapped.start,
-            end: originalEnd,
+            end: mapped.start + n.getWidth(),
             name: n.text,
             id: n.text,
             role: "global",
+            meaning,
           });
         }
       }

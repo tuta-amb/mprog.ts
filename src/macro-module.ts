@@ -7,6 +7,7 @@ import { API, ModuleKind } from "typescript/sync";
 import type { RenderedExpression } from "./capture-types.ts";
 import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeMacroDefinition } from "./definition.ts";
+import type { PreservesGlobal } from "./global-binding.ts";
 import { firstProject } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { lowerMacro } from "./projection.ts";
@@ -114,7 +115,7 @@ export async function prepareMacroModule(filename: string, source: string) {
     name: string,
     args: readonly unknown[],
     types: Readonly<Record<string, ReflectedType>>,
-    site?: InvocationSite,
+    site?: InvocationSite & { readonly preservesGlobal?: PreservesGlobal },
   ): RenderedExpression {
     if (!Object.hasOwn(contract.typeParams, name)) {
       throw new Error(`${filename}: no macro export named '${name}'`);
@@ -124,6 +125,7 @@ export async function prepareMacroModule(filename: string, source: string) {
       typeArgs: types,
       reservedNames: site?.reservedNames,
       shadowedGlobals: site?.shadowedGlobals,
+      preservesGlobal: site?.preservesGlobal,
     });
     active = runtime;
     try {
