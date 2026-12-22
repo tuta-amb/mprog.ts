@@ -17,6 +17,8 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { checkInstalledWorker } from "./support/worker-package.mjs";
+
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 function node(args, cwd) {
@@ -205,6 +207,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     ).trim(),
     "main.js",
   );
+  await checkInstalledWorker(t, { consumer, installed, work, npm, node });
 });
 
 test("removing a source module produces the same tarball as a clean build", async (t) => {
