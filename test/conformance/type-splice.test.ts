@@ -287,3 +287,50 @@ test("asking a symbol-keyed child for finiteRecord checks its own native remap, 
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.trim(), "age open");
 });
+
+test("a closed host keyword or literal is promoted and checked at its real caller type hole", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro":
+      meta +
+      `
+      export function inner<T>():Quote<number> {
+        const w = getTypeArg<T>();
+        return quote { (()=>{const x: ~{w} | null = null; void x; return 13;})() };
+      }
+      export function outer():Quote<number>{
+        const a=inner<number>(), b=inner<"selected">();
+        return quote{~{a}+~{b}};
+      }`,
+    "main.ts": 'import {outer} from "./ops.tmacro" with {type:"macro"}; console.log(outer());',
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const expanded = app.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  assert.match(expanded.stdout, /\(number\) \| null/u);
+  assert.match(expanded.stdout, /\("selected"\) \| null/u);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "26");
+});
+
+test("a closed host-private type cannot become the caller's identically shaped namesake", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro":
+      meta +
+      `
+      interface Hidden {v:number}
+      export function inner<T>(): Quote<number> {
+        const w=getTypeArg<T>();
+        return quote { (()=>{const x: ~{w} | null=null; void x; return 7;})() };
+      }
+      export function outer():Quote<number> {return inner<Hidden>();}`,
+    "main.ts":
+      'import {outer} from "./ops.tmacro" with {type:"macro"}; interface Hidden {v:number} console.log(outer());',
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /main\.ts:\d+:\d+/u);
+  assert.match(built.stderr, /ops\.tmacro:\d+:\d+/u);
+  assert.match(built.stderr, /reify this type splice/u);
+});
