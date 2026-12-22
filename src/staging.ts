@@ -434,6 +434,22 @@ export function analyzeStaging(
   }
   function walk(n: ast.Node): void {
     const mapped = map.fromGenerated(n.getStart());
+    // A synthetic checking callback isn't an application control-flow owner.
+    // A whole generated function can return; a free statement fragment cannot
+    // silently adopt the function into which it is eventually spliced.
+    if (mapped && mapped.stage > 0 && ast.isReturnStatement(n)) {
+      let owner = n.parent;
+      while (!ast.isFunctionLike(owner) && !ast.isSourceFile(owner)) {
+        owner = owner.parent;
+      }
+      if (map.fromGenerated(owner.getStart())?.stage !== mapped.stage) {
+        report(
+          n.getFirstToken() ?? n,
+          "MP_STAGE",
+          "A generated return needs its own enclosing quoted function; a free return cannot change owners.",
+        );
+      }
+    }
     const query = !!mapped && isQueriedThis(n);
     if (
       mapped &&

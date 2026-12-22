@@ -46,7 +46,7 @@ export interface LowerOptions {
   /** @deprecated Intrinsic edits are always resolved by the checker. */
   rewriteReflect?: boolean;
   runtimeName?: string;
-  meta?: (quoteStart: number, chunks: Range[], holes: Range[]) => unknown;
+  meta?: (quoteStart: number, chunks: Range[], holes: Range[]) => object;
 }
 
 function helperPrefix(source: string, names: ReadonlySet<string>) {
@@ -180,7 +180,12 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
     );
   }
   const edits: SourceEdit[] = [...(options.edits ?? [])];
-  for (const { inertSemicolon: pos } of quotes) {
+  for (const { inertSemicolon: pos, holes } of quotes) {
+    for (const hole of holes) {
+      if (hole.statementSemicolon !== undefined) {
+        edits.push({ start: hole.statementSemicolon, end: hole.statementSemicolon + 1, text: " " });
+      }
+    }
     if (pos !== undefined) {
       edits.push({ start: pos, end: pos + 1, text: " " });
     }
@@ -217,7 +222,16 @@ export function lowerMacro(source: string, options: LowerOptions = {}): string {
       }
       chunks.push({ start, end: r.bodyEnd });
       const staticParts = chunks.map((c) => slice(c.start, c.end));
-      const meta = options.meta?.(r.start, chunks, holes);
+      let meta = options.meta?.(r.start, chunks, holes);
+      if (r.kind === "stmt" || holes.some((h) => h.leadingTerminator)) {
+        meta = {
+          ...meta,
+          trailingTerminator: r.kind === "stmt" ? !!r.trailingTerminator : undefined,
+          leadingTerminators: holes.some((h) => h.leadingTerminator)
+            ? holes.map((h) => !!h.leadingTerminator)
+            : undefined,
+        };
+      }
       out +=
         (options.runtimeName ?? "__rt") +
         ".quote(" +

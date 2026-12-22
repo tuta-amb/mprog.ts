@@ -26,6 +26,8 @@ export interface BindingEdit {
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
+  readonly trailingTerminator?: boolean;
+  readonly leadingTerminators?: readonly boolean[];
   readonly chunks?: readonly (readonly BindingEdit[])[];
   /** Resolved declaration IDs lexically visible at each hole, not just names. */
   readonly visible?: readonly (readonly string[])[];
@@ -171,6 +173,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       chunks.length !== holes.length + 1 ||
       (categories && categories.length !== holes.length) ||
       (meta.chunks && meta.chunks.length !== chunks.length) ||
+      (meta.leadingTerminators && meta.leadingTerminators.length !== holes.length) ||
       (meta.visible && meta.visible.length !== holes.length)
     ) {
       throw new Error(
@@ -289,6 +292,14 @@ export function createRuntime(options: RuntimeOptions = {}) {
           }
           break;
         case "stmt": {
+          if (meta.leadingTerminators?.[i]) {
+            parts.push("\n;\n");
+          }
+          if (tt?.kind === "expr") {
+            append(tt, visible);
+            parts.push("\n;\n");
+            break;
+          }
           const sequence = Array.isArray(value) ? value : [value];
           for (const v of sequence) {
             const t = object(v) ? trees.get(v) : undefined;
@@ -299,7 +310,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
             }
             parts.push("\n");
             append(t, visible);
-            parts.push("\n;");
+            parts.push("\n");
           }
           break;
         }
@@ -322,6 +333,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
         default:
           throw new Error(`Unsupported splice category: ${category}`);
       }
+    }
+    if (kind === "stmt" && (meta.trailingTerminator ?? chunks.some((s) => s.trim()))) {
+      parts.push("\n;");
     }
     return storeTree({ kind, parts, bound, free: new Set([...refs].filter((b) => !bound.has(b))) });
   }
