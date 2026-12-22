@@ -1,8 +1,9 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
+import fs from "node:fs";
 import { rm } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import module from "node:module";
+import path, { join } from "node:path";
+import url, { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   createMessageConnection,
@@ -47,16 +48,28 @@ interface SignatureHelp {
   activeParameter?: number;
 }
 
+// Exactly the resolver used by the pinned package's lib/tsc.js. Preserve its
+// platform, realpath and ownership checks rather than guessing a binary path.
+// No public locator subpath in 7.1.2; keep this dependency in the test harness.
+const tsManifest = new URL(import.meta.resolve("typescript/package.json"));
+const nodeModules = { fs, module, path, url };
+const { default: getExePath }: { default: (modules: typeof nodeModules) => string } = await import(
+  new URL("./lib/getExePath.js", tsManifest).href
+);
+const { version: packageVersion } = JSON.parse(fs.readFileSync(tsManifest, "utf8")) as {
+  version: string;
+};
+
 function launchTypeScript() {
-  const tsc = join(
-    dirname(createRequire(import.meta.url).resolve("typescript/package.json")),
-    "bin",
-    "tsc",
-  );
-  // Workspace selection comes from initialize. Don't make its disposable root
-  // the inherited process working directory (a directory lock on Windows).
-  return spawn(process.execPath, [tsc, "--lsp", "--stdio"], { stdio: "pipe", windowsHide: true });
+  // Own the real native server, not the Windows bin/tsc wrapper which uses
+  // execFileSync with inherited stdio. Never make the disposable root its CWD.
+  return spawn(getExePath(nodeModules), ["--lsp", "--stdio"], { stdio: "pipe", windowsHide: true });
 }
+
+// Shutdown closes native project watchers and mappers; allow the same time as
+// startup for that work. Flushing exit/stopping the executable and closing
+// any remaining inherited descriptors have separate, shorter bounds.
+const shutdownLimits = { acknowledgementMs: 15_000, exitMs: 5000, pipeDrainMs: 5000 };
 
 export function removeEditorFixture(root: string) {
   // After a child closes, Windows may briefly retain a filesystem handle.
@@ -69,13 +82,16 @@ export function removeEditorFixture(root: string) {
   });
 }
 
-async function within<T>(work: Promise<T>, ms: number, description: string): Promise<T> {
+async function within<T>(work: Promise<T>, ms: number, describe: () => string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${description}`)), ms);
+        timer = setTimeout(
+          () => reject(new Error(`Timed out after ${ms}ms waiting for ${describe()}`)),
+          ms,
+        );
         timer.unref();
       }),
     ]);
@@ -92,8 +108,8 @@ async function terminate(proc: ChildProcessWithoutNullStreams) {
     proc.kill("SIGKILL");
     return;
   }
-  // On Windows bin/tsc is a Node wrapper around a separate native server.
-  // Killing the wrapper alone doesn't stop the server or its content mapper.
+  // An unresponsive server can own a separate content-mapper process. Kill
+  // the owned tree, not just the executable whose deadline was exceeded.
   const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
   try {
     await promisify(execFile)(taskkill, ["/pid", String(proc.pid), "/T", "/F"], {
@@ -109,12 +125,40 @@ async function terminate(proc: ChildProcessWithoutNullStreams) {
 }
 
 /** Native TS language server, not an imitation of the mapper's coordinate algorithm. */
-export async function openEditor(root: string, launch = launchTypeScript) {
+export async function openEditor(
+  root: string,
+  launch = launchTypeScript,
+  deadlines: Partial<typeof shutdownLimits> = {},
+) {
+  const limits = { ...shutdownLimits, ...deadlines };
   const proc = launch();
-  // 'exit' can precede the closure of stdio inherited by another process.
-  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-    proc.once("close", (code, signal) => resolve({ code, signal })),
+  const start = performance.now();
+  const events: string[] = [];
+  const record = (event: string) =>
+    events.push(`${Math.round(performance.now() - start)}ms ${event}`);
+  const exited = new Promise<void>((resolve) =>
+    proc.once("exit", (code, signal) => {
+      record(`process exited (${signal ?? code})`);
+      resolve();
+    }),
   );
+  // 'exit' can precede the closure of stdio inherited by another process.
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    proc.once("close", (code, signal) => {
+      record("all process pipes closed");
+      resolve({ code, signal });
+    });
+  });
+  proc.stdin.once("finish", () => record("stdin finished"));
+  proc.stdout.once("end", () => record("stdout EOF"));
+  proc.stderr.once("end", () => record("stderr EOF"));
+  const wait = <T>(work: Promise<T>, ms: number, stage: string) =>
+    within(
+      work,
+      ms,
+      () =>
+        `${stage} (pid ${proc.pid}; ${events.join(" → ") || "no milestones yet"}; last server output: ${(stderr || logs).trim().slice(-500) || "(none)"})`,
+    );
   const rpc = createMessageConnection(
     new StreamMessageReader(proc.stdout),
     new StreamMessageWriter(proc.stdin),
@@ -145,15 +189,15 @@ export async function openEditor(root: string, launch = launchTypeScript) {
     rpc.dispose();
     try {
       await terminate(proc);
-      await within(closed, 5000, "language-server process and pipes to close");
+      await wait(closed, 5000, "language-server process and pipes to close after termination");
     } catch (cleanup) {
       throw new AggregateError([reason, cleanup], "Language server failed and could not be reaped");
     }
     throw reason;
   };
   try {
-    await within(
-      rpc.sendRequest("initialize", {
+    const initialized = await wait(
+      rpc.sendRequest<{ serverInfo?: { name: string; version?: string } }>("initialize", {
         processId: process.pid,
         rootUri,
         workspaceFolders: [{ name: "fixture", uri: rootUri }],
@@ -180,6 +224,15 @@ export async function openEditor(root: string, launch = launchTypeScript) {
       15000,
       "language-server initialization",
     );
+    if (
+      launch === launchTypeScript &&
+      (initialized.serverInfo?.name !== "typescript" ||
+        initialized.serverInfo.version !== packageVersion)
+    ) {
+      throw new Error(
+        `Expected TypeScript ${packageVersion} LSP, got ${JSON.stringify(initialized.serverInfo)}`,
+      );
+    }
     await rpc.sendNotification("initialized", {});
   } catch (err) {
     return await fail(err);
@@ -226,28 +279,41 @@ export async function openEditor(root: string, launch = launchTypeScript) {
     },
     async close() {
       try {
-        await within(
-          (async () => {
-            await rpc.sendRequest("shutdown");
-            await rpc.sendNotification("exit");
-            rpc.end(); // Finish the final JSON-RPC frame, then send stdin EOF.
-            const { code, signal } = await closed;
-            // The pinned TS 7.1.2 --lsp can return 1 and exactly this stderr
-            // for a successful, acknowledged shutdown: its exit handler cancels
-            // the server context. Don't accept this for any other process, code
-            // or diagnostic, or before both protocol messages have completed.
-            const nativeShutdown =
-              launch === launchTypeScript &&
-              code === 1 &&
-              !signal &&
-              stderr.trim() === "context canceled";
-            if (code !== 0 && !nativeShutdown) {
-              throw new Error(`Language server exited with ${signal ?? code}: ${stderr || logs}`);
-            }
-          })(),
-          5000,
-          "language-server shutdown",
+        record("shutdown requested");
+        await wait(
+          rpc.sendRequest("shutdown"),
+          limits.acknowledgementMs,
+          "shutdown acknowledgement",
         );
+        record("shutdown acknowledged");
+        await wait(
+          (async () => {
+            await rpc.sendNotification("exit");
+            record("exit sent");
+            rpc.end(); // Finish the final JSON-RPC frame, then send stdin EOF.
+            await exited;
+          })(),
+          limits.exitMs,
+          "language-server process exit",
+        );
+        const { code, signal } = await wait(
+          closed,
+          limits.pipeDrainMs,
+          "inherited language-server stdio to close",
+        );
+        // The pinned TS 7.1.2 --lsp can return 1 and exactly this stderr
+        // for a successful, acknowledged shutdown: its exit handler cancels
+        // the server context. Don't accept this for any other process, code
+        // or diagnostic, or before both protocol messages have completed.
+        const nativeShutdown =
+          launch === launchTypeScript &&
+          packageVersion === "7.1.2" &&
+          code === 1 &&
+          !signal &&
+          stderr.trim() === "context canceled";
+        if (code !== 0 && !nativeShutdown) {
+          throw new Error(`Language server exited with ${signal ?? code}: ${stderr || logs}`);
+        }
       } catch (err) {
         await fail(err);
       } finally {
