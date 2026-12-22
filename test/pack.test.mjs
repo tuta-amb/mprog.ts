@@ -125,14 +125,17 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   await writeFile(
     join(consumer, "main.ts"),
     [
-      'import { double } from "./double.tmacro" with { type: "macro" };',
+      'import { double, tokenKind } from "./double.tmacro" with { type: "macro" };',
       "export const x: number = double(21);",
+      'const typeoftmp$macro1 = "captured";',
+      "export const kind = tokenKind();",
     ].join("\n"),
   );
   await writeFile(
     join(consumer, "double.tmacro"),
     [
-      'import type { Quote } from "mprog.ts/meta";',
+      'import { freshIdentifier, type Quote } from "mprog.ts/meta";',
+      "export function tokenKind():Quote<string>{const id=freshIdentifier('tmp'); return quote{(()=>{const ~{id}=11; return typeof~{id};})()};}",
       "export function double(n: number): Quote<number> { return quote { ~{n * 2} }; }",
     ].join("\n"),
   );
@@ -141,7 +144,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     [
       'import type { CompilerOptions, compileProject } from "mprog.ts";',
       'import type { Quote } from "mprog.ts/meta";',
-      'import { double } from "./double.tmacro" with { type: "macro" };',
+      'import { double, tokenKind } from "./double.tmacro" with { type: "macro" };',
       "declare const run: typeof compileProject;",
       "// @ts-expect-error Internal builder adapters are not a package API.",
       'import type { PreparedMacroModule } from "mprog.ts";',
@@ -183,10 +186,10 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   assert.doesNotMatch(emitted, /double\.tmacro|mprog\.ts\/meta/);
   assert.equal(
     node(
-      ["--input-type=module", "-e", 'import {x} from "./dist/main.js"; console.log(x)'],
+      ["--input-type=module", "-e", 'import {x,kind} from "./dist/main.js"; console.log(x,kind)'],
       consumer,
     ).trim(),
-    "42",
+    "42 number",
   );
   assert.equal(
     node(

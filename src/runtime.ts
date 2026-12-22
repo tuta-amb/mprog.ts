@@ -257,6 +257,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
       (decl ? bound : refs).add(b);
       parts.push({ bind: b, decl });
     };
+    function spliceIdentifier(b: Binding, declares: boolean) {
+      // Match the native projection: a hole is one complete token. Horizontal
+      // trivia cannot trigger ASI or change an adjacent member/call operator.
+      parts.push(" ");
+      atom(b, declares);
+      parts.push(" ");
+    }
     function append(tree: Tree, visible: Set<Binding>, site?: QuoteOwners["sites"][number]) {
       // Free references never bind by textual coincidence. Each insertion of
       // the *same* piece of syntax gets a new copy of its local declarations.
@@ -363,7 +370,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (tt?.kind === "expr") {
             append(tt, visible, site);
           } else if (ident) {
-            atom(ident, false);
+            spliceIdentifier(ident, false);
           } else {
             parts.push("(", primitive(value), ")");
           }
@@ -397,7 +404,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
               "An identifier splice expects a token from freshIdentifier() in mprog.ts/meta",
             );
           }
-          atom(ident, true);
+          spliceIdentifier(ident, true);
           break;
         case "type": {
           if (!isTypeWitness(value)) {
