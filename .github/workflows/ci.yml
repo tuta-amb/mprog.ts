@@ -33,6 +33,15 @@ jobs:
       - name: Check formatting, lint rules and imports
         run: npm run lint
       - run: npm test
+      - name: Exercise the released Helix terminal
+        if: runner.os == 'Linux'
+        run: |
+          url=https://github.com/helix-editor/helix/releases/download/25.07.1
+          archive=helix-25.07.1-x86_64-linux
+          curl --fail --silent --show-error --location --retry 3 "$url/$archive.tar.xz" -o "$RUNNER_TEMP/helix.tar.xz"
+          echo "3f08e63ecd388fff657ad39722f88bb03dcf326f1f2da2700d99e1dc40ab2e8b  $RUNNER_TEMP/helix.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/helix.tar.xz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/$archive:$PATH" python3 test/helix/smoke.py
       - run: npm run test:pack
       - run: npm run demo
       - name: Verify that the checkout stayed clean

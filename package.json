@@ -29,6 +29,8 @@
     "examples/validator/main.ts",
     "examples/validator/macros.tmacro",
     "examples/validator/tsconfig.json",
+    "editors/helix/README.md",
+    "editors/helix/languages.toml",
     "editors/vscode/README.md",
     "editors/vscode/package.json",
     "editors/vscode/extension.cjs",

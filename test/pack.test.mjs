@@ -58,6 +58,8 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     "dist/compiler.d.ts",
     "dist/mapper.js",
     "types/meta.d.ts",
+    "editors/helix/README.md",
+    "editors/helix/languages.toml",
     "LICENSE",
     "package.json",
   ]) {

@@ -7,3 +7,5 @@ out/
 .DS_Store
 .mprog-build-*/
 .mprog-previous-dist-*/
+# Workspace-local, explicitly trusted Helix settings (see editors/helix).
+/.helix/

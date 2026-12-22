@@ -1,0 +1,11 @@
+# Adopt only in a trusted project's .helix/languages.toml, not your global config.
+[language-server.mprog-typescript]
+command = "node"
+args = ["node_modules/typescript/bin/tsc", "--lsp", "--stdio"]
+config = { runExternalCode = true }
+
+[[language]]
+name = "typescript"
+file-types = ["ts", "mts", "cts", "tmacro"]
+auto-format = false
+language-servers = ["mprog-typescript"]
