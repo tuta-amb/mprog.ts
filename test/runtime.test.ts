@@ -38,13 +38,13 @@ test("splices only accept authentic fragments in the right syntactic position", 
   for (const invalid of [stmt, { source: "doSomething()" }, [], {}, Symbol(), () => 3]) {
     assert.throws(() => rt.quote("expr", ["", ""], [() => invalid]), /expression splice/);
   }
-  for (const invalid of ["x()", 123, rt.quote("expr", ["1"], []), [stmt, 1]]) {
+  for (const invalid of ["x()", 123, [rt.quote("expr", ["1"], [])], [stmt, 1]]) {
     assert.throws(() => rt.quote("stmt", ["", ""], [() => invalid], ["stmt"]), /statement splice/);
   }
   assert.throws(() => rt.quote("expr", ["", ""], [() => "number"], ["type"]), /type splice/);
   assert.throws(
     () => rt.quote("expr", ["function ", "() {}"], [() => "foo"], ["ident"]),
-    /identifier splice/,
+    /identifier splice expects a token from freshIdentifier\(\) in mprog\.ts\/meta/,
   );
 });
 test("statement lists include every fragment in order and support empty lists", () => {

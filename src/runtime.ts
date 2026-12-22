@@ -5,7 +5,9 @@
  */
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
-import type { ReflectedType } from "./compiler-types.ts";
+import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
+import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
 
 export type { Identifier, Statements, Type };
 export type Quote<T = unknown> = Expression<T>;
@@ -20,9 +22,12 @@ export interface BindingEdit {
   /** Provenance of the declaration, stable across nested quote projections. */
   readonly id: string;
   readonly name: string;
+  readonly meaning?: GlobalMeaning;
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
+  readonly trailingTerminator?: boolean;
+  readonly leadingTerminators?: readonly boolean[];
   readonly chunks?: readonly (readonly BindingEdit[])[];
   /** Resolved declaration IDs lexically visible at each hole, not just names. */
   readonly visible?: readonly (readonly string[])[];
@@ -33,7 +38,12 @@ interface Binding {
   dynamic: boolean;
   fresh: boolean;
 }
-type Piece = string | { bind: Binding; decl: boolean } | { global: string };
+type Piece =
+  | string
+  | { bind: Binding; decl: boolean }
+  | { global: string; meaning: GlobalMeaning }
+  | { capture: CapturedExpression }
+  | { type: Type };
 interface Tree {
   kind: QuoteKind;
   parts: Piece[];
@@ -42,7 +52,6 @@ interface Tree {
 }
 const trees = new WeakMap<object, Tree>();
 const identifiers = new WeakMap<object, Binding>();
-const types = new WeakMap<object, string>();
 const object = (value: unknown): value is object => typeof value === "object" && value !== null;
 function opaque<T>() {
   return Object.freeze(Object.create(null)) as T;
@@ -51,6 +60,15 @@ function storeTree(tree: Tree): Quote | Statements {
   const token = opaque<Quote | Statements>();
   trees.set(token, tree);
   return token;
+}
+/** Compiler-only entry. A lookalike object returned by a builder is not a quote. */
+export function captureExpression(capture: CapturedExpression): Quote {
+  return storeTree({
+    kind: "expr",
+    parts: [{ capture }],
+    bound: new Set(),
+    free: new Set(),
+  }) as Quote;
 }
 function escaped(b: Binding): never {
   throw new Error(`Binding '${b.hint}' escaped its lexical scope`);
@@ -107,74 +125,19 @@ function primitive(value: unknown): string {
 }
 
 export interface RuntimeOptions {
-  readonly typeArgs?: ReadonlyMap<string, unknown> | Readonly<Record<string, unknown>>;
+  readonly typeArgs?: TypeArguments;
   readonly reservedNames?: Iterable<string>;
   readonly shadowedGlobals?: Iterable<string>;
+  readonly preservesGlobal?: PreservesGlobal;
 }
 
 export function createRuntime(options: RuntimeOptions = {}) {
   const reserved = new Set(options.reservedNames);
   const shadowed = new Set(options.shadowedGlobals);
-  const typeCache = new WeakMap<object, Map<string, Type>>();
+  const reflection = createReflectionFrame(options.typeArgs);
   // Every invocation gets its own dynamic stack; only the current hole's
   // lexical environment is inherited by the code constructing nested quotes.
   let active: Map<string, Binding> = new Map();
-  function type<T = unknown, M extends object = ReflectedType>(
-    syntax: string,
-    metadata: M,
-  ): Type<T> & M {
-    if (!object(metadata) || typeof syntax !== "string" || !syntax.trim()) {
-      throw new Error("Expected reflected type metadata and a non-empty type syntax");
-    }
-    const cache = typeCache.get(metadata) ?? new Map<string, Type>();
-    typeCache.set(metadata, cache);
-    const existing = cache.get(syntax);
-    if (existing) {
-      return existing as Type<T> & M;
-    }
-    // Keep structure lazy, including cyclic types. The identity cache is
-    // populated *before* any fields/members are traversed.
-    const raw = metadata as unknown as ReflectedType;
-    const view = Object.create(metadata) as Type<T> & M;
-    let fields: ReflectedType["fields"] | undefined;
-    let members: ReflectedType["members"] | undefined;
-    Object.defineProperties(view, {
-      syntax: { value: syntax, enumerable: true },
-      fields: {
-        enumerable: true,
-        get: () =>
-          (fields ??= Object.freeze(
-            raw.fields.map((f) => Object.freeze({ ...f, type: type(f.type.syntax, f.type) })),
-          )),
-      },
-      members: {
-        enumerable: true,
-        get: () => (members ??= Object.freeze(raw.members.map((m) => type(m.syntax, m)))),
-      },
-    });
-    types.set(view, syntax);
-    cache.set(syntax, view);
-    return Object.freeze(view);
-  }
-  function getTypeArg<T = unknown>(name: string): Type<T> {
-    const args = options.typeArgs;
-    let raw: unknown;
-    if (args) {
-      if (typeof (args as ReadonlyMap<string, unknown>).get === "function") {
-        raw = (args as ReadonlyMap<string, unknown>).get(name);
-      } else if (Object.hasOwn(args, name)) {
-        raw = (args as Readonly<Record<string, unknown>>)[name];
-      }
-    }
-    if (!object(raw)) {
-      throw new Error(`Unknown reflected type argument: ${name}`);
-    }
-    if (types.has(raw)) {
-      return raw as Type<T>;
-    }
-    const r = raw as ReflectedType;
-    return type<T>(r.syntax, r);
-  }
   function quote(
     kind: "expr",
     chunks: readonly string[],
@@ -210,6 +173,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       chunks.length !== holes.length + 1 ||
       (categories && categories.length !== holes.length) ||
       (meta.chunks && meta.chunks.length !== chunks.length) ||
+      (meta.leadingTerminators && meta.leadingTerminators.length !== holes.length) ||
       (meta.visible && meta.visible.length !== holes.length)
     ) {
       throw new Error(
@@ -266,7 +230,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         parts.push("(");
       }
       for (const p of tree.parts) {
-        if (typeof p === "string" || "global" in p) {
+        if (typeof p === "string" || !("bind" in p)) {
           parts.push(p);
         } else {
           atom(fresh.get(p.bind) ?? p.bind, p.decl);
@@ -282,7 +246,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       for (const edit of edits[i]) {
         parts.push(s.slice(pos, edit.start));
         if (edit.role === "global") {
-          parts.push({ global: edit.name });
+          parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
           const b = own.get(edit.id) ?? parents.get(edit.id);
           if (!b) {
@@ -328,6 +292,14 @@ export function createRuntime(options: RuntimeOptions = {}) {
           }
           break;
         case "stmt": {
+          if (meta.leadingTerminators?.[i]) {
+            parts.push("\n;\n");
+          }
+          if (tt?.kind === "expr") {
+            append(tt, visible);
+            parts.push("\n;\n");
+            break;
+          }
           const sequence = Array.isArray(value) ? value : [value];
           for (const v of sequence) {
             const t = object(v) ? trees.get(v) : undefined;
@@ -338,33 +310,36 @@ export function createRuntime(options: RuntimeOptions = {}) {
             }
             parts.push("\n");
             append(t, visible);
-            parts.push("\n;");
+            parts.push("\n");
           }
           break;
         }
         case "ident":
           if (!ident) {
             throw new Error(
-              "An identifier splice expects Reflect.identifier() or Reflect.freshIdentifier()",
+              "An identifier splice expects a token from freshIdentifier() in mprog.ts/meta",
             );
           }
           atom(ident, true);
           break;
         case "type": {
-          const source = object(value) ? types.get(value) : undefined;
-          if (!source) {
+          if (!isTypeWitness(value)) {
             throw new Error("A type splice expects a reflected type token");
           }
-          parts.push("(", source, ")");
+          void value.syntax; // Check the frame now and again if the quote survives to rendering.
+          parts.push("(", { type: value }, ")");
           break;
         }
         default:
           throw new Error(`Unsupported splice category: ${category}`);
       }
     }
+    if (kind === "stmt" && (meta.trailingTerminator ?? chunks.some((s) => s.trim()))) {
+      parts.push("\n;");
+    }
     return storeTree({ kind, parts, bound, free: new Set([...refs].filter((b) => !bound.has(b))) });
   }
-  function render(value: unknown, reservedNames?: Iterable<string>): string {
+  function renderAnnotated(value: unknown, reservedNames?: Iterable<string>): RenderedExpression {
     const tree = object(value) ? trees.get(value) : undefined;
     if (!tree) {
       throw new Error("Macro result is not an authentic quote");
@@ -374,14 +349,20 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     const used = new Set([...reserved, ...(reservedNames ?? [])]);
     for (const p of tree.parts) {
-      if (typeof p === "string") {
+      if (typeof p === "string" || "capture" in p || "type" in p) {
         // Over-reserving identifiers from strings/comments is safe and keeps
         // emission independent of the parser. Exact caller names also supplied.
-        for (const m of p.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
+        let source: string;
+        if (typeof p === "string") {
+          source = p;
+        } else {
+          source = "type" in p ? p.type.syntax : p.capture.text;
+        }
+        for (const m of source.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
           used.add(m[0]);
         }
       } else if ("global" in p) {
-        if (shadowed.has(p.global)) {
+        if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
         }
         used.add(p.global);
@@ -404,21 +385,36 @@ export function createRuntime(options: RuntimeOptions = {}) {
       names.set(b, name);
       return name;
     }
-    const source = tree.parts
-      .map((piece) => {
-        if (typeof piece === "string") {
-          return piece;
-        }
-        return "global" in piece ? piece.global : nameFor(piece.bind);
-      })
-      .join("");
-    return tree.kind === "expr" ? `(${source})` : source;
+    const occurrences: CaptureOccurrence[] = [];
+    let text = tree.kind === "expr" ? "(" : "";
+    for (const piece of tree.parts) {
+      if (typeof piece === "string") {
+        text += piece;
+      } else if ("capture" in piece) {
+        const start = text.length;
+        text += piece.capture.text;
+        occurrences.push({ start, end: text.length, capture: piece.capture });
+      } else if ("type" in piece) {
+        text += piece.type.syntax;
+      } else {
+        text += "global" in piece ? piece.global : nameFor(piece.bind);
+      }
+    }
+    if (tree.kind === "expr") {
+      text += ")";
+    }
+    return { text, occurrences };
+  }
+  function render(value: unknown, reservedNames?: Iterable<string>): string {
+    return renderAnnotated(value, reservedNames).text;
   }
   return {
     quote,
     render,
-    type,
-    getTypeArg,
+    renderAnnotated,
+    type: reflection.type,
+    getTypeArg: reflection.getTypeArg,
+    close: reflection.close,
     identifier: (name: string) => identifier(name, false),
     freshIdentifier: (hint = "tmp") => identifier(hint, true),
     emptyStatements: () => quote("stmt", [""], []),

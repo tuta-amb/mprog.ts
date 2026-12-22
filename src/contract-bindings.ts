@@ -55,7 +55,7 @@ function rootName(name: ts.EntityName): ts.Identifier {
 }
 /** In A.B.C the prefixes name scopes, not the types of A and B. In typeof
  * A.B.C (or a computed key) the native context instead requires a value. */
-function meaningOfUse(name: ts.Identifier): SymbolFlags {
+export function meaningOfUse(name: ts.Identifier): SymbolFlags {
   const owner = name.parent;
   if (
     (ts.isTypeAliasDeclaration(owner) || ts.isInterfaceDeclaration(owner)) &&

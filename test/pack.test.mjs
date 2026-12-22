@@ -143,6 +143,10 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
       'import type { Quote } from "mprog.ts/meta";',
       'import { double } from "./double.tmacro" with { type: "macro" };',
       "declare const run: typeof compileProject;",
+      "// @ts-expect-error Internal builder adapters are not a package API.",
+      'import type { PreparedMacroModule } from "mprog.ts";',
+      "// @ts-expect-error Public callers cannot replace checked builders with raw code.",
+      "run({ entry: 'main.ts', files: {}, prepareModule: () => { throw Error(); } });",
       "// @ts-expect-error The mapped signature accepts number, not string.",
       "double('not a number');",
       "// @ts-expect-error The mapped result is number, not any or string.",
@@ -157,7 +161,9 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     JSON.stringify({
       compilerOptions: {
         strict: true,
-        target: "es2023",
+        target: "es2022",
+        lib: ["ES2022"],
+        skipLibCheck: false,
         module: "nodenext",
         noEmit: true,
         types: [],
@@ -187,11 +193,17 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
       [
         "--input-type=module",
         "-e",
-        'import {compileProject} from "mprog.ts"; console.log(typeof compileProject)',
+        [
+          'import {compileProject} from "mprog.ts";',
+          'const plan = {entry:"main.ts",files:{"main.ts":"export const n = 1;"}};',
+          'Object.defineProperty(plan, "prepareModule", {get(){throw Error("leaked internal hook");}});',
+          "const {js} = await compileProject(plan);",
+          'console.log(Object.keys(js).join(","));',
+        ].join("\n"),
       ],
       consumer,
     ).trim(),
-    "function",
+    "main.js",
   );
 });
 

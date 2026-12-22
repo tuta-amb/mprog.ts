@@ -40,7 +40,7 @@ function wrapper(n: ast.Expression): ast.Expression | undefined {
 }
 
 /** Source order proves completion only after proving the execution region.
- * A hoisted function/class body, a namespace or another switch clause is not that region. */
+ * A deferred body, namespace or another switch clause is not that region. */
 function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): boolean {
   const list = decl.parent;
   if (
@@ -64,12 +64,27 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
   ) {
     return false;
   }
-  for (let n: ast.Node | undefined = use; n; n = n.parent) {
+  let child: ast.Node | undefined;
+  for (let n: ast.Node | undefined = use; n; child = n, n = n.parent) {
+    // Computed keys and heritage expressions run during object/class
+    // construction. Method parameters/bodies and instance-field initializers
+    // are deferred; crossing those edges cannot prove an application's const.
+    const immediateName =
+      child !== undefined &&
+      ast.isComputedPropertyName(child) &&
+      (ast.isMethodDeclaration(n) ||
+        ast.isGetAccessorDeclaration(n) ||
+        ast.isSetAccessorDeclaration(n)) &&
+      n.name === child;
+    const instanceInitializer =
+      ast.isPropertyDeclaration(n) &&
+      n.initializer === child &&
+      !n.getModifiers()?.some((m) => m.kind === ast.SyntaxKind.StaticKeyword);
     if (
       ast.isSourceFile(n) ||
       ast.isModuleBlock(n) ||
-      ast.isFunctionLike(n) ||
-      ast.isClassLikeDeclaration(n)
+      (ast.isFunctionLike(n) && !immediateName) ||
+      instanceInitializer
     ) {
       return false;
     }

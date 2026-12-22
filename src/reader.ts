@@ -24,12 +24,17 @@ export interface QuoteRegion extends Delimited {
   tag: "quote";
   kind: "expr" | "stmt";
   holes: HoleRegion[];
+  /** Terminate a trailing ASI statement before inserting this list elsewhere. */
+  trailingTerminator?: boolean;
   /** One optional terminator, never part of an expression handed to TS. */
   inertSemicolon?: number;
 }
 export interface HoleRegion extends Delimited {
   tag: "hole";
   category: Slot;
+  /** Native statement neighbors, meaningful only in a statement-list slot. */
+  leadingTerminator?: boolean;
+  statementSemicolon?: number;
   /** A bare generated call would itself become the operand of `new`. */
   groupCall?: boolean;
 }
@@ -49,6 +54,7 @@ interface Frame {
   diagnostics: ProjectionDiagnostic[];
   complete: boolean;
   parsed: boolean;
+  trailingTerminator?: boolean;
   inertSemicolon?: number;
 }
 const K = ast.SyntaxKind;
@@ -105,23 +111,28 @@ interface Observed {
   slash: Map<number, boolean>;
   ordinary: Set<number>;
 }
+/** The parser, not a newline or preceding token, decides whether a hole is
+ * an independent statement-list element. Single-statement bodies aren't lists. */
+function statementList(stmt: ast.Statement) {
+  const p = stmt.parent;
+  if (
+    ast.isBlock(p) ||
+    ast.isModuleBlock(p) ||
+    ast.isSourceFile(p) ||
+    ast.isCaseClause(p) ||
+    ast.isDefaultClause(p)
+  ) {
+    return p.statements;
+  }
+}
+
 function slotFor(n: ast.Identifier): Slot | undefined {
   const p = n.parent;
   if (ast.isTypeReferenceNode(p) && p.typeName === n && !p.typeArguments?.length) {
     return "type";
   }
-  if (ast.isExpressionStatement(p)) {
-    const list = p.parent;
-    if (
-      (ast.isBlock(list) ||
-        ast.isModuleBlock(list) ||
-        ast.isSourceFile(list) ||
-        ast.isCaseClause(list) ||
-        ast.isDefaultClause(list)) &&
-      list.statements.includes(p)
-    ) {
-      return "stmt";
-    }
+  if (ast.isExpressionStatement(p) && statementList(p)?.includes(p)) {
+    return "stmt";
   }
   if ("name" in p && p.name === n) {
     if (
@@ -261,7 +272,8 @@ function certify(
   }
   const parsed = diagnostics.length === 0;
   const markerAt = (r: Region) => (r.tag === "quote" ? r.start : r.start + 1);
-  const pending = new Map(children.map((r) => [markerAt(r), r]));
+  const regions = new Map(children.map((r) => [markerAt(r), r]));
+  const pending = new Map(regions);
   each(sf, (n) => {
     if (!ast.isIdentifier(n)) {
       return;
@@ -295,6 +307,25 @@ function certify(
         });
       } else {
         r.category = category;
+        if (category === "stmt" && ast.isExpressionStatement(n.parent)) {
+          const stmt = n.parent;
+          const list = statementList(stmt);
+          if (list) {
+            const prev = list[list.indexOf(stmt) - 1];
+            // The previous inserted list terminates its own last statement.
+            const previousRegion =
+              prev && ast.isExpressionStatement(prev)
+                ? regions.get(origin + prev.expression.getStart())
+                : undefined;
+            const priorHole = previousRegion?.tag === "hole" && previousRegion.category === "stmt";
+            r.leadingTerminator =
+              !!prev && !priorHole && prev.getLastToken()?.kind !== K.SemicolonToken;
+            const last = stmt.getLastToken();
+            if (last?.kind === K.SemicolonToken) {
+              r.statementSemicolon = origin + last.getStart();
+            }
+          }
+        }
       }
     }
     pending.delete(markerAt(r));
@@ -369,6 +400,7 @@ export function readMacro(source: string) {
           tag: "quote",
           kind,
           inertSemicolon: f.inertSemicolon,
+          trailingTerminator: f.trailingTerminator,
           holes: f.children.filter((r): r is HoleRegion => r.tag === "hole"),
         }
       : { ...base, tag: "hole", category: "expr" };
@@ -542,6 +574,11 @@ export function readMacro(source: string) {
       bodyEnd,
       end,
       inertSemicolon,
+      trailingTerminator:
+        goal === "stmt" &&
+        lastKind !== K.SemicolonToken &&
+        lastKind !== K.EndOfFile &&
+        !children.some((r) => r.start === lastStart && r.tag === "hole" && r.category === "stmt"),
       diagnostics,
       parsed,
       complete: closed && !own.length && !nested.length,

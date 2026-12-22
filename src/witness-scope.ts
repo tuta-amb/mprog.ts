@@ -1,7 +1,8 @@
 /** A type/name hole cannot contain an arbitrary value expression in native TS
  * grammar. Its check-only witness is moved, but its lexical context is not. */
 import * as ts from "typescript/ast";
-import { type Checker, SymbolFlags, type Symbol as TSSymbol, type Type } from "typescript/sync";
+import { type Checker, SymbolFlags, type Symbol as TSSymbol } from "typescript/sync";
+import { lexicalPrivateMember } from "./lexical-owner.ts";
 import type { SourceMap } from "./staging.ts";
 
 export interface RelocatedWitness {
@@ -66,35 +67,14 @@ export function witnessScopes(
     }
     return projected;
   }
-  function lexicalPrivateMember(name: string, context: ts.Node): TSSymbol | undefined {
-    // Private names are lexical even on receivers of type 'any', where TS's
-    // ordinary property lookup has no symbol. Ask the checker for the brand
-    // actually visible here on each enclosing class's instance/static side.
-    for (let p: ts.Node | undefined = context; p; p = p.parent) {
-      if (!ts.isClassLikeDeclaration(p)) {
-        continue;
-      }
-      const cls = checker.getSymbolOfDeclaration(p);
-      if (!cls) {
-        continue;
-      }
-      const lookup = (type: Type) =>
-        checker.getPrivateIdentifierPropertyOfType(type, name, context);
-      const member =
-        lookup(checker.getDeclaredTypeOfSymbol(cls)) ?? lookup(checker.getTypeOfSymbol(cls));
-      if (member) {
-        return member;
-      }
-    }
-  }
   function privateBrand(n: ts.PrivateIdentifier, start: number, projected: TSSymbol | undefined) {
-    const original = projected ?? lexicalPrivateMember(n.text, n);
+    const original = projected ?? lexicalPrivateMember(checker, n.text, n);
     if (!sites.length) {
       return original;
     }
     const declaration = original?.declarations[0]?.resolve();
     for (const site of relevant(start, declaration)) {
-      const member = lexicalPrivateMember(n.text, site.context);
+      const member = lexicalPrivateMember(checker, n.text, site.context);
       if (member) {
         return member;
       }

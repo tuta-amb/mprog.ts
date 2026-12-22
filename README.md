@@ -37,7 +37,30 @@ npm run build
 node dist/cli.js expand examples/validator/main.ts
 ```
 
-`expand` prints TypeScript. `check` validates without writing application output; `build` emits JavaScript. **All three driver commands execute trusted macro code.** Do not run them on untrusted projects. The separate TypeScript content mapper reads and projects source without invoking macro bodies. The installed native mapper test explicitly opts in to running the mapper package; that permission is not a blanket trust recommendation.
+`expand` prints TypeScript. Macro code currently shares its stdout: keep builders quiet or send logs to stderr before redirecting the output to a file. `check` validates without writing application output; `build` emits JavaScript. **All three driver commands execute trusted macro code.** Do not run them on untrusted projects. The separate TypeScript content mapper reads and projects source without invoking macro bodies. The installed native mapper test explicitly opts in to running the mapper package; that permission is not a blanket trust recommendation.
+
+## Choose what runs when
+
+A plain macro parameter, like `n: number` above, asks for constant data. The driver
+won’t run an application function to obtain it. A `Quote<T>` parameter asks for the
+caller’s typed, unevaluated expression instead:
+
+```ts
+export function twice(x: Quote<number>): Quote<number> {
+  return quote { ~{x} + ~{x} };
+}
+```
+
+Calling `twice(next())` runs `next` **twice in the application**, never during
+the build. To evaluate it once, bind it once in the generated code:
+`quote { ((v: number) => v + v)(~{x}) }`. The [executable demand
+examples](https://github.com/tuta-amb/mprog.ts/blob/main/test/conformance/demand.test.ts) also cover dropping an operand and
+forcing a nested macro for constant data.
+
+Independent files expand in project-relative path order (UTF-16 code units),
+then in source order within each file. TypeScript suppression comments still
+apply to ordinary application code; they cannot disable the macro boundary’s
+argument and result checks.
 
 ## Development
 
