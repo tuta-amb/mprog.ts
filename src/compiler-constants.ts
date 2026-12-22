@@ -64,11 +64,22 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
   ) {
     return false;
   }
-  for (let n: ast.Node | undefined = use; n; n = n.parent) {
+  let child: ast.Node | undefined;
+  for (let n: ast.Node | undefined = use; n; child = n, n = n.parent) {
+    // The key of an object method/accessor is evaluated while the literal is
+    // built. Its parameters and body execute later; only cross the name edge.
+    const immediateName =
+      child !== undefined &&
+      ast.isComputedPropertyName(child) &&
+      ast.isObjectLiteralExpression(n.parent) &&
+      (ast.isMethodDeclaration(n) ||
+        ast.isGetAccessorDeclaration(n) ||
+        ast.isSetAccessorDeclaration(n)) &&
+      n.name === child;
     if (
       ast.isSourceFile(n) ||
       ast.isModuleBlock(n) ||
-      ast.isFunctionLike(n) ||
+      (ast.isFunctionLike(n) && !immediateName) ||
       ast.isClassLikeDeclaration(n)
     ) {
       return false;
