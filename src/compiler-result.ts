@@ -1,0 +1,167 @@
+import * as ast from "typescript/ast";
+import {
+  type Checker,
+  ObjectFlags,
+  type Signature,
+  SignatureKind,
+  type Type,
+} from "typescript/sync";
+
+/**
+ * Native assignability decides compatibility. These extra checks are solely
+ * about declaration identity: even two mutually assignable interfaces with
+ * the same spelling may belong to different modules. Named types must come
+ * back as themselves. For rebuilt anonymous records and callables, follow the
+ * checker's own member/signature types to their bound leaves. Opaque or
+ * unbounded reconstructions must use a nameable type, never a guessed clone.
+ */
+export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Type, site: ast.Node) {
+  let remaining = 256;
+  function list(left: readonly Type[], right: readonly Type[]): boolean {
+    return left.length === right.length && left.every((t, i) => same(t, right[i]));
+  }
+  function optional(left: Type | undefined, right: Type | undefined): boolean {
+    return left && right ? same(left, right) : left === right;
+  }
+  function parameters(sig: Signature): Type[] {
+    return [sig.getThisParameter(), ...sig.getParameters()].flatMap((s) =>
+      s ? [checker.getTypeOfSymbolAtLocation(s, site)] : [],
+    );
+  }
+  function signature(a: Signature, b: Signature): boolean {
+    const ta = checker.getTypePredicateOfSignature(a);
+    const tb = checker.getTypePredicateOfSignature(b);
+    return (
+      !a.getTypeParameters().length &&
+      !b.getTypeParameters().length &&
+      ta?.kind === tb?.kind &&
+      ta?.parameterIndex === tb?.parameterIndex &&
+      optional(ta?.type, tb?.type) &&
+      list(parameters(a), parameters(b)) &&
+      same(checker.getReturnTypeOfSignature(a), checker.getReturnTypeOfSignature(b))
+    );
+  }
+  function anonymous(type: Type) {
+    if (!type.isObjectType() || !(type.objectFlags & ObjectFlags.Anonymous)) {
+      return false;
+    }
+    const declarations = type.getSymbol()?.declarations;
+    return (
+      declarations?.length &&
+      declarations.every(
+        (d) =>
+          d.kind === ast.SyntaxKind.TypeLiteral ||
+          d.kind === ast.SyntaxKind.FunctionType ||
+          d.kind === ast.SyntaxKind.ConstructorType ||
+          d.kind === ast.SyntaxKind.ObjectLiteralExpression,
+      )
+    );
+  }
+  function same(a: Type, b: Type): boolean {
+    if (a.isErrorType() || b.isErrorType()) {
+      return false;
+    }
+    if (a.id === b.id) {
+      return true;
+    }
+    if (
+      --remaining < 0 ||
+      a.flags !== b.flags ||
+      !checker.isTypeAssignableTo(a, b) ||
+      !checker.isTypeAssignableTo(b, a)
+    ) {
+      return false;
+    }
+    const leftAlias = a.getAliasSymbol();
+    const rightAlias = b.getAliasSymbol();
+    if (leftAlias || rightAlias) {
+      return (
+        !!leftAlias &&
+        leftAlias.id === rightAlias?.id &&
+        list(a.getAliasTypeArguments(), b.getAliasTypeArguments())
+      );
+    }
+    if (a.isTypeReference() && b.isTypeReference()) {
+      return (
+        a.getTarget().id === b.getTarget().id &&
+        list(checker.getTypeArguments(a), checker.getTypeArguments(b))
+      );
+    }
+    if (
+      (a.isUnionType() && b.isUnionType()) ||
+      (a.isIntersectionType() && b.isIntersectionType())
+    ) {
+      return list(a.getTypes(), b.getTypes());
+    }
+    if (!anonymous(a) || !anonymous(b)) {
+      return false;
+    }
+    const members = checker.getPropertiesOfType(a);
+    if (
+      members.length !== checker.getPropertiesOfType(b).length ||
+      !members.every((s) => {
+        const l = checker.getTypeOfPropertyOfType(a, s.name);
+        const r = checker.getTypeOfPropertyOfType(b, s.name);
+        return !!l && !!r && same(l, r);
+      })
+    ) {
+      return false;
+    }
+    const indexes = checker.getIndexInfosOfType(a);
+    const other = checker.getIndexInfosOfType(b);
+    if (
+      indexes.length !== other.length ||
+      !indexes.every(
+        (info, i) =>
+          same(info.keyType, other[i].keyType) && same(info.valueType, other[i].valueType),
+      )
+    ) {
+      return false;
+    }
+    return [SignatureKind.Call, SignatureKind.Construct].every((kind) => {
+      const left = checker.getSignaturesOfType(a, kind);
+      const right = checker.getSignaturesOfType(b, kind);
+      return left.length === right.length && left.every((s, i) => signature(s, right[i]));
+    });
+  }
+  return same(wanted, printed);
+}
+
+/** Inferred method types in particular need their native declaration (and its
+ * receiver/variance), not a newly printed function type. A value query on a
+ * real qualified name is erased; it never evaluates a property or argument. */
+export function callerTypeSource(
+  checker: Checker,
+  result: Type,
+  call: ast.CallExpression,
+): { text: string; node: ast.TypeNode | ast.Expression; query: boolean } | undefined {
+  for (const arg of call.typeArguments ?? []) {
+    if (checker.getTypeFromTypeNode(arg).id === result.id) {
+      return { text: arg.getText(), node: arg, query: false };
+    }
+  }
+  function entity(n: ast.Expression): string | undefined {
+    if (ast.isIdentifier(n)) {
+      return n.getText();
+    }
+    if (n.kind === ast.SyntaxKind.ThisKeyword) {
+      return "this";
+    }
+    if (ast.isPropertyAccessExpression(n) && !n.questionDotToken && ast.isIdentifier(n.name)) {
+      const base = entity(n.expression);
+      return base && `${base}.${n.name.getText()}`;
+    }
+  }
+  if (result.isObjectType() || result.isUniqueESSymbolType()) {
+    for (const arg of call.arguments) {
+      const path = entity(arg);
+      if (path && checker.getTypeAtLocation(arg).id === result.id) {
+        return { text: `typeof ${path}`, node: arg, query: true };
+      }
+    }
+  }
+}
+
+export function callerTypeSpelling(checker: Checker, result: Type, call: ast.CallExpression) {
+  return callerTypeSource(checker, result, call)?.text;
+}

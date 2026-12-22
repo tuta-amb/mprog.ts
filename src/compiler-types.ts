@@ -24,12 +24,14 @@ export type ReflectedKind =
   | "function"
   | "other";
 export interface ReflectedField {
-  readonly name: string;
+  readonly name: string | undefined;
   readonly kind: ReflectedKind;
   readonly type: ReflectedType;
   readonly optional: boolean;
 }
 export interface ReflectedType {
+  /** Private native evidence, demanded only for a surviving type hole. */
+  readonly reify?: () => import("./type-recipe.ts").TypeRecipe | undefined;
   readonly name: string;
   readonly syntax: string;
   readonly finiteRecord: boolean;

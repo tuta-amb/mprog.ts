@@ -75,8 +75,10 @@ test("reflect type tokens retain lazy recursive metadata but reject forged type 
   assert.equal(reads, 0);
   assert.equal(typ.name, "Tree");
   assert.equal(typ.fields[0].type, typ);
-  const src = rt.render(rt.quote("expr", ["(x: ", ") => x"], [() => typ.fields[0].type], ["type"]));
-  assert.match(src, /x: \(?Tree\)?/);
+  const q = rt.quote("expr", ["(x: ", ") => x"], [() => typ.fields[0].type], ["type"]);
+  // Synthetic metadata can be inspected, but its display string is not bound
+  // native evidence and must not be emitted by the fragment renderer.
+  assert.throws(() => rt.render(q), /cannot reify/u);
   assert.throws(() => rt.quote("expr", ["", ""], [() => tree], ["type"]), /type splice/);
 });
 test("identifiers are validated, preserve identity, avoid collisions, and cannot escape", () => {
@@ -204,4 +206,90 @@ test("primitive expression nodes remain valid property-access receivers", () => 
   const rt = createRuntime();
   assert.equal(expression(rt.render(rt.quote("expr", ["", ".toFixed(1)"], [() => 3]))), "3.0");
   assert.equal(expression(rt.render(rt.quote("expr", ["", ".length"], [() => "abc"]))), 3);
+});
+
+test("reflecting a field's type or optionality need not ask for its name or type syntax", () => {
+  const rt = createRuntime();
+  const requested: string[] = [];
+  const number = {
+    kind: "number",
+    name: "number",
+    fields: [],
+    members: [],
+    get syntax() {
+      requested.push("type syntax");
+      return "number";
+    },
+  };
+  const field = {
+    get name() {
+      requested.push("field name");
+      return "value";
+    },
+    kind: "number",
+    type: number,
+    optional: false,
+  };
+  const row = rt.type("Row", {
+    kind: "object",
+    name: "Row",
+    get syntax() {
+      requested.push("root type syntax");
+      return "Row";
+    },
+    fields: [field],
+    members: [],
+  });
+  try {
+    assert.equal(row.fields.length, 1);
+    assert.equal(row.fields[0].optional, false);
+    assert.equal(row.fields[0].type.kind, "number");
+    assert.deepEqual(requested, []);
+    assert.equal(row.fields[0].name, "value");
+    assert.deepEqual(requested, ["field name"]);
+  } finally {
+    rt.close();
+  }
+});
+
+test("a forwarded type receives a child lease, including independently held field descriptors", () => {
+  const raw = {
+    kind: "object",
+    name: "Row",
+    syntax: "Row",
+    members: [],
+    fields: [
+      {
+        name: "score",
+        kind: "number",
+        optional: false,
+        type: {
+          kind: "number",
+          name: "number",
+          syntax: "number",
+          fields: [],
+          members: [],
+        },
+      },
+    ],
+  };
+  const outer = createRuntime({ typeArgs: { T: raw } });
+  const parent = outer.getTypeArg("T");
+  const inner = createRuntime({ typeArgs: { U: parent } });
+  const child = inner.getTypeArg("U");
+  const field = child.fields[0];
+  const leaf = field.type;
+  assert.notEqual(child, parent);
+  assert.equal(field.name, "score");
+  inner.close();
+  assert.throws(() => child.kind, /expired/iu);
+  for (const member of ["name", "kind", "optional", "type"] as const) {
+    assert.throws(() => field[member], /expired/iu);
+  }
+  assert.throws(() => leaf.kind, /expired/iu);
+  assert.equal(parent.fields[0].type.kind, "number");
+  const late = createRuntime({ typeArgs: { T: child } });
+  assert.throws(() => late.getTypeArg("T"), /expired/iu);
+  late.close();
+  outer.close();
 });

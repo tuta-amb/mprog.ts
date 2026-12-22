@@ -36,6 +36,9 @@ export function makeValidatorArr<T extends object>(
       }
 
       for (let i = 0; i < input.length; i++) {
+        if (!Object.hasOwn(input, i)) {
+          throw new TypeError("missing element at index " + i);
+        }
         const row: unknown = input[i];
         if (row === null || typeof row !== "object") {
           throw new TypeError("expected object at index " + i);
