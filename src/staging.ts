@@ -228,7 +228,7 @@ export function analyzeStaging(
   const edits: Rewrite[] = [];
   const annotations: Annotation[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
-  const scopes = new Map<string, Range>();
+  const scopes = new Map<string, Range & { pinned?: string }>();
   const canonicalModule = c.getSymbolOfSourceFile(metaFile.fileName);
   if (!canonicalModule) {
     throw new Error(`TypeScript did not resolve the metadata module: ${metaFile.fileName}`);
@@ -485,17 +485,21 @@ export function analyzeStaging(
           } else {
             role = shorthand ? "shorthand" : "ref";
           }
-          const fixedKey = declaration && ast.isParameterPropertyDeclaration(decl, decl.parent);
+          const pinned = ast.isParameterPropertyDeclaration(decl, decl.parent);
           annotations.push({
             start: mapped.start,
             end: originalEnd,
             name: n.text,
             id,
             role,
-            fixedKey: fixedKey || undefined,
+            fixedKey: (declaration && pinned) || undefined,
           });
           const scope = bindingScope(decl);
-          scopes.set(id, { start: scope.getStart(), end: scope.end });
+          scopes.set(id, {
+            start: scope.getStart(),
+            end: scope.end,
+            pinned: pinned ? n.text : undefined,
+          });
         }
       }
       // undefined and globalThis have native symbols but may have no declaration.
@@ -564,6 +568,11 @@ export function analyzeStaging(
     n.forEachChild(walk);
   }
   walk(file);
+  // Only native parameter properties have an unrenameable lexical spelling.
+  // Two nested constructors can pin the same key; the outer parameter is no
+  // longer representable by name within the inner one. Ordinary declarations
+  // stay available through alpha-renaming, regardless of spelling.
+  const ordered = [...scopes].sort(([, a], [, b]) => b.start - a.start || a.end - b.end);
   const ownership = owners.finish();
   return {
     edits,
@@ -577,10 +586,23 @@ export function analyzeStaging(
             .map((a) => ({ ...a, start: a.start - chunk.start, end: a.end - chunk.start })),
         ),
         visible: holes.map((hole) => {
-          const pos = map.closestGenerated(hole.start);
-          return [...scopes.entries()]
-            .filter(([, scope]) => scope.start <= pos && pos <= scope.end)
-            .map(([id]) => id);
+          const pos = projection.holeSites.get(hole.start) ?? map.closestGenerated(hole.start);
+          const pinned = new Set<string>();
+          const visible: string[] = [];
+          for (const [id, scope] of ordered) {
+            if (
+              pos < scope.start ||
+              pos >= scope.end ||
+              (scope.pinned && pinned.has(scope.pinned))
+            ) {
+              continue;
+            }
+            if (scope.pinned) {
+              pinned.add(scope.pinned);
+            }
+            visible.push(id);
+          }
+          return visible;
         }),
       };
     },

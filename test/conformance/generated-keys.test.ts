@@ -90,3 +90,55 @@ test("a fixed parameter-property key must not capture a caller operand", (t) => 
   assert.equal(built.status, 1, built.stderr);
   assert.match(built.stderr, /binding 'x'|capture.*x/i);
 });
+
+const nestedProperties = (inner: string, field: string) => `${meta}
+  export function make():Quote<unknown> {
+    let saved:Quote<number> | undefined;
+    function keep(syntax:Quote<number>) {saved=syntax; return syntax;}
+    function reuse() {if (!saved) throw Error("missing"); return saved;}
+    return quote { new (class {
+      outer:number; result:number[];
+      constructor(public x:number) {
+        this.outer=~{keep(quote{x})};
+        const inner=new (class {
+          local:number; moved:number;
+          constructor(${inner} x:number){
+            this.local=x;
+            this.moved=${field};
+          }
+          read(){return x;}
+        })(22);
+        this.result=[inner.local,inner.moved,inner.read()];
+      }
+    })(11) };
+  }`;
+
+test("an open parameter-property binding cannot silently move beneath another pinned name", (t) => {
+  const source = nestedProperties("public", "~{reuse()}");
+  const app = buildFixture(t, {
+    "main.ts": `${imported} console.log(make());`,
+    "m.tmacro": source,
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stderr);
+  const line = source.split("\n").findIndex((s) => s.includes("~{reuse()}"));
+  assert.match(built.stderr, new RegExp(`m\\.tmacro:${line + 1}:\\d+:`, "u"));
+  assert.match(built.stderr, /parameter property 'x'.*(shadow|capture|binding)/iu);
+});
+
+for (const [label, inner, field, value] of [
+  ["an ordinary renameable parameter shadow", "", "~{reuse()}", 11],
+  ["the nearest pinned parameter's own spelling", "public", "~{quote{x}}", 22],
+] as const) {
+  test(`parameter-property capture preserves ${label}`, (t) => {
+    const app = buildFixture(t, {
+      "main.ts": `${imported} console.log(JSON.stringify(make()));`,
+      "m.tmacro": nestedProperties(inner, field),
+    });
+    const built = app.build();
+    assert.equal(built.status, 0, built.stderr);
+    const ran = app.app();
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.deepEqual(JSON.parse(ran.stdout), { x: 11, outer: 11, result: [22, value, 11] });
+  });
+}

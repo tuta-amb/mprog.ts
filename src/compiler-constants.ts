@@ -12,16 +12,17 @@ const numeric = (v: Constant): v is number | bigint =>
 export class ConstantAdmissionError extends Error {
   readonly node: ast.Node;
   readonly reason: string;
-  constructor(node: ast.Node, reason: string, cause?: ConstantAdmissionError) {
-    super(
-      reason +
-        ": " +
-        node.getText().slice(0, 160) +
-        ". Use a Quote<T> parameter for runtime syntax.",
-      cause ? { cause } : undefined,
-    );
+  readonly hint: string;
+  constructor(
+    node: ast.Node,
+    reason: string,
+    options: { cause?: ConstantAdmissionError; hint?: string } = {},
+  ) {
+    const { cause, hint = cause?.hint ?? "Use a Quote<T> parameter for runtime syntax." } = options;
+    super(`${reason}: ${node.getText().slice(0, 160)}. ${hint}`, cause ? { cause } : undefined);
     this.node = node;
     this.reason = cause?.reason ?? reason;
+    this.hint = hint;
   }
 }
 function fail(node: ast.Node, reason = "expected a compile-time constant"): never {
@@ -124,9 +125,12 @@ export function constantValue(
       checker.getTypeAtLocation(node).isErrorType() ||
       checker.getContextualType(node)?.isErrorType()
     ) {
-      fail(
+      throw new ConstantAdmissionError(
         node,
-        "cannot certify data with a TypeScript error-recovery type; fix its type declaration",
+        "cannot certify data with a TypeScript error-recovery type",
+        {
+          hint: "Fix the type declaration before passing this value.",
+        },
       );
     }
   }
@@ -171,7 +175,7 @@ export function constantValue(
           "the binding's initializer is not an admissible compile-time constant (" +
             error.reason +
             ")",
-          error,
+          { cause: error },
         );
       }
       throw error;

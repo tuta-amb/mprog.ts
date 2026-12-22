@@ -61,6 +61,14 @@ for (const [label, use] of [
     "const a: Bad = 'str'; const n: number = a; memory(n);",
   ],
   ["an asserted operand", "memory('str' as Bad);"],
+  [
+    "a recovery-typed choice with a valid selected leaf",
+    "const a: Bad = 'str'; memory(false ? a : 42);",
+  ],
+  [
+    "a recovery-typed choice with an invalid selected leaf",
+    "const a: Bad = 'str'; memory(false ? a : 'wrong');",
+  ],
   ["a contextual field", "field({ n: 'str' } as {n:Bad});"],
   ["a contextual shorthand", "const n = 'str'; field({n} as {n:Bad});"],
   ["a contextual array element", "field({ list: ['str'] } as {list:Bad[]});"],
@@ -73,6 +81,8 @@ for (const [label, use] of [
     const result = app.build();
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stderr, /TypeScript error-recovery type/u);
+    assert.match(result.stderr, /[Ff]ix (?:its|the) type declaration/u);
+    assert.doesNotMatch(result.stderr, /Use a Quote<T>/u);
     assert.doesNotMatch(result.stdout, /module initialized|memory entered|field entered/u);
   });
 }
