@@ -279,3 +279,26 @@ test("a child cannot return a statement where a genuine expression result is req
   assert.equal(built.status, 1);
   assert.match(built.stderr, /authentic expression quote/iu);
 });
+
+test("an ordinary generic class cannot lend its erased type parameter to a builder", (t) => {
+  const field = `export function field<A>():Quote<string>{
+    console.log("visited-child");return quote{~{getTypeArg<A>().fields[0].type.kind}};
+  }`;
+  const good = project(
+    t,
+    `${field}class Reader<X>{read(){return field<{item:number}>()}}
+    export function outer():Quote<string>{return new Reader<string>().read()}`,
+    "console.log(outer());",
+  );
+  assert.equal(output(good, "visited-child"), "number");
+  const bad = project(
+    t,
+    `${field}class Reader<X>{read(){return field<{item:X}>()}}
+    export function outer():Quote<string>{const a=new Reader<number>().read(),b=new Reader<string>().read();return quote{~{a}+":"+~{b}}}`,
+    "console.log(outer());",
+  );
+  const r = bad.build();
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /ops\.tmacro:\d+:\d+: MP_INTRINSIC.*generic substitution/u);
+  assert.doesNotMatch(r.stdout, /visited-child/u);
+});

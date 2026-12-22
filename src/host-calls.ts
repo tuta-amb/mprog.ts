@@ -110,6 +110,13 @@ function explicitlyClosed(c: Checker, node: ts.TypeNode) {
         ) {
           continue;
         }
+        // A class parameter is just as erased as a helper's parameter. Only
+        // parameters declared inside this closed type (e.g. a generic call
+        // signature) are independent of an unknown enclosing instantiation.
+        if (ts.isTypeParameterDeclaration(d)) {
+          closed = false;
+          return;
+        }
         for (let p = d.parent; p && !ts.isSourceFile(p); p = p.parent) {
           if (ts.isFunctionLike(p)) {
             closed = false;
