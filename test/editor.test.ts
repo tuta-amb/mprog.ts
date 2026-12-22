@@ -420,7 +420,7 @@ test("mapped completions retain string names after filtering mixed reflected fie
     'import "./probe.mjs";',
     "export function keys<T>(): Quote<string> {",
     "  const t = getTypeArg<T>();",
-    "  if (t.finiteRecord) { const finiteKeys: string[] = t.fields.map(f => f.name); return quote { ~{finiteKeys.join(',')} }; }",
+    "  if (t.finiteRecord) { const finiteKeys: string[] = t.fields.map(f => f.name); void finiteKeys; }",
     `  const words: string[] = t.fields${filter}.map(f => f.name.toUpperCase());`,
     '  return quote { ~{words.join(",")} };',
     "}",

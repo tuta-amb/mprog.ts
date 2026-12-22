@@ -231,7 +231,10 @@ test("reflecting a field's type or optionality need not ask for its name or type
   const row = rt.type("Row", {
     kind: "object",
     name: "Row",
-    syntax: "Row",
+    get syntax() {
+      requested.push("root type syntax");
+      return "Row";
+    },
     fields: [field],
     members: [],
   });

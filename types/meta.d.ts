@@ -61,17 +61,18 @@ interface TypeMetadata<T> {
   readonly syntax: string;
   readonly kind: Kind;
   readonly value?: string | number | boolean | bigint;
+  readonly fields: readonly Field[];
   readonly members: readonly Type<unknown>[];
 }
 
 /** An invocation-scoped view of the target type. A finite named record only
  * contains data fields with string-addressable keys. Otherwise, select named
  * fields with `fields.filter(f => f.name !== undefined)`. */
-export type Type<T = unknown> = TypeMetadata<T> &
-  (
-    | { readonly finiteRecord: true; readonly fields: readonly NamedField[] }
-    | { readonly finiteRecord: false; readonly fields: readonly Field[] }
-  );
+export type Type<T = unknown> = (
+  | { readonly finiteRecord: true; readonly fields: readonly NamedField[] }
+  | { readonly finiteRecord: false }
+) &
+  TypeMetadata<T>;
 
 /** Inspect the actual type bound to this macro's type parameter. */
 export declare function getTypeArg<T>(): Type<T>;

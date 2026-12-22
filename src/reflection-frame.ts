@@ -65,7 +65,7 @@ export function createReflectionFrame(typeArgs?: TypeArguments) {
           return read().optional;
         },
         get type() {
-          return own(read().type);
+          return nested(read().type);
         },
       });
     }
@@ -92,7 +92,7 @@ export function createReflectionFrame(typeArgs?: TypeArguments) {
         enumerable: true,
         get() {
           const e = entry();
-          e.members ??= Object.freeze(e.raw.members.map((m) => own(m)));
+          e.members ??= Object.freeze(e.raw.members.map(nested));
           return e.members;
         },
       },
@@ -112,12 +112,22 @@ export function createReflectionFrame(typeArgs?: TypeArguments) {
     }
     return view as Type<T>;
   }
+  function nested(raw: ReflectedType): Type {
+    const existing = live().byRaw.get(raw);
+    if (existing?.size === 1) {
+      // A cycle can lead back to an explicitly named root. Reuse its sole
+      // authentic view without forcing the child's native display string.
+      for (const only of existing.values()) {
+        return only;
+      }
+    }
+    return own(raw);
+  }
   function type<T = unknown>(syntax: string, raw: object): Type<T> {
     if (!raw || typeof raw !== "object" || typeof syntax !== "string" || !syntax.trim()) {
       throw new Error("Expected reflected type metadata and a non-empty type syntax");
     }
-    const evidence = raw as ReflectedType;
-    return own(evidence, syntax === evidence.syntax ? undefined : syntax);
+    return own(raw as ReflectedType, syntax);
   }
   function getTypeArg<T = unknown>(name: string): Type<T> {
     const args = live().args;
