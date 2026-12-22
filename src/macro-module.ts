@@ -4,6 +4,7 @@
 
 import * as ast from "typescript/ast";
 import { API, ModuleKind } from "typescript/sync";
+import type { RenderedExpression } from "./capture-types.ts";
 import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeMacroDefinition } from "./definition.ts";
 import { firstProject } from "./native-project.ts";
@@ -109,12 +110,12 @@ export async function prepareMacroModule(filename: string, source: string) {
       },
     }),
   });
-  function invoke(
+  function invokeAnnotated(
     name: string,
     args: readonly unknown[],
     types: Readonly<Record<string, ReflectedType>>,
     site?: InvocationSite,
-  ): string {
+  ): RenderedExpression {
     if (!Object.hasOwn(contract.typeParams, name)) {
       throw new Error(`${filename}: no macro export named '${name}'`);
     }
@@ -133,7 +134,7 @@ export async function prepareMacroModule(filename: string, source: string) {
         host,
       );
       const fn = builders[name];
-      return runtime.render(fn(...args));
+      return runtime.renderAnnotated(fn(...args));
     } catch (e) {
       throw new Error(
         `${filename}: macro '${name}' failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -143,5 +144,8 @@ export async function prepareMacroModule(filename: string, source: string) {
       active = previous;
     }
   }
-  return { ...contract, invoke };
+  function invoke(...args: Parameters<typeof invokeAnnotated>): string {
+    return invokeAnnotated(...args).text;
+  }
+  return { ...contract, invoke, invokeAnnotated };
 }

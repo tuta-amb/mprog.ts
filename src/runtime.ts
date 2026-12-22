@@ -5,6 +5,7 @@
  */
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
+import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
 import type { ReflectedType } from "./compiler-types.ts";
 
 export type { Identifier, Statements, Type };
@@ -33,7 +34,8 @@ interface Binding {
   dynamic: boolean;
   fresh: boolean;
 }
-type Piece = string | { bind: Binding; decl: boolean } | { global: string };
+type Piece =
+  string | { bind: Binding; decl: boolean } | { global: string } | { capture: CapturedExpression };
 interface Tree {
   kind: QuoteKind;
   parts: Piece[];
@@ -51,6 +53,15 @@ function storeTree(tree: Tree): Quote | Statements {
   const token = opaque<Quote | Statements>();
   trees.set(token, tree);
   return token;
+}
+/** Compiler-only entry. A lookalike object returned by a builder is not a quote. */
+export function captureExpression(capture: CapturedExpression): Quote {
+  return storeTree({
+    kind: "expr",
+    parts: [{ capture }],
+    bound: new Set(),
+    free: new Set(),
+  }) as Quote;
 }
 function escaped(b: Binding): never {
   throw new Error(`Binding '${b.hint}' escaped its lexical scope`);
@@ -266,7 +277,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         parts.push("(");
       }
       for (const p of tree.parts) {
-        if (typeof p === "string" || "global" in p) {
+        if (typeof p === "string" || "global" in p || "capture" in p) {
           parts.push(p);
         } else {
           atom(fresh.get(p.bind) ?? p.bind, p.decl);
@@ -364,7 +375,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     return storeTree({ kind, parts, bound, free: new Set([...refs].filter((b) => !bound.has(b))) });
   }
-  function render(value: unknown, reservedNames?: Iterable<string>): string {
+  function renderAnnotated(value: unknown, reservedNames?: Iterable<string>): RenderedExpression {
     const tree = object(value) ? trees.get(value) : undefined;
     if (!tree) {
       throw new Error("Macro result is not an authentic quote");
@@ -374,10 +385,11 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     const used = new Set([...reserved, ...(reservedNames ?? [])]);
     for (const p of tree.parts) {
-      if (typeof p === "string") {
+      if (typeof p === "string" || "capture" in p) {
         // Over-reserving identifiers from strings/comments is safe and keeps
         // emission independent of the parser. Exact caller names also supplied.
-        for (const m of p.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
+        const source = typeof p === "string" ? p : p.capture.text;
+        for (const m of source.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
           used.add(m[0]);
         }
       } else if ("global" in p) {
@@ -404,19 +416,31 @@ export function createRuntime(options: RuntimeOptions = {}) {
       names.set(b, name);
       return name;
     }
-    const source = tree.parts
-      .map((piece) => {
-        if (typeof piece === "string") {
-          return piece;
-        }
-        return "global" in piece ? piece.global : nameFor(piece.bind);
-      })
-      .join("");
-    return tree.kind === "expr" ? `(${source})` : source;
+    const occurrences: CaptureOccurrence[] = [];
+    let text = tree.kind === "expr" ? "(" : "";
+    for (const piece of tree.parts) {
+      if (typeof piece === "string") {
+        text += piece;
+      } else if ("capture" in piece) {
+        const start = text.length;
+        text += piece.capture.text;
+        occurrences.push({ start, end: text.length, capture: piece.capture });
+      } else {
+        text += "global" in piece ? piece.global : nameFor(piece.bind);
+      }
+    }
+    if (tree.kind === "expr") {
+      text += ")";
+    }
+    return { text, occurrences };
+  }
+  function render(value: unknown, reservedNames?: Iterable<string>): string {
+    return renderAnnotated(value, reservedNames).text;
   }
   return {
     quote,
     render,
+    renderAnnotated,
     type,
     getTypeArg,
     identifier: (name: string) => identifier(name, false),
