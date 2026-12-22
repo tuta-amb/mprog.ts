@@ -3,9 +3,11 @@ import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
 import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+import { generatedOwners } from "./generated-owners.ts";
 import type { GlobalMeaning } from "./global-binding.ts";
 import { receiverOwner } from "./lexical-owner.ts";
-import { type RelocatedWitness, witnessScopes } from "./witness-scope.ts";
+import type { Projection } from "./projection.ts";
+import { witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
   sourceStart: number;
@@ -218,9 +220,11 @@ export function analyzeStaging(
   c: Checker,
   metaFile: ast.SourceFile,
   runtimeName: string,
-  relocated: readonly RelocatedWitness[],
+  projection: Projection,
+  source: string,
 ) {
-  const witness = witnessScopes(file, c, map, relocated);
+  const witness = witnessScopes(file, c, map, projection.relocated);
+  const owners = generatedOwners(filename, source, file, c, map, projection);
   const edits: Rewrite[] = [];
   const annotations: Annotation[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
@@ -322,6 +326,10 @@ export function analyzeStaging(
     const owner = nativeOwner ?? receiverOwner(n);
     const atHole = witness.receiver(mapped.start, owner);
     const actual = atHole ? receiverOwner(atHole) : owner;
+    if (mapped.stage > 0) {
+      const context = atHole ?? n;
+      owners.record(mapped.start, "value", receiverOwner(context), context);
+    }
     if ((actual ? map.fromGenerated(actual.getStart())?.stage : 0) !== mapped.stage) {
       report(
         n,
@@ -346,6 +354,9 @@ export function analyzeStaging(
     const declared = symbol?.declarations[0]?.resolve();
     const atHole = witness.receiver(mapped.start, declared);
     const owner = atHole ? receiverOwner(atHole, "type") : declared;
+    if (mapped.stage > 0) {
+      owners.record(mapped.start, "type", owner, atHole ?? n);
+    }
     const name = owner && (nameOf(owner) ?? owner.getFirstToken());
     const binding = name?.getSourceFile() === file && map.fromGenerated(name.getStart());
     if (binding && binding.stage !== mapped.stage) {
@@ -374,6 +385,9 @@ export function analyzeStaging(
   function checkPrivateBrand(n: ast.PrivateIdentifier, mapped: { start: number; stage: number }) {
     const symbol = witness.privateBrand(n, mapped.start, c.getSymbolAtLocation(n));
     const declaration = symbol?.declarations[0]?.resolve();
+    if (mapped.stage > 0) {
+      owners.record(mapped.start, n.text, declaration, n);
+    }
     const name = declaration && nameOf(declaration);
     const binding = name && name.getSourceFile() === file && map.fromGenerated(name.getStart());
     if (binding && binding.stage !== mapped.stage) {
@@ -550,11 +564,13 @@ export function analyzeStaging(
     n.forEachChild(walk);
   }
   walk(file);
+  const ownership = owners.finish();
   return {
     edits,
     diagnostics,
-    meta(_quoteStart: number, chunks: readonly Range[], holes: readonly Range[]) {
+    meta(quoteStart: number, chunks: readonly Range[], holes: readonly Range[]) {
       return {
+        owners: ownership.get(quoteStart),
         chunks: chunks.map((chunk) =>
           annotations
             .filter((a) => a.start >= chunk.start && a.end <= chunk.end)

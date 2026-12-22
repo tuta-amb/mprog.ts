@@ -6,6 +6,7 @@
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
 import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type { QuoteOwners } from "./generated-owners.ts";
 import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
 import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
 
@@ -28,6 +29,7 @@ export interface BindingEdit {
   readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
 }
 export interface QuoteMeta {
+  readonly owners?: QuoteOwners;
   readonly trailingTerminator?: boolean;
   readonly leadingTerminators?: readonly boolean[];
   readonly chunks?: readonly (readonly BindingEdit[])[];
@@ -40,6 +42,7 @@ interface Binding {
   dynamic: boolean;
   fresh: boolean;
   fixedKey?: boolean;
+  owner?: boolean;
 }
 type Piece =
   | string
@@ -188,6 +191,18 @@ export function createRuntime(options: RuntimeOptions = {}) {
     const bound = new Set<Binding>();
     const refs = new Set<Binding>();
     const parts: Piece[] = [];
+    for (const decl of meta.owners?.declarations ?? []) {
+      const stamp = { hint: decl.label, dynamic: false, fresh: false, owner: true };
+      own.set(decl.id, stamp);
+      bound.add(stamp);
+    }
+    for (const use of meta.owners?.requires ?? []) {
+      const stamp = parents.get(use.id);
+      if (!stamp) {
+        throw new Error(`Generated syntax has no enclosing owner for its ${use.label}`);
+      }
+      refs.add(stamp);
+    }
     const edits = chunks.map((s, i) => {
       const ordered = [...(meta.chunks?.[i] ?? [])].sort((a, b) => a.start - b.start);
       let last = 0;
@@ -217,12 +232,20 @@ export function createRuntime(options: RuntimeOptions = {}) {
       (decl ? bound : refs).add(b);
       parts.push({ bind: b, decl });
     };
-    function append(tree: Tree, visible: Set<Binding>) {
+    function append(tree: Tree, visible: Set<Binding>, at?: string) {
       // Free references never bind by textual coincidence. Each insertion of
       // the *same* piece of syntax gets a new copy of its local declarations.
       for (const b of tree.free) {
         if (!b.dynamic && !visible.has(b)) {
+          if (b.owner) {
+            throw new Error(`${at ? at + ": " : ""}Splice would change the owner of its ${b.hint}`);
+          }
           escaped(b);
+        }
+        if (b.owner) {
+          // Implicit references produce no identifier piece but must retain
+          // their provenance through every enclosing fragment until closed.
+          refs.add(b);
         }
       }
       const fresh = new Map<Binding, Binding>();
@@ -283,7 +306,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
         break;
       }
       const env = new Map<string, Binding>();
-      for (const id of meta.visible?.[i] ?? []) {
+      const site = meta.owners?.sites[i];
+      const visibleIds = meta.visible?.[i] ?? [];
+      for (const id of site ? [...visibleIds, ...site.visible] : visibleIds) {
         const b = own.get(id) ?? parents.get(id);
         if (b) {
           env.set(id, b);
@@ -303,7 +328,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       switch (category) {
         case "expr":
           if (tt?.kind === "expr") {
-            append(tt, visible);
+            append(tt, visible, site?.at);
           } else if (ident) {
             atom(ident, false);
           } else {
@@ -315,7 +340,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
             parts.push("\n;\n");
           }
           if (tt?.kind === "expr") {
-            append(tt, visible);
+            append(tt, visible, site?.at);
             parts.push("\n;\n");
             break;
           }
@@ -328,7 +353,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
               );
             }
             parts.push("\n");
-            append(t, visible);
+            append(t, visible, site?.at);
             parts.push("\n");
           }
           break;
