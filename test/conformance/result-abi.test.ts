@@ -188,6 +188,8 @@ function withBrandedTypes(body: string) {
           value: T extends [[unknown]] ? Expr<true> : string;
           next: Later<[T]>;
         }
+        interface Merged<T> { item: T; }
+        interface Merged<T> { hidden: Expr<string>; }
         ${body}`,
     },
   });
@@ -201,9 +203,39 @@ test("having a build-only type in scope is not the same as returning it", async 
   assert.equal(app.count, 0);
 });
 
+test("the finite clean-family proof works with the actual meta module loaded", async () => {
+  const built = await withBrandedTypes(`
+    declare const key: unique symbol;
+    interface Quote<T> { readonly [key]: T }
+    interface Nest<T> { value: T; next: Nest<readonly T[]> }
+    export const sizes = [empty<Nest<Quote<number>>>().length, empty<unknown>().length];`);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.deepEqual(app.sizes, [0, 0]);
+});
+
+test("a standard-library member can lead indirectly to an augmented capability", async () => {
+  await assert.rejects(
+    withBrandedTypes(`
+    declare global { interface ArrayIterator<T> { readonly hidden?: Hidden; } }
+    empty<number>();`),
+    /build.only|macro.only|application.only/iu,
+  );
+});
+
+test("an ordinary augmentation does not make application arrays unprovable", async () => {
+  const built = await withBrandedTypes(`
+    declare global { interface ArrayIterator<T> { readonly label?: string; } }
+    export const count = empty<number>().length;`);
+  assert.ok(built.js["main.js"]);
+});
+
 for (const [label, type] of [
   ["alias", "Hidden"],
   ["recursive substitution", "Later<number>"],
+  ["mapped properties", "Pick<Hidden, keyof Hidden>"],
+  ["a merged declaration", "Merged<number>"],
 ] as const) {
   test(`an ignored instantiated result rejects a canonical build-only brand via ${label}`, async () => {
     await assert.rejects(
@@ -229,4 +261,31 @@ test("an unrelated nominal Quote, unknown, and an ordinary recursively growing f
   const ran = app.app();
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout.trim(), "0 0 0");
+});
+
+test("all instantiated signatures are checked before even a discarded child's module runs", async () => {
+  const files = {
+    ...packageTypes,
+    "result.tmacro": `${meta}
+      throw new Error("builder module was initialized");
+      export function drop(a: Quote<unknown[]>): Quote<number> { return quote { 0 }; }
+      export function empty<T>(): Quote<T[]> { return quote { [] }; }
+      export function ignore<T>(a: Quote<T>): Quote<number> { return quote { 0 }; }`,
+  };
+  for (const expression of ["drop(empty<Hidden>())", "ignore<Hidden>(input)"]) {
+    await assert.rejects(
+      compileProject({
+        entry: "main.ts",
+        files: {
+          ...files,
+          "main.ts": `${marked("drop, empty, ignore")}
+        import type { Quote as Expr } from "mprog.ts/meta";
+        type Hidden = Expr<number>;
+        declare const input: Hidden;
+        ${expression};`,
+        },
+      }),
+      /build.only|macro.only|application.only|(?:brand|Quote|result).*(?:public|escap|application)/iu,
+    );
+  }
 });

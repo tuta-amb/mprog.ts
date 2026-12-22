@@ -25,6 +25,7 @@ import {
   resultWitnessPrefix,
   verifyBoundaries,
 } from "./compiler-proof.ts";
+import { publicTypeBoundary } from "./compiler-public-types.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
 import type {
@@ -276,6 +277,17 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     (async (file: string, text: string) =>
       (await import("./macro-module.ts")).prepareMacroModule(file, text));
   using api = new API();
+  const compilerOptions = {
+    strict: true,
+    target: ast.ScriptTarget.ES2022,
+    module: ModuleKind.ESNext,
+    moduleResolution: ModuleResolutionKind.Bundler,
+    rewriteRelativeImportExtensions: true,
+    allowArbitraryExtensions: true,
+    types: [],
+    skipLibCheck: false,
+  };
+  using publicResolver = api.createModuleResolver(compilerOptions);
   const ledger = new CaptureLedger();
   const revised = new Set<string>();
   const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
@@ -340,16 +352,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         createPrograms: [
           {
             rootFiles: [abs(entry)],
-            compilerOptions: {
-              strict: true,
-              target: ast.ScriptTarget.ES2022,
-              module: ModuleKind.ESNext,
-              moduleResolution: ModuleResolutionKind.Bundler,
-              rewriteRelativeImportExtensions: true,
-              allowArbitraryExtensions: true,
-              types: [],
-              skipLibCheck: false,
-            },
+            compilerOptions,
           },
         ],
       });
@@ -476,6 +479,24 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     const verifyAlias = attest(plans);
     const p = plans.find((plan) => plan.roots.length);
     if (p) {
+      const checkPublic = publicTypeBoundary(
+        program,
+        checker,
+        publicResolver,
+        snap,
+        live.map((f) => f.parsed),
+      );
+      if (checkPublic) {
+        for (const plan of plans) {
+          for (const { node } of plan.calls.values()) {
+            try {
+              checkPublic(checker.getResolvedSignature(node), node);
+            } catch (error) {
+              throw at(node, error instanceof Error ? error.message : String(error));
+            }
+          }
+        }
+      }
       let call = p.roots[0];
       try {
         const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger, verifyAlias);
