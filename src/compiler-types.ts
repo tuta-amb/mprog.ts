@@ -1,3 +1,6 @@
+import type { RenderedExpression } from "./capture-types.ts";
+import type { MacroShim } from "./compiler-shim.ts";
+
 /** Compiler-facing macro ABI. Type metadata belongs to a single active invocation. */
 export type ReflectedKind =
   | "string"
@@ -39,10 +42,18 @@ export interface InvocationSite {
   readonly offset: number;
   readonly reservedNames: ReadonlySet<string>;
   readonly shadowedGlobals?: ReadonlySet<string>;
+  readonly preservesGlobal?: (name: string, meaning: "value" | "type" | "namespace") => boolean;
 }
 export interface PreparedMacroModule {
   readonly shim: string;
   readonly typeParams: Readonly<Record<string, readonly string[]>>;
+  readonly parameters?: MacroShim["parameters"];
+  invokeAnnotated?(
+    name: string,
+    args: readonly unknown[],
+    types: Readonly<Record<string, ReflectedType>>,
+    site: InvocationSite,
+  ): RenderedExpression | Promise<RenderedExpression>;
   invoke(
     name: string,
     args: readonly unknown[],

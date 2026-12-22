@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { buildFixture } from "../support/build-fixture.ts";
+
+const operators = `import type { Quote } from "mprog.ts/meta";
+  export function drop<T>(value: Quote<T>): Quote<number> { return quote { 0 }; }
+  export function both(value: Quote<number>): Quote<number> { return quote { ~{value} + ~{value} }; }
+  export function id<T>(value: Quote<T>): Quote<T> { return value; }
+  export function strict<T>(value: T): Quote<number> { return quote { ~{Number(Boolean(value))} }; }
+  export function add(a: number, b: number): Quote<number> { console.log("add"); return quote { ~{a + b} }; }
+  export function read(value: { n: number }): Quote<number> { return quote { ~{value.n} }; }`;
+const ticks = `import type { Quote } from "mprog.ts/meta";
+  console.log("init"); let n = 0;
+  export function tick(): Quote<number> { console.log("tick"); return quote { ~{++n} }; }`;
+const trap = `import type { Quote } from "mprog.ts/meta";
+  throw Error("discarded module was initialized");
+  export function danger(): Quote<number> { throw Error("discarded builder was called"); }`;
+const header = 'import { drop,both,id,strict,add,read } from "./op.tmacro" with {type:"macro"};';
+const files = (app: string) => ({
+  "op.tmacro": operators,
+  "ticks.tmacro": ticks,
+  "trap.tmacro": trap,
+  "main.ts": `${header}
+  import { tick } from "./ticks.tmacro" with {type:"macro"};
+  import { danger } from "./trap.tmacro" with {type:"macro"};
+  ${app}`,
+});
+
+test("discarded syntax and unchosen data branches never initialize a macro module", (t) => {
+  const project = buildFixture(t, files("console.log(drop(danger()), strict(false && danger()));"));
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "0 0");
+});
+
+test("surviving copies and strict children run individually in demand order", (t) => {
+  const project = buildFixture(t, files("console.log(both(tick()), add(tick(),tick()), tick());"));
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  assert.deepEqual(
+    build.stdout
+      .trim()
+      .split(/\r?\n/u)
+      .filter((x) => x === "init" || x === "tick" || x === "add"),
+    ["init", "tick", "tick", "tick", "tick", "add", "tick"],
+  );
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "3 7 5");
+});
+
+test("named generic data results preserve their public type while native proof is checked", (t) => {
+  const project = buildFixture(
+    t,
+    files(`type Shape = {n: number};
+    console.log(read(id<Shape>({n: 7})), read(id({n: 8, extra: true})));`),
+  );
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "7 8");
+});
+
+test("lookalike generic identity calls never become constant data", (t) => {
+  const project = buildFixture(
+    t,
+    files(`type Shape = {n: number};
+    read(id<Shape>({n: 7}));
+    read((function <T extends (Shape)>(value: T): (Shape) { return value; })({n: 8}));`),
+  );
+  const build = project.build();
+  assert.equal(build.status, 1, build.stdout);
+  assert.match(build.stderr, /compile-time constant/iu);
+});
+
+test("spread of an application value is rejected before invoking any operand", (t) => {
+  const project = buildFixture(t, files("console.log(add(tick(), ...([2] as const)));"));
+  const build = project.build();
+  assert.equal(build.status, 1, build.stdout);
+  assert.match(build.stderr, /spread/iu);
+  assert.doesNotMatch(build.stdout, /tick|init|add/u);
+});
+
+test("public syntax results remain values under typeof and as callees; untouched typeof is native", (t) => {
+  const project = buildFixture(
+    t,
+    files(`
+    declare const absent: number;
+    try { console.log(typeof (id(absent) as number)); } catch (e) { console.log(e instanceof ReferenceError); }
+    console.log(typeof absent);
+    const obj = { m(this: unknown) { return this === undefined; } };
+    console.log(id(obj.m)(), id(obj.m)?.());`),
+  );
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.deepEqual(app.stdout.trim().split(/\r?\n/u), ["true", "undefined", "true true"]);
+});
