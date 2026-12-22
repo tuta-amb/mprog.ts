@@ -1,3 +1,7 @@
+import type { CompilerOptions as PublicCompilerOptions } from "./api.ts";
+import type { RenderedExpression } from "./capture-types.ts";
+import type { MacroShim } from "./compiler-shim.ts";
+
 /** Compiler-facing macro ABI. Type metadata belongs to a single active invocation. */
 export type ReflectedKind =
   | "string"
@@ -39,10 +43,18 @@ export interface InvocationSite {
   readonly offset: number;
   readonly reservedNames: ReadonlySet<string>;
   readonly shadowedGlobals?: ReadonlySet<string>;
+  readonly preservesGlobal?: (name: string, meaning: "value" | "type" | "namespace") => boolean;
 }
 export interface PreparedMacroModule {
   readonly shim: string;
   readonly typeParams: Readonly<Record<string, readonly string[]>>;
+  readonly parameters: MacroShim["parameters"];
+  invokeAnnotated?(
+    name: string,
+    args: readonly unknown[],
+    types: Readonly<Record<string, ReflectedType>>,
+    site: InvocationSite,
+  ): RenderedExpression | Promise<RenderedExpression>;
   invoke(
     name: string,
     args: readonly unknown[],
@@ -50,17 +62,10 @@ export interface PreparedMacroModule {
     site: InvocationSite,
   ): string | Promise<string>;
 }
-export interface CompilerOptions {
-  readonly entry: string;
-  readonly files: Readonly<Record<string, string>>;
-  readonly maxRounds?: number;
+export interface CompilerOptions extends PublicCompilerOptions {
   readonly prepareModule?: (
     filename: string,
     source: string,
   ) => PreparedMacroModule | Promise<PreparedMacroModule>;
 }
-export interface CompileResult {
-  readonly expanded: Record<string, string>;
-  readonly js: Record<string, string>;
-  readonly rounds: number;
-}
+export type { CompileResult } from "./api.ts";

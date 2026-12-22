@@ -12,7 +12,11 @@ import {
   TypeFormatFlags,
   TypePredicateKind,
 } from "typescript/sync";
-import { constantValue } from "./compiler-constants.ts";
+import { type CaptureEdit, CaptureLedger } from "./capture.ts";
+import type { RenderedExpression } from "./capture-types.ts";
+import { ConstantAdmissionError } from "./compiler-constants.ts";
+import { type MacroApplication, needsValueBoundary, nextInvocation } from "./compiler-demand.ts";
+import { boundaryDiagnostics, dataWitnessPrefix, verifiesDataWitness } from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
 import type {
   CompileResult,
@@ -20,6 +24,8 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import { MacroDefinitionError } from "./definition-diagnostic.ts";
+import { preservesGlobalAt } from "./global-binding.ts";
 import { firstProject } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 
@@ -54,23 +60,19 @@ interface MacroImport {
   name: string;
   module: string;
 }
-interface Leaf {
-  node: ast.CallExpression;
-  imp: MacroImport;
-}
-type Edit = [start: number, end: number, text: string];
 interface Scan {
   file: string;
   source: string;
-  leaves: Leaf[];
-  annotations: Edit[];
-  imports: Edit[];
+  roots: MacroApplication[];
+  calls: Map<ast.CallExpression, MacroApplication>;
+  annotations: CaptureEdit[];
+  imports: CaptureEdit[];
   names: Set<string>;
 }
-function edited(text: string, edits: readonly Edit[]) {
+function edited(text: string, edits: readonly CaptureEdit[]) {
   let cursor = text.length;
   const pieces: string[] = [];
-  for (const [start, end, replacement] of [...edits].sort((a, b) => b[0] - a[0])) {
+  for (const { start, end, text: replacement } of [...edits].sort((a, b) => b.start - a.start)) {
     if (end > cursor || start > end) {
       throw new Error("Overlapping compiler edits");
     }
@@ -84,7 +86,15 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
   const names = new Set<string>();
   const bindings = new Map<number, MacroImport>();
   const spellings = new Set<string>();
-  const plan: Scan = { file, source, leaves: [], annotations: [], imports: [], names };
+  const plan: Scan = {
+    file,
+    source,
+    roots: [],
+    calls: new Map(),
+    annotations: [],
+    imports: [],
+    names,
+  };
   for (const stmt of sf.statements) {
     if (!ast.isImportDeclaration(stmt) || !ast.isStringLiteral(stmt.moduleSpecifier)) {
       continue;
@@ -120,9 +130,9 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       bindings.set(sym.id, imp);
       spellings.add(elem.name.text);
     }
-    plan.imports.push([stmt.getStart(), stmt.end, "export {};"]);
+    plan.imports.push({ start: stmt.getStart(), end: stmt.end, text: "export {};" });
   }
-  function visit(n: ast.Node): void {
+  function visit(n: ast.Node, underMacro: boolean): void {
     if (ast.isImportDeclaration(n)) {
       return;
     }
@@ -162,19 +172,26 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       }
       return;
     }
-    const prior = plan.leaves.length;
-    n.forEachChild(visit);
-    if (
-      !ast.isCallExpression(n) ||
-      !ast.isIdentifier(n.expression) ||
-      !spellings.has(n.expression.text)
-    ) {
+    const symbol =
+      ast.isCallExpression(n) && ast.isIdentifier(n.expression) && spellings.has(n.expression.text)
+        ? c.getSymbolAtLocation(n.expression)
+        : undefined;
+    const imp = symbol && bindings.get(symbol.id);
+    if (!imp || !ast.isCallExpression(n)) {
+      n.forEachChild((child) => visit(child, underMacro));
       return;
     }
-    const sym = c.getSymbolAtLocation(n.expression);
-    const imp = sym && bindings.get(sym.id);
-    if (!imp) {
-      return;
+    const call = { node: n, imp };
+    plan.calls.set(n, call);
+    if (!underMacro) {
+      plan.roots.push(call);
+    }
+    const spread = n.arguments.find(ast.isSpreadElement);
+    if (spread) {
+      throw at(
+        spread,
+        "A macro call cannot spread an application value; supply individual operands",
+      );
     }
     if (n.questionDotToken) {
       throw at(n, "Optional macro invocation is not supported");
@@ -195,18 +212,16 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
         );
       });
       if (predicate) {
-        plan.annotations.push([
-          d.name.end,
-          d.name.end,
-          ": " + c.typeToString(returnType, n, TypeFormatFlags.NoTruncation),
-        ]);
+        plan.annotations.push({
+          start: d.name.end,
+          end: d.name.end,
+          text: ": " + c.typeToString(returnType, n, TypeFormatFlags.NoTruncation),
+        });
       }
     }
-    if (plan.leaves.length === prior) {
-      plan.leaves.push({ node: n, imp });
-    }
+    n.forEachChild((child) => visit(child, true));
   }
-  visit(sf);
+  visit(sf, false);
   return plan;
 }
 
@@ -223,8 +238,16 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   }
   const sources = new Map<string, string>();
   const definitions = new Map<string, string>();
-  for (const [raw, text] of Object.entries(options.files)) {
-    const path = key(raw);
+  // Applications in distinct files have observable builder order. Use normalized
+  // project keys, never the caller's object enumeration or the process's locale.
+  const inputs = Object.entries(options.files).map(([raw, text]) => [key(raw), text] as const);
+  inputs.sort(([a], [b]) => {
+    if (a === b) {
+      return 0;
+    }
+    return a < b ? -1 : 1;
+  });
+  for (const [path, text] of inputs) {
     const map = path.endsWith(".tmacro") ? definitions : sources;
     if (map.has(path)) {
       throw new Error("Duplicate project path: " + path);
@@ -245,16 +268,49 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     (async (file: string, text: string) =>
       (await import("./macro-module.ts")).prepareMacroModule(file, text));
   using api = new API();
+  const ledger = new CaptureLedger();
+  const revised = new Set<string>();
+  const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
   const diagnostics = (ds: readonly Diagnostic[]) => {
-    if (ds.length) {
-      throw new Error(
-        formatDiagnostics(ds, api)
-          .replaceAll(virtualRoot + sep, "")
-          .trim(),
-      );
+    if (!ds.length) {
+      return;
     }
+    const mapped = ds.map((diagnostic) => {
+      const file = diagnostic.fileName && relativeKey(diagnostic.fileName);
+      if (!file || !revised.has(file)) {
+        return diagnostic;
+      }
+      const p = ledger.origin(file, diagnostic.pos);
+      return {
+        ...diagnostic,
+        fileName: nativePaths.get(p.file) ?? diagnostic.fileName,
+        startPosition: { line: p.line - 1, character: p.column - 1 },
+      };
+    });
+    throw new Error(
+      formatDiagnostics(mapped, {
+        getCurrentDirectory: () => virtualRoot,
+        getCanonicalFileName: (file) => api.getCanonicalFileName(file),
+        getNewLine: () => api.getNewLine(),
+      }).trim(),
+    );
   };
-  const seen = new Set<string>();
+  function apply(file: string, changes: readonly CaptureEdit[]) {
+    const source = sources.get(file);
+    if (source === undefined) {
+      throw new Error("Missing project source: " + file);
+    }
+    const text = edited(source, changes);
+    ledger.apply(file, changes);
+    revised.add(file);
+    sources.set(file, text);
+  }
+  // A demanded data child temporarily carries a checked, contextual type
+  // witness. After the next native semantic check its scaffolding is removed
+  // without moving the operand, its bindings or the public result type.
+  let proof:
+    | { file: string; start: number; end: number; publicTypeFlags: number; seal: CaptureEdit[] }
+    | undefined;
   let rounds = 0;
   let erased = false;
   while (true) {
@@ -264,29 +320,34 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         entries.push([abs(shimPath(k)), modules.get(k)?.shim ?? "export {};"]);
       }
     }
-    using snap = api.createSnapshot({
-      fileSystem: createProjectFileSystem(entries),
-      createPrograms: [
-        {
-          rootFiles: [abs(entry)],
-          compilerOptions: {
-            strict: true,
-            target: ast.ScriptTarget.ES2022,
-            module: ModuleKind.ESNext,
-            moduleResolution: ModuleResolutionKind.Bundler,
-            rewriteRelativeImportExtensions: true,
-            allowArbitraryExtensions: true,
-            types: [],
-            skipLibCheck: false,
+    const open = (rows: readonly [string, string][]) =>
+      api.createSnapshot({
+        fileSystem: createProjectFileSystem([...rows]),
+        createPrograms: [
+          {
+            rootFiles: [abs(entry)],
+            compilerOptions: {
+              strict: true,
+              target: ast.ScriptTarget.ES2022,
+              module: ModuleKind.ESNext,
+              moduleResolution: ModuleResolutionKind.Bundler,
+              rewriteRelativeImportExtensions: true,
+              allowArbitraryExtensions: true,
+              types: [],
+              skipLibCheck: false,
+            },
           },
-        },
-      ],
-    });
+        ],
+      });
+    using snap = open(entries);
     const { program, checker } = firstProject(snap);
     const live = [...sources].flatMap(([file, text]) => {
       const parsed = program.getSourceFile(abs(file));
       return parsed ? [{ file, text, parsed }] : [];
     });
+    for (const { file, parsed } of live) {
+      nativePaths.set(file, parsed.fileName);
+    }
     diagnostics([
       ...program.getGlobalDiagnostics(),
       ...program.getProgramDiagnostics(),
@@ -299,6 +360,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           try {
             modules.set(k, await prepare(k, text));
           } catch (e) {
+            if (e instanceof MacroDefinitionError) {
+              throw e;
+            }
             throw new Error(k + ": " + (e instanceof Error ? e.message : String(e)), { cause: e });
           }
           prepared = true;
@@ -308,87 +372,168 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         continue;
       }
     }
+    for (const { file, parsed } of live) {
+      ledger.verify(file, parsed, checker);
+    }
+    function attest(plans: readonly Scan[]) {
+      const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
+      const files = live.flatMap(({ file, parsed }) => {
+        const roots = rootsByFile.get(file) ?? [];
+        if (!revised.has(file) && roots.length === 0) {
+          return [];
+        }
+        return [
+          {
+            source: parsed,
+            contains: (position: number) =>
+              ledger.depth(file, position) > 0 ||
+              roots.some(({ node }) => node.getStart() <= position && position < node.end),
+          },
+        ];
+      });
+      diagnostics(
+        boundaryDiagnostics(files, (overlays) =>
+          open(
+            entries.map(([path, text]) => {
+              // Node's disk spelling and the native compiler's rooted filename
+              // can differ in slash style on Windows. Match the native source.
+              const native = nativePaths.get(relativeKey(path));
+              return [path, (native && overlays.get(native)) ?? text];
+            }),
+          ),
+        ),
+      );
+    }
+    if (proof) {
+      diagnostics(program.getSemanticDiagnostics());
+      attest([]);
+      const source = program.getSourceFile(abs(proof.file));
+      if (
+        !source ||
+        !verifiesDataWitness(source, proof.start, proof.end, proof.publicTypeFlags, checker)
+      ) {
+        const location = ledger.origin(proof.file, proof.start);
+        throw new Error(
+          `${location.file}:${location.line}:${location.column}: Cannot verify the strict child's declared result type here; use a nameable application type`,
+        );
+      }
+      apply(proof.file, proof.seal);
+      proof = undefined;
+      continue;
+    }
     const plans = live
       .filter(({ file }) => !file.endsWith(".d.ts"))
       .map(({ file, text, parsed }) => inspect(file, text, parsed, checker));
     if (plans.some((p) => p.annotations.length)) {
       for (const p of plans) {
         if (p.annotations.length) {
-          sources.set(p.file, edited(p.source, p.annotations));
+          apply(p.file, p.annotations);
         }
       }
       continue;
     }
     diagnostics(program.getSemanticDiagnostics());
-    if (plans.some((p) => p.leaves.length)) {
-      if (rounds++ >= budget) {
-        throw new Error(`Macro expansion exceeded ${budget} rounds (cycle or expansion budget)`);
-      }
-      const state = JSON.stringify(live.map(({ text }) => text));
-      if (seen.has(state)) {
-        throw new Error("Macro expansion cycle");
-      }
-      seen.add(state);
-      for (const p of plans) {
-        const edits: Edit[] = [];
-        for (const { node, imp } of p.leaves) {
-          try {
-            const mod = modules.get(imp.module);
-            if (!mod || !Object.hasOwn(mod.typeParams, imp.name)) {
-              throw new Error("Unknown macro " + imp.name + " in " + imp.module);
-            }
-            const args = node.arguments.map((a) => constantValue(checker, a));
-            const signature = checker.getResolvedSignature(node);
-            const targs = checker.getTypeArgumentsForResolvedSignature(signature);
-            const types: Record<string, ReflectedType> = Object.create(null);
-            mod.typeParams[imp.name].forEach((name, i) => {
-              const t = targs[i];
-              if (!t) {
-                throw new Error("Unable to resolve macro type parameter " + name);
-              }
-              types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText());
-            });
-            const visible = checker.getSymbolsInScope(
-              node,
-              SymbolFlags.Value | SymbolFlags.Type | SymbolFlags.Alias,
-            );
-            const locals = new Set(
-              visible
-                .filter((s) => s.declarations.some((d) => sources.has(relativeKey(d.path))))
-                .map((s) => s.name),
-            );
-            const text = await mod.invoke(imp.name, args, types, {
-              file: p.file,
-              offset: node.getStart(),
-              reservedNames: new Set([...p.names, ...locals]),
-              shadowedGlobals: locals,
-            });
-            if (typeof text !== "string" || !text.trim()) {
-              throw new Error("Macro must return an expression");
-            }
-            if (text.trim() === node.getText().trim()) {
-              throw new Error("Macro expansion cycle: " + imp.name);
-            }
-            const contract = checker.typeToString(
-              checker.getReturnTypeOfSignature(signature),
-              node,
-              TypeFormatFlags.NoTruncation,
-            );
-            edits.push([node.getStart(), node.end, `((${text}) satisfies (${contract}))`]);
-          } catch (e) {
-            throw at(node, `${imp.name}: ${e instanceof Error ? e.message : String(e)}`);
+    attest(plans);
+    const p = plans.find((plan) => plan.roots.length);
+    if (p) {
+      let call = p.roots[0];
+      try {
+        const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger);
+        call = ready.call;
+        const { node, imp } = call;
+        const depth = ledger.depth(p.file, node.getStart()) + 1;
+        if (depth > budget) {
+          throw new Error(`Macro expansion exceeded ${budget} rounds (cycle or expansion budget)`);
+        }
+        rounds = Math.max(rounds, depth);
+        const signature = checker.getResolvedSignature(node);
+        const targs = checker.getTypeArgumentsForResolvedSignature(signature);
+        const types: Record<string, ReflectedType> = Object.create(null);
+        ready.module.typeParams[imp.name].forEach((name, i) => {
+          const t = targs[i];
+          if (!t) {
+            throw new Error("Unable to resolve macro type parameter " + name);
           }
+          types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText());
+        });
+        const visible = checker.getSymbolsInScope(
+          node,
+          SymbolFlags.Value | SymbolFlags.Type | SymbolFlags.Alias,
+        );
+        const locals = new Set(
+          visible
+            .filter((s) => s.declarations.some((d) => sources.has(relativeKey(d.path))))
+            .map((s) => s.name),
+        );
+        const site = {
+          file: p.file,
+          offset: node.getStart(),
+          reservedNames: new Set([...p.names, ...locals]),
+          shadowedGlobals: locals,
+          preservesGlobal: preservesGlobalAt(checker, node),
+        };
+        const result: RenderedExpression = ready.module.invokeAnnotated
+          ? await ready.module.invokeAnnotated(imp.name, ready.args, types, site)
+          : { text: await ready.module.invoke(imp.name, ready.args, types, site), occurrences: [] };
+        if (typeof result.text !== "string" || !result.text.trim()) {
+          throw new Error("Macro must return an expression");
         }
-        if (edits.length) {
-          sources.set(p.file, edited(p.source, edits));
+        const publicType = checker.getReturnTypeOfSignature(signature);
+        const contract = checker.typeToString(publicType, node, TypeFormatFlags.NoTruncation);
+        const start = node.getStart();
+        // Native checking and public type sealing are separate: a preceding
+        // primitive const alias must not reveal a narrower generated literal.
+        let before = needsValueBoundary(node) ? "(((void 0, " : "(((";
+        let after = `) satisfies (${contract})) as (${contract}))`;
+        if (ready.strictChild) {
+          // A constrained generic checks structural subtypes, including a fresh
+          // object with extra fields, while contextualizing its argument. Give
+          // it the exact PUBLIC result: an outer generic/overload must not
+          // re-infer from this child's literal. A function expression (not an
+          // arrow) parses even when the return annotation is a named alias.
+          before = dataWitnessPrefix(contract);
+          after = "))";
+          const end = start + before.length + result.text.length;
+          proof = {
+            file: p.file,
+            start,
+            publicTypeFlags: publicType.flags,
+            end: end + after.length,
+            seal: [
+              { start, end: start + before.length, text: "((" },
+              { start: end, end: end + after.length, text: `) as (${contract}))` },
+            ],
+          };
         }
+        apply(p.file, [
+          {
+            start,
+            end: node.end,
+            text: before + result.text + after,
+            generation: depth,
+            occurrences: result.occurrences.map((o) => ({
+              ...o,
+              start: o.start + before.length,
+              end: o.end + before.length,
+            })),
+          },
+        ]);
+      } catch (e) {
+        const original = ledger.origin(
+          p.file,
+          (e instanceof ConstantAdmissionError ? e.node : call.node).getStart(),
+        );
+        throw new Error(
+          `${original.file}:${original.line}:${original.column}: ${call.imp.name}: ${e instanceof Error ? e.message : String(e)}`,
+          { cause: e },
+        );
       }
       continue;
     }
     if (plans.some((p) => p.imports.length)) {
       for (const p of plans) {
         if (p.imports.length) {
-          sources.set(p.file, edited(p.source, p.imports));
+          apply(p.file, p.imports);
         }
       }
       erased = true;

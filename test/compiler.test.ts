@@ -127,8 +127,18 @@ test("generated macro calls expand again, cycles and budget exhaustion are expli
     });
   const r = await go((n) => (n > 0 ? `plus(${n - 1})` : "42"));
   assert.match(r.js["main.js"], /42/);
+  // Equal generated source does not prove a cycle: builders can be stateful.
+  let repeated = false;
+  const finite = await go((n) => {
+    if (repeated) {
+      return "42";
+    }
+    repeated = true;
+    return `plus(${n})`;
+  }, 3);
+  assert.match(finite.js["main.js"], /42/);
   await assert.rejects(
-    go((n) => `plus(${n})`),
+    go((n) => `plus(${n})`, 3),
     /cycle|recursive|budget|round/i,
   );
   await assert.rejects(

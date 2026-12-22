@@ -1,12 +1,13 @@
-/** The only phase that executes macro code is PreparedMacroModule.invoke().
- * Checking, shim generation and editor projection never evaluate a macro.
- * Macro bodies are trusted build-time JavaScript, not sandboxed code.
+/** Only an explicit invocation executes trusted macro code. Static analysis
+ * and editor projection work exclusively with the source-level contract.
  */
 
-import { ScriptTarget } from "typescript/ast";
+import * as ast from "typescript/ast";
 import { API, ModuleKind } from "typescript/sync";
+import type { RenderedExpression } from "./capture-types.ts";
 import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeMacroDefinition } from "./definition.ts";
+import type { PreservesGlobal } from "./global-binding.ts";
 import { firstProject } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { lowerMacro } from "./projection.ts";
@@ -15,19 +16,34 @@ import { createRuntime } from "./runtime.ts";
 export { checkMacroDefinition } from "./definition.ts";
 export { MacroDefinitionError } from "./definition-diagnostic.ts";
 
-const EXEC_PATH = "/__macro/executable.cts";
-const options = { strict: true, target: ScriptTarget.ES2022, types: [] };
+const EXEC_PATH = "/__macro/executable.mts";
+type Runtime = ReturnType<typeof createRuntime>;
+type Builders = Readonly<Record<string, (...args: unknown[]) => unknown>>;
 
-/** Prepare a standalone trusted module. Its initializer runs only on invocation. */
-export async function prepareMacroModule(filename: string, source: string) {
-  const { contract, lowering, bindings } = analyzeMacroDefinition(filename, source);
-  const { typeParams } = contract;
-  const lowered = [...bindings, lowerMacro(source, lowering)].join("\n");
+/** Adapt the closed ES module already verified by the checker to a function
+ * with one lexical parameter. Emitting CommonJS here would inject bindings
+ * such as exports and Object into valid author code. Keep the actual native
+ * function names and remove only the native top-level export tokens.
+ */
+function initialize(
+  filename: string,
+  lowered: string,
+  runtimeName: string,
+  host: object,
+): Builders {
   using api = new API();
   using executable = api.createSnapshot({
     fileSystem: createProjectFileSystem([[EXEC_PATH, lowered]]),
     createPrograms: [
-      { rootFiles: [EXEC_PATH], compilerOptions: { ...options, module: ModuleKind.CommonJS } },
+      {
+        rootFiles: [EXEC_PATH],
+        compilerOptions: {
+          strict: true,
+          target: ast.ScriptTarget.ES2022,
+          module: ModuleKind.ESNext,
+          types: [],
+        },
+      },
     ],
   });
   const build = firstProject(executable).program;
@@ -36,62 +52,103 @@ export async function prepareMacroModule(filename: string, source: string) {
     throw new Error(`${filename}: invalid lowered module: ${syntax.map((d) => d.text).join("; ")}`);
   }
   const emit = build.getJavaScriptEmit([EXEC_PATH]);
-  if (emit.diagnostics.length) {
+  const js = [...emit.outputFiles.values()][0]?.text;
+  if (emit.diagnostics.length || js === undefined) {
     throw new Error(
       `${filename}: could not emit macro module: ${emit.diagnostics.map((d) => d.text).join("; ")}`,
     );
   }
-  const js = [...emit.outputFiles.values()][0]?.text;
-  if (js === undefined) {
-    throw new Error(`${filename}: TypeScript did not emit the macro module`);
+  using output = api.createSourceFile("/__macro/emitted.mjs", js);
+  const table: string[] = [];
+  let source = "";
+  let end = 0;
+  for (const stmt of output.sourceFile.statements) {
+    let remove: ast.Node | undefined;
+    if (ast.isFunctionDeclaration(stmt) && stmt.name) {
+      remove = stmt.getModifiers()?.find((m) => m.kind === ast.SyntaxKind.ExportKeyword);
+      if (remove) {
+        table.push(`[${JSON.stringify(stmt.name.text)}]: ${stmt.name.getText()}`);
+      }
+    } else if (
+      ast.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ast.isNamedExports(stmt.exportClause) &&
+      !stmt.exportClause.elements.length
+    ) {
+      remove = stmt; // An explicit or native synthetic empty module marker.
+    }
+    if (remove) {
+      source += js.slice(end, remove.getStart());
+      end = remove.end;
+    }
   }
-  // Lexically inject an invocation-local runtime. This compiles the function
-  // but does not run any top-level module statements until invocation.
-  type Runtime = ReturnType<typeof createRuntime>;
-  type RuntimeWithMeta = Runtime & {
-    meta: { freshIdentifier: Runtime["freshIdentifier"]; getTypeArg(): never };
-  };
-  const execute = new Function("exports", lowering.runtimeName, js) as (
-    exports: Record<string, unknown>,
-    runtime: RuntimeWithMeta,
-  ) => void;
-  function invoke(
+  const factory = new Function(
+    runtimeName,
+    `"use strict";\n${source}${js.slice(end)}\nreturn {${table.join(",")}};`,
+  ) as (host: object) => Builders;
+  return factory(host);
+}
+
+/** One prepared module per build; one active lexical frame per invocation. */
+export async function prepareMacroModule(filename: string, source: string) {
+  const { contract, lowering, bindings } = analyzeMacroDefinition(filename, source);
+  let builders: Builders | undefined;
+  let active: Runtime | undefined;
+  function frame(): Runtime {
+    if (!active) {
+      throw new Error("No active macro invocation");
+    }
+    return active;
+  }
+  const host = Object.freeze({
+    quote: (...args: Parameters<Runtime["quote"]>) => frame().quote(...args),
+    getTypeArg: (name: string) => frame().getTypeArg(name),
+    meta: Object.freeze({
+      freshIdentifier: (hint?: string) => frame().freshIdentifier(hint),
+      getTypeArg(): never {
+        throw new Error("Use a direct getTypeArg<T>() call for a reified macro parameter.");
+      },
+    }),
+  });
+  function invokeAnnotated(
     name: string,
     args: readonly unknown[],
     types: Readonly<Record<string, ReflectedType>>,
-    site?: InvocationSite,
-  ): string {
-    if (!Object.hasOwn(typeParams, name)) {
+    site?: InvocationSite & { readonly preservesGlobal?: PreservesGlobal },
+  ): RenderedExpression {
+    if (!Object.hasOwn(contract.typeParams, name)) {
       throw new Error(`${filename}: no macro export named '${name}'`);
     }
+    const previous = active;
     const runtime = createRuntime({
       typeArgs: types,
       reservedNames: site?.reservedNames,
       shadowedGlobals: site?.shadowedGlobals,
+      preservesGlobal: site?.preservesGlobal,
     });
-    const exports: Record<string, unknown> = Object.create(null);
+    active = runtime;
     try {
-      // Only the public intrinsic values are reachable through an authored
-      // namespace binding; the internal runtime stays private. Direct type
-      // reflection calls have already been lowered by native symbol identity.
-      const meta = Object.freeze({
-        freshIdentifier: runtime.freshIdentifier,
-        getTypeArg(): never {
-          throw new Error("Use a direct getTypeArg<T>() call for a reified macro parameter.");
-        },
-      });
-      execute(exports, Object.assign(runtime, { meta }));
-      const fn = exports[name];
-      if (typeof fn !== "function") {
-        throw new Error("export is not a function");
-      }
-      return runtime.render(fn(...args));
+      builders ??= initialize(
+        filename,
+        [...bindings, lowerMacro(source, lowering)].join("\n"),
+        lowering.runtimeName,
+        host,
+      );
+      const fn = builders[name];
+      return runtime.renderAnnotated(fn(...args));
     } catch (e) {
       throw new Error(
         `${filename}: macro '${name}' failed: ${e instanceof Error ? e.message : String(e)}`,
         { cause: e },
       );
+    } finally {
+      runtime.close();
+      active = previous;
     }
   }
-  return { ...contract, invoke };
+  function invoke(...args: Parameters<typeof invokeAnnotated>): string {
+    return invokeAnnotated(...args).text;
+  }
+  return { ...contract, invoke, invokeAnnotated };
 }

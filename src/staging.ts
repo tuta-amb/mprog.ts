@@ -1,7 +1,10 @@
 /** Staging operates on native TypeScript symbols; no textual binding heuristics. */
 import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
+import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
+import type { GlobalMeaning } from "./global-binding.ts";
+import { receiverOwner } from "./lexical-owner.ts";
 import { type RelocatedWitness, witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -12,7 +15,7 @@ export interface MappedSpan {
 }
 type Range = { start: number; end: number };
 type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & { id: string; name: string; role: Role };
+type Annotation = Range & { id: string; name: string; role: Role; meaning?: GlobalMeaning };
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -292,60 +295,6 @@ export function analyzeStaging(
     const related = cause && sourceLocation(cause, "Declared here.");
     diagnostics.push({ ...location, code, related: related ? [related] : [] });
   }
-  function receiverOwner(n: ast.Node, meaning: "value" | "type" = "value") {
-    let current = n;
-    while (current.parent && !ast.isSourceFile(current)) {
-      const parent = current.parent;
-      // A class and its members do not provide a receiver for the expressions
-      // that decorate them. Nested ordinary functions have already been seen.
-      if (ast.isDecorator(current)) {
-        const cls = ast.isClassLikeDeclaration(parent) ? parent : parent.parent;
-        if (ast.isClassLikeDeclaration(cls)) {
-          current = cls;
-          continue;
-        }
-      }
-      // A member's key is evaluated while constructing the object/class, not
-      // by calling its method or initializing a field on an instance. Only
-      // bypass these owners on the *name* edge; defaults and bodies keep them.
-      if (
-        nameOf(parent) === current &&
-        (ast.isFunctionLike(parent) || ast.isClassElement(parent))
-      ) {
-        current = ast.isClassLikeDeclaration(parent.parent) ? parent.parent : parent;
-        continue;
-      }
-      // Likewise, 'extends expr' runs in the surrounding lexical context.
-      if (
-        ast.isClassLikeDeclaration(parent) &&
-        ast.isHeritageClause(current) &&
-        current.token === ast.SyntaxKind.ExtendsKeyword
-      ) {
-        current = parent;
-        continue;
-      }
-      if (
-        ast.isClassLikeDeclaration(parent) ||
-        (meaning === "type" && ast.isInterfaceDeclaration(parent))
-      ) {
-        return parent;
-      }
-      if (
-        ast.isFunctionLike(parent) &&
-        !ast.isArrowFunction(parent) &&
-        !ast.isFunctionOrConstructorTypeNode(parent) &&
-        (meaning === "value" || ("body" in parent && parent.body))
-      ) {
-        // A polymorphic 'this' in a member names its containing type, not
-        // the method or the runtime value passed in that method's this slot.
-        if (meaning === "type" && ast.isClassLikeDeclaration(parent.parent)) {
-          return parent.parent;
-        }
-        return parent;
-      }
-      current = parent;
-    }
-  }
   function lexicalSymbol(n: ast.Identifier) {
     const p = n.parent;
     return ast.isShorthandPropertyAssignment(p) && p.name === n
@@ -432,6 +381,22 @@ export function analyzeStaging(
   }
   function walk(n: ast.Node): void {
     const mapped = map.fromGenerated(n.getStart());
+    // A synthetic checking callback isn't an application control-flow owner.
+    // A whole generated function can return; a free statement fragment cannot
+    // silently adopt the function into which it is eventually spliced.
+    if (mapped && mapped.stage > 0 && ast.isReturnStatement(n)) {
+      let owner = n.parent;
+      while (!ast.isFunctionLike(owner) && !ast.isSourceFile(owner)) {
+        owner = owner.parent;
+      }
+      if (map.fromGenerated(owner.getStart())?.stage !== mapped.stage) {
+        report(
+          n.getFirstToken() ?? n,
+          "MP_STAGE",
+          "A generated return needs its own enclosing quoted function; a free return cannot change owners.",
+        );
+      }
+    }
     const query = !!mapped && isQueriedThis(n);
     if (
       mapped &&
@@ -503,13 +468,26 @@ export function analyzeStaging(
           annotations.push({ start: mapped.start, end: originalEnd, name: n.text, id, role });
           const scope = bindingScope(decl);
           scopes.set(id, { start: scope.getStart(), end: scope.end });
-        } else if (!local) {
+        }
+      }
+      // undefined and globalThis have native symbols but may have no declaration.
+      // A similarly spelled local is never evidence of a definition-site global.
+      if (symbol && !local && mapped.stage > 0) {
+        const flags = meaningOfUse(n);
+        if (c.resolveName(n.text, flags)?.id === symbol.id) {
+          let meaning: GlobalMeaning = "value";
+          if (flags === SymbolFlags.Type) {
+            meaning = "type";
+          } else if (flags === SymbolFlags.Namespace) {
+            meaning = "namespace";
+          }
           annotations.push({
             start: mapped.start,
-            end: originalEnd,
+            end: mapped.start + n.getWidth(),
             name: n.text,
             id: n.text,
             role: "global",
+            meaning,
           });
         }
       }

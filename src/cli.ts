@@ -106,9 +106,7 @@ async function noLinkedPath(root: string, path: string) {
 async function collect(root: string, out: string) {
   const files: Record<string, string> = Object.create(null);
   async function walk(dir: string) {
-    for (const d of (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    )) {
+    for (const d of await readdir(dir, { withFileTypes: true })) {
       const path = join(dir, d.name);
       if (
         d.name.startsWith(".") ||

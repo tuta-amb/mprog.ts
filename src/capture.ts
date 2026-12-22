@@ -1,0 +1,301 @@
+/** A build-local provenance map. A copied byte keeps its diagnostic origin but
+ * is a new occurrence: binders in two copies must never acquire one identity.
+ * No native AST/checker object survives the snapshot that produced evidence. */
+import * as ts from "typescript/ast";
+import type { Checker } from "typescript/sync";
+import { type Atom, inspectCapture } from "./capture-evidence.ts";
+import type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
+
+export type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
+export interface CaptureEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  readonly occurrences?: readonly CaptureOccurrence[];
+  readonly generation?: number;
+}
+
+interface Span {
+  readonly length: number;
+  readonly birth: number;
+  readonly byte: number;
+  readonly file: string;
+  readonly original: number;
+  /** Generated text points at a call; copied source keeps exact UTF-16 offsets. */
+  readonly exact: boolean;
+  readonly generation: number;
+}
+
+interface Site {
+  readonly start: number;
+  readonly end: number;
+  readonly kind: ts.SyntaxKind;
+  readonly label: string;
+  readonly atoms: readonly Atom[];
+}
+interface FileState {
+  spans: Span[];
+  sites: Site[];
+  readonly originalText: string;
+}
+interface Capture {
+  readonly sites: Site[];
+  readonly spans: Span[];
+}
+
+function slice(spans: readonly Span[], start: number, end: number) {
+  const result: Span[] = [];
+  let position = 0;
+  for (const span of spans) {
+    const next = position + span.length;
+    const from = Math.max(position, start);
+    const to = Math.min(next, end);
+    if (from < to) {
+      const skip = from - position;
+      result.push({
+        ...span,
+        byte: span.byte + skip,
+        original: span.original + (span.exact ? skip : 0),
+        length: to - from,
+      });
+    }
+    if (next >= end) {
+      break;
+    }
+    position = next;
+  }
+  return result;
+}
+
+function at(spans: readonly Span[], position: number) {
+  let start = 0;
+  for (const [index, span] of spans.entries()) {
+    if (position < start + span.length || index === spans.length - 1) {
+      return { span, within: position - start };
+    }
+    start += span.length;
+  }
+}
+
+/** Move a checked native node through edits. A removed node ceases to impose
+ * requirements; a surviving enclosing call may contain a replaced child. */
+function shifted(site: Site, edits: readonly CaptureEdit[]): Site | undefined {
+  let start = site.start;
+  let end = site.end;
+  for (const e of edits) {
+    const delta = e.text.length - (e.end - e.start);
+    if (e.end <= site.start) {
+      start += delta;
+      end += delta;
+    } else if (e.start < site.end) {
+      if (e.start <= site.start && site.end <= e.end) {
+        return;
+      }
+      if (e.start < site.start || site.end < e.end) {
+        return;
+      }
+      end += delta;
+    }
+  }
+  return { ...site, start, end };
+}
+
+export class CaptureLedger {
+  readonly #files = new Map<string, FileState>();
+  readonly #names = new Map<string, string>();
+  readonly #caps = new WeakMap<CapturedExpression, Capture>();
+  #nextBirth = 0;
+
+  #file(file: string) {
+    const state = this.#files.get(file);
+    if (!state) {
+      throw new Error("Capture ledger has no registered source: " + file);
+    }
+    return state;
+  }
+
+  identity(file: string, offset: number): string {
+    const point = at(this.#file(file).spans, offset);
+    return point ? point.span.birth + ":" + (point.span.byte + point.within) : "empty:" + file;
+  }
+
+  depth(file: string, offset: number): number {
+    return at(this.#file(file).spans, offset)?.span.generation ?? 0;
+  }
+
+  #source(file: string, offset: number) {
+    const point = at(this.#file(file).spans, offset);
+    return point
+      ? {
+          file: point.span.file,
+          offset: point.span.original + (point.span.exact ? point.within : 0),
+        }
+      : { file, offset };
+  }
+
+  origin(file: string, offset: number) {
+    const source = this.#source(file, offset);
+    const lines = this.#file(source.file)
+      .originalText.slice(0, source.offset)
+      .split(/\r\n|[\n\r\u2028\u2029]/u);
+    return { ...source, line: lines.length, column: lines[lines.length - 1].length + 1 };
+  }
+
+  #anchor(node: ts.Node): string {
+    const path = node.getSourceFile().fileName;
+    const file = this.#names.get(path);
+    // Compiler library and shim declarations do not participate in application edits.
+    return file
+      ? node.kind + "/" + this.identity(file, node.getStart())
+      : JSON.stringify([path, node.kind, node.getStart()]);
+  }
+
+  capture(file: string, expression: ts.Expression, checker: Checker): CapturedExpression {
+    const start = expression.getStart();
+    const token = Object.freeze({ text: expression.getText() });
+    const sites: Site[] = [];
+    const anchor = (node: ts.Node): Atom => {
+      if (
+        node.getSourceFile() === expression.getSourceFile() &&
+        node.getStart() >= start &&
+        node.end <= expression.end
+      ) {
+        return { relative: node.getStart() - start, kind: node.kind };
+      }
+      return this.#anchor(node);
+    };
+    function walk(node: ts.Node): void {
+      const facts = inspectCapture(node, checker, anchor);
+      if (facts) {
+        sites.push({
+          start: node.getStart() - start,
+          end: node.end - start,
+          kind: node.kind,
+          ...facts,
+        });
+      }
+      node.forEachChild(walk);
+    }
+    walk(expression);
+    this.#caps.set(token, { sites, spans: slice(this.#file(file).spans, start, expression.end) });
+    return token;
+  }
+
+  apply(file: string, edits: readonly CaptureEdit[]): void {
+    if (!edits.length) {
+      return;
+    }
+    const state = this.#file(file);
+    const ordered = [...edits].sort((a, b) => a.start - b.start);
+    const spans: Span[] = [];
+    const added: { site: Site; base: number }[] = [];
+    let oldPos = 0;
+    let newPos = 0;
+    for (const edit of ordered) {
+      if (edit.start < oldPos || edit.end < edit.start) {
+        throw new Error("Overlapping capture ledger edits");
+      }
+      spans.push(...slice(state.spans, oldPos, edit.start));
+      newPos += edit.start - oldPos;
+      const source = this.#source(file, edit.start);
+      const birth = ++this.#nextBirth;
+      const generation = edit.generation ?? this.depth(file, edit.start);
+      let byte = 0;
+      const generated = (end: number) => {
+        if (end > byte) {
+          spans.push({
+            length: end - byte,
+            file: source.file,
+            original: source.offset,
+            exact: false,
+            birth,
+            byte,
+            generation,
+          });
+        }
+        byte = end;
+      };
+      for (const item of edit.occurrences ?? []) {
+        const capture = this.#caps.get(item.capture);
+        if (
+          !capture ||
+          item.start < byte ||
+          item.end > edit.text.length ||
+          item.end - item.start !== item.capture.text.length ||
+          edit.text.slice(item.start, item.end) !== item.capture.text
+        ) {
+          throw new Error("Invalid captured occurrence returned by macro renderer");
+        }
+        generated(item.start);
+        for (const span of capture.spans) {
+          spans.push({ ...span, birth, byte, generation });
+          byte += span.length;
+        }
+        for (const site of capture.sites) {
+          added.push({ site, base: newPos + item.start });
+        }
+      }
+      generated(edit.text.length);
+      oldPos = edit.end;
+      newPos += edit.text.length;
+    }
+    spans.push(...slice(state.spans, oldPos, Infinity));
+    state.spans = spans;
+    state.sites = state.sites.flatMap((site) => shifted(site, ordered) ?? []);
+    for (const { site, base } of added) {
+      state.sites.push({
+        ...site,
+        start: base + site.start,
+        end: base + site.end,
+        atoms: site.atoms.map((atom) =>
+          typeof atom === "string"
+            ? atom
+            : atom.kind + "/" + this.identity(file, base + atom.relative),
+        ),
+      });
+    }
+  }
+
+  verify(file: string, source: ts.SourceFile, checker: Checker): void {
+    this.#names.set(source.fileName, file);
+    if (!this.#files.has(file)) {
+      this.#files.set(file, {
+        originalText: source.text,
+        sites: [],
+        spans: [
+          {
+            length: source.text.length,
+            birth: ++this.#nextBirth,
+            byte: 0,
+            file,
+            original: 0,
+            exact: true,
+            generation: 0,
+          },
+        ],
+      });
+    }
+    for (const site of this.#file(file).sites) {
+      let node: ts.Node | undefined = ts.getTokenAtPosition(source, site.start);
+      // get()("a") has two CallExpressions of the same kind and start. Ascend
+      // from its actual token and require both native boundaries, not a name.
+      while (
+        node &&
+        (node.kind !== site.kind || node.getStart() !== site.start || node.end !== site.end)
+      ) {
+        node = node.parent;
+      }
+      const observed = node && inspectCapture(node, checker, (d) => this.#anchor(d));
+      if (
+        !observed ||
+        observed.atoms.length !== site.atoms.length ||
+        observed.atoms.some((a, i) => a !== site.atoms[i])
+      ) {
+        const loc = this.origin(file, site.start);
+        throw new Error(
+          `${loc.file}:${loc.line}:${loc.column}: Captured ${site.label} changed when moved; bind it explicitly or keep the original lexical context.`,
+        );
+      }
+    }
+  }
+}

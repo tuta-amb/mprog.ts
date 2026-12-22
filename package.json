@@ -14,8 +14,8 @@
   },
   "exports": {
     ".": {
-      "types": "./dist/compiler.d.ts",
-      "import": "./dist/compiler.js"
+      "types": "./dist/api.d.ts",
+      "import": "./dist/api.js"
     },
     "./meta": {
       "types": "./types/meta.d.ts"
