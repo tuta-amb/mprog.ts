@@ -1,12 +1,14 @@
 /** Staging operates on native TypeScript symbols; no textual binding heuristics. */
 import * as ast from "typescript/ast";
 import { type Checker, SymbolFlags, type Symbol as TsSymbol } from "typescript/sync";
+import { catchWrite } from "./catch-binding.ts";
 import { meaningOfUse } from "./contract-bindings.ts";
 import type { DefinitionDiagnostic, DefinitionLocation } from "./definition-diagnostic.ts";
 import { generatedOwners } from "./generated-owners.ts";
 import type { GlobalMeaning } from "./global-binding.ts";
 import { receiverOwner } from "./lexical-owner.ts";
 import type { Projection } from "./projection.ts";
+import type { BindingEdit } from "./runtime.ts";
 import { witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -16,14 +18,6 @@ export interface MappedSpan {
   stage: number;
 }
 type Range = { start: number; end: number };
-type Role = "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
-type Annotation = Range & {
-  id: string;
-  name: string;
-  role: Role;
-  meaning?: GlobalMeaning;
-  fixedKey?: boolean;
-};
 export type Rewrite = Range & { text: string };
 
 export class SourceMap {
@@ -226,9 +220,10 @@ export function analyzeStaging(
   const witness = witnessScopes(file, c, map, projection.relocated);
   const owners = generatedOwners(filename, source, file, c, map, projection);
   const edits: Rewrite[] = [];
-  const annotations: Annotation[] = [];
+  const annotations: BindingEdit[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
   const scopes = new Map<string, Range & { pinned?: string }>();
+  const catchVars = new Map<string, string>();
   const canonicalModule = c.getSymbolOfSourceFile(metaFile.fileName);
   if (!canonicalModule) {
     throw new Error(`TypeScript did not resolve the metadata module: ${metaFile.fileName}`);
@@ -473,17 +468,40 @@ export function analyzeStaging(
         if (bound) {
           const declaration = name.getStart() === n.getStart();
           const id = "b" + bound.start;
+          const caught = catchWrite(c, n, symbol);
+          if (caught) {
+            const at = map.fromGenerated(caught.getStart());
+            const crosses =
+              at &&
+              projection.quotes.some((q) => {
+                const inside = (pos: number) => q.bodyStart <= pos && pos < q.bodyEnd;
+                return (
+                  inside(at.start) !== inside(bound.start) ||
+                  inside(at.start) !== inside(mapped.start)
+                );
+              });
+            if (!at || crosses) {
+              report(
+                n,
+                "MP_STAGE",
+                "A var write shared with a catch parameter must keep both declarations in the same quote.",
+                caught,
+              );
+            } else {
+              catchVars.set(`b${at.start}`, id);
+            }
+          }
           const bindShorthand =
-            declaration &&
             ast.isBindingElement(p) &&
+            p.name === n &&
             !p.propertyName &&
             !p.dotDotDotToken &&
             ast.isObjectBindingPattern(p.parent);
-          let role: Role;
-          if (declaration) {
-            role = bindShorthand ? "bindShorthand" : "declare";
-          } else {
-            role = shorthand ? "shorthand" : "ref";
+          let key: BindingEdit["key"];
+          if (bindShorthand) {
+            key = "binding";
+          } else if (shorthand) {
+            key = "object";
           }
           const pinned = ast.isParameterPropertyDeclaration(decl, decl.parent);
           annotations.push({
@@ -491,7 +509,8 @@ export function analyzeStaging(
             end: originalEnd,
             name: n.text,
             id,
-            role,
+            role: declaration ? "declare" : "ref",
+            key,
             fixedKey: (declaration && pinned) || undefined,
           });
           const scope = bindingScope(decl);
@@ -568,11 +587,21 @@ export function analyzeStaging(
     n.forEachChild(walk);
   }
   walk(file);
-  // Only native parameter properties have an unrenameable lexical spelling.
-  // Two nested constructors can pin the same key; the outer parameter is no
-  // longer representable by name within the inner one. Ordinary declarations
-  // stay available through alpha-renaming, regardless of spelling.
-  const ordered = [...scopes].sort(([, a], [, b]) => b.start - a.start || a.end - b.end);
+  // Only binders that *must* print alike can mask one another after
+  // freshening: fixed parameter-property keys, and native catch-var pairs.
+  // Their distinct identities may not be smuggled through the shadow.
+  const pairedVars = new Set(catchVars.values());
+  const ordered = [...scopes]
+    .map(([id, scope]) => {
+      const root = catchVars.get(id) ?? id;
+      const key = scopes.get(root)?.pinned;
+      let spelling = pairedVars.has(root) ? root : undefined;
+      if (key !== undefined) {
+        spelling = `key:${key}`;
+      }
+      return { id, start: scope.start, end: scope.end, spelling };
+    })
+    .sort((a, b) => b.start - a.start || a.end - b.end);
   const ownership = owners.finish();
   return {
     edits,
@@ -583,24 +612,29 @@ export function analyzeStaging(
         chunks: chunks.map((chunk) =>
           annotations
             .filter((a) => a.start >= chunk.start && a.end <= chunk.end)
-            .map((a) => ({ ...a, start: a.start - chunk.start, end: a.end - chunk.start })),
+            .map((a) => ({
+              ...a,
+              start: a.start - chunk.start,
+              end: a.end - chunk.start,
+              catchVar: a.role === "declare" ? catchVars.get(a.id) : undefined,
+            })),
         ),
         visible: holes.map((hole) => {
           const pos = projection.holeSites.get(hole.start) ?? map.closestGenerated(hole.start);
           const pinned = new Set<string>();
           const visible: string[] = [];
-          for (const [id, scope] of ordered) {
+          for (const scope of ordered) {
             if (
               pos < scope.start ||
               pos >= scope.end ||
-              (scope.pinned && pinned.has(scope.pinned))
+              (scope.spelling && pinned.has(scope.spelling))
             ) {
               continue;
             }
-            if (scope.pinned) {
-              pinned.add(scope.pinned);
+            if (scope.spelling) {
+              pinned.add(scope.spelling);
             }
-            visible.push(id);
+            visible.push(scope.id);
           }
           return visible;
         }),

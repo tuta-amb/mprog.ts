@@ -57,16 +57,17 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
   }
   let child: ast.Node | undefined;
   for (let n: ast.Node | undefined = use; n; child = n, n = n.parent) {
-    // Computed keys and heritage expressions run during object/class
-    // construction. Method parameters/bodies and instance-field initializers
-    // are deferred; crossing those edges cannot prove an application's const.
-    const immediateName =
+    // Decorator expressions, computed keys and heritage run at definition.
+    // Exempt only the immediate header edge: a callback inside a decorator,
+    // method parameter/body, or instance initializer is still a different region.
+    const immediateHeader =
       child !== undefined &&
-      ast.isComputedPropertyName(child) &&
-      (ast.isMethodDeclaration(n) ||
-        ast.isGetAccessorDeclaration(n) ||
-        ast.isSetAccessorDeclaration(n)) &&
-      n.name === child;
+      (ast.isDecorator(child) ||
+        (ast.isComputedPropertyName(child) &&
+          (ast.isMethodDeclaration(n) ||
+            ast.isGetAccessorDeclaration(n) ||
+            ast.isSetAccessorDeclaration(n)) &&
+          n.name === child));
     const instanceInitializer =
       ast.isPropertyDeclaration(n) &&
       n.initializer === child &&
@@ -74,7 +75,7 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
     if (
       ast.isSourceFile(n) ||
       ast.isModuleBlock(n) ||
-      (ast.isFunctionLike(n) && !immediateName) ||
+      (ast.isFunctionLike(n) && !immediateHeader) ||
       instanceInitializer
     ) {
       return false;

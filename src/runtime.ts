@@ -26,7 +26,11 @@ export interface BindingEdit {
   readonly meaning?: GlobalMeaning;
   /** TS parameter properties are simultaneously local bindings and observable keys. */
   readonly fixedKey?: boolean;
-  readonly role: "declare" | "ref" | "shorthand" | "bindShorthand" | "global";
+  readonly role: "declare" | "ref" | "global";
+  /** A shorthand key belongs to this syntax occurrence, not to its symbol. */
+  readonly key?: "object" | "binding";
+  /** Only a native catch parameter may share its printed name with this var. */
+  readonly catchVar?: string;
 }
 export interface QuoteMeta {
   readonly owners?: QuoteOwners;
@@ -44,6 +48,10 @@ interface Binding {
   fixedKey?: boolean;
   id?: string;
   owner?: string;
+  spelling?: Binding;
+}
+function printed(b: Binding) {
+  return b.spelling ?? b;
 }
 type Piece =
   | string
@@ -158,8 +166,6 @@ export function createRuntime(options: RuntimeOptions = {}) {
   const reserved = new Set(options.reservedNames);
   const shadowed = new Set(options.shadowedGlobals);
   const reflection = createReflectionFrame(options.typeArgs);
-  // Every invocation gets its own dynamic stack; only the current hole's
-  // lexical environment is inherited by the code constructing nested quotes.
   function quote(
     kind: "expr",
     chunks: readonly string[],
@@ -241,7 +247,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         ) {
           throw new Error("Invalid or overlapping binding span in quote metadata");
         }
-        if (e.role === "declare" || e.role === "bindShorthand") {
+        if (e.role === "declare") {
           let binding = own.get(e.id);
           if (!binding) {
             binding = { hint: e.name, dynamic: false, fresh: true, fixedKey: e.fixedKey, id: e.id };
@@ -253,10 +259,34 @@ export function createRuntime(options: RuntimeOptions = {}) {
       }
       return ordered;
     });
+    // Both declarations stay distinct. Original JS syntax handles the
+    // hoisted var and the catch-local write when their *spelling* is shared.
+    for (const chunk of edits) {
+      for (const e of chunk) {
+        if (!e.catchVar) {
+          continue;
+        }
+        const caught = own.get(e.id);
+        const variable = own.get(e.catchVar);
+        if (!caught || !variable) {
+          throw new Error(
+            "A catch parameter and its var must be emitted from the same generated scope",
+          );
+        }
+        caught.spelling = variable;
+      }
+    }
     const atom = (b: Binding, decl: boolean) => {
       (decl ? bound : refs).add(b);
       parts.push({ bind: b, decl });
     };
+    function spliceIdentifier(b: Binding, declares: boolean) {
+      // Match the native projection: a hole is one complete token. Horizontal
+      // trivia cannot trigger ASI or change an adjacent member/call operator.
+      parts.push(" ");
+      atom(b, declares);
+      parts.push(" ");
+    }
     function append(tree: Tree, visible: Set<Binding>, site?: QuoteOwners["sites"][number]) {
       // Free references never bind by textual coincidence. Each insertion of
       // the *same* piece of syntax gets a new copy of its local declarations.
@@ -267,9 +297,15 @@ export function createRuntime(options: RuntimeOptions = {}) {
           // quote { ~{v} + 1 } must pass open syntax on to its real use.
           const closesHere =
             bound.has(b) || (b.id && own.has(b.id) && !bindingIn(parents, b.id, b));
-          const masksFixed =
-            b.fixedKey && [...visible].some((v) => bound.has(v) && v.fixedKey && v.hint === b.hint);
-          if (closesHere || masksFixed || (b.owner && site?.barriers.includes(b.owner))) {
+          const name = printed(b);
+          const masksName = [...visible].some((v) => {
+            const other = printed(v);
+            return (
+              bound.has(v) &&
+              (name === other || (name.fixedKey && other.fixedKey && name.hint === other.hint))
+            );
+          });
+          if (closesHere || masksName || (b.owner && site?.barriers.includes(b.owner))) {
             if (b.owner) {
               throw new Error(`${at}Splice would change the owner of its ${b.hint}`);
             }
@@ -291,6 +327,11 @@ export function createRuntime(options: RuntimeOptions = {}) {
       for (const b of tree.bound) {
         fresh.set(b, { ...b });
       }
+      for (const [old, copy] of fresh) {
+        if (old.spelling) {
+          copy.spelling = fresh.get(old.spelling) ?? old.spelling;
+        }
+      }
       if (tree.kind === "expr") {
         parts.push("(");
       }
@@ -299,7 +340,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
           typeof p !== "string" &&
           "global" in p &&
           p.meaning === "value" &&
-          [...visible].some((b) => bound.has(b) && b.fixedKey && b.hint === p.global)
+          [...visible].some(
+            (b) => bound.has(b) && printed(b).fixedKey && printed(b).hint === p.global,
+          )
         ) {
           throw new Error(
             `Global '${p.global}' would bind to a generated parameter property at this splice`,
@@ -327,16 +370,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (!b) {
             throw new Error(`Binding '${edit.name}' escaped its lexical scope`);
           }
-          if (edit.role === "shorthand" || edit.role === "bindShorthand") {
+          if (edit.key) {
             // Colon-form __proto__ is a prototype setter in an object literal;
             // shorthand is always an own data property, even for this key.
             const key =
-              edit.role === "shorthand" && edit.name === "__proto__"
+              edit.key === "object" && edit.name === "__proto__"
                 ? '["__proto__"]'
                 : s.slice(edit.start, edit.end);
             parts.push(key, ": ");
           }
-          atom(b, edit.role === "declare" || edit.role === "bindShorthand");
+          atom(b, edit.role === "declare");
         }
         pos = edit.end;
       }
@@ -363,7 +406,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (tt?.kind === "expr") {
             append(tt, visible, site);
           } else if (ident) {
-            atom(ident, false);
+            spliceIdentifier(ident, false);
           } else {
             parts.push("(", primitive(value), ")");
           }
@@ -397,7 +440,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
               "An identifier splice expects a token from freshIdentifier() in mprog.ts/meta",
             );
           }
-          atom(ident, true);
+          spliceIdentifier(ident, true);
           break;
         case "type": {
           if (!isTypeWitness(value)) {
@@ -449,7 +492,8 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     let n = 0;
     const names = new Map<Binding, string>();
-    function nameFor(b: Binding) {
+    function nameFor(binding: Binding) {
+      const b = printed(binding);
       if (b.fixedKey) {
         return b.hint;
       }
