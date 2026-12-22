@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -20,14 +19,18 @@ test("editor teardown flushes exit, sends EOF and waits for the process behind a
     // stdio. Exercise that topology on every platform, not just on Windows CI.
     const wrapper =
       'require("node:child_process").execFileSync(process.execPath, process.argv.slice(1), {stdio:"inherit"}); require("node:fs").writeFileSync("wrapper-done","reaped");';
-    const editor = await openEditor(root, () =>
-      spawn(process.execPath, ["-e", wrapper, peer, "0"], {
-        cwd: root,
-        stdio: "pipe",
-        windowsHide: true,
-      }),
-    );
+    const proc = spawn(process.execPath, ["-e", wrapper, peer, "0"], {
+      cwd: root,
+      stdio: "pipe",
+      windowsHide: true,
+    });
+    let observedClose = false;
+    proc.once("close", () => {
+      observedClose = true;
+    });
+    const editor = await openEditor(root, () => proc);
     await editor.close();
+    assert.ok(observedClose, "must wait for the wrapper’s actual Node close event");
     assert.equal(await readFile(join(root, "wrapper-done"), "utf8"), "reaped");
     assert.equal(await readFile(join(root, "teardown"), "utf8"), "exit + EOF");
   } finally {
@@ -111,19 +114,33 @@ for (const [mode, limit, stage, prior] of [
 }
 
 for (const mustTimeOut of [false, true]) {
-  const expected = mustTimeOut ? "reports a pipe-drain timeout" : "waits for its release";
-  test(`stdio inherited past server exit: the client ${expected}`, {
+  const expected = mustTimeOut ? "reports the pipe-drain deadline" : "waits for the event";
+  test(`withheld close notification after process exit: the client ${expected}`, {
     timeout: 15_000,
   }, async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "mprog editor inherited pipes "));
+    const root = await mkdtemp(join(tmpdir(), "mprog editor deferred close "));
     t.after(() => removeEditorFixture(root));
-    const proc = spawn(process.execPath, [peer, "leave-pipes-open"], {
+    const proc = spawn(process.execPath, [peer, "0"], {
       cwd: root,
       stdio: "pipe",
       windowsHide: true,
     });
-    const exited = once(proc, "exit");
     const editor = await openEditor(root, () => proc, mustTimeOut ? { pipeDrainMs: 150 } : {});
+
+    // Fault injection at the Node event boundary, not an assertion about OS
+    // handle inheritance. The genuine peer exits and all physical stdio closes.
+    // Hold *only* delivery of its real close event (and its original arguments)
+    // to observers. Listening for exit instead of close must fail this control.
+    const emit = proc.emit.bind(proc);
+    const actualClose = new Promise<() => void>((observed) => {
+      t.mock.method(proc, "emit", (event: string | symbol, ...args: unknown[]) => {
+        if (event === "close") {
+          observed(() => emit(event, ...args));
+          return true;
+        }
+        return emit(event, ...args);
+      });
+    });
     let settled = false;
     const closing = editor
       .close()
@@ -131,19 +148,19 @@ for (const mustTimeOut of [false, true]) {
       .finally(() => {
         settled = true;
       });
+    const release = await actualClose;
     try {
-      await Promise.race([exited, closing]);
-      // Let all promise reactions to 'exit' finish before examining the client.
-      await nextTurn();
-      assert.equal(settled, false, "closing an editor must not abandon an inherited pipe");
+      assert.equal(proc.exitCode, 0, "the actual peer has already exited cleanly");
+      await nextTurn(); // Allow any promise reactions to process exit to finish.
+      assert.equal(settled, false, "exit alone must never complete editor teardown");
       if (mustTimeOut) {
-        await delay(350);
+        await delay(350); // Outlast the 150 ms drain deadline while delivery stays gated.
       }
     } finally {
-      await writeFile(join(root, "release-pipes"), "release");
+      release();
     }
     const outcome = await closing;
-    assert.equal(await readFile(join(root, "pipes-released"), "utf8"), "done");
+    assert.equal(await readFile(join(root, "teardown"), "utf8"), "exit + EOF");
     if (mustTimeOut) {
       assert.ok(outcome instanceof Error);
       assert.match(outcome.message, /waiting for inherited language-server stdio to close/);

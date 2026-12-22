@@ -1,6 +1,5 @@
 // Lifecycle fault controls, not substitutes for the real editor acceptance tests.
-import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createMessageConnection,
@@ -32,14 +31,6 @@ async function runPeer(mode: string) {
   if (mode === "linger-after-exit") {
     await delay(15_000);
   }
-  if (mode === "leave-pipes-open") {
-    // The server itself exits. A second process inherits its stdout/stderr
-    // until the test releases it, exactly the case 'exit' alone cannot cover.
-    spawn(process.execPath, [process.argv[1], "pipe-holder"], {
-      stdio: ["ignore", "inherit", "inherit"],
-      windowsHide: true,
-    }).unref();
-  }
   writeFileSync("teardown", "exit + EOF");
   rpc.dispose();
   process.exitCode = Number(mode) || 0;
@@ -51,12 +42,5 @@ async function runPeer(mode: string) {
 
 // Even a broken client must not strand a fault-control process in CI.
 const watchdog = setTimeout(() => process.exit(73), 20_000);
-if (process.argv[2] === "pipe-holder") {
-  while (!existsSync("release-pipes")) {
-    await delay(20);
-  }
-  writeFileSync("pipes-released", "done");
-} else {
-  await runPeer(process.argv[2]);
-}
+await runPeer(process.argv[2]);
 clearTimeout(watchdog);
