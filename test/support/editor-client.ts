@@ -1,6 +1,6 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import module from "node:module";
 import path, { join } from "node:path";
 import url, { pathToFileURL } from "node:url";
@@ -174,8 +174,43 @@ export async function openEditor(
     stderr += s;
   });
   rpc.onRequest("workspace/configuration", (p: { items: unknown[] }) => p.items.map(() => null));
-  rpc.onRequest("client/registerCapability", () => null);
-  rpc.onRequest("client/unregisterCapability", () => null);
+  // The fixture owns all disk edits. Deliver those events explicitly using
+  // the server's registrations, not an OS watch on someone else's temp tree.
+  // TS 7.1 otherwise disables watching on Linux but starts a recursive
+  // in-process watcher on Windows and macOS and closes it during shutdown.
+  interface Watch {
+    globPattern: string; // relativePatternSupport is intentionally not advertised.
+    kind?: number;
+  }
+  interface Registration {
+    id: string;
+    method: string;
+    registerOptions?: { watchers?: Watch[] };
+  }
+  const watchMethod = "workspace/didChangeWatchedFiles";
+  const watches = new Map<string, Watch[]>();
+  const pendingWatches = new Map<() => boolean, () => void>();
+  rpc.onRequest("client/registerCapability", (p: { registrations: Registration[] }) => {
+    for (const r of p.registrations) {
+      if (r.method === watchMethod) {
+        watches.set(r.id, r.registerOptions?.watchers ?? []);
+      }
+    }
+    for (const [matches, resolve] of pendingWatches) {
+      if (matches()) {
+        resolve();
+      }
+    }
+    return null;
+  });
+  rpc.onRequest("client/unregisterCapability", (p: { unregisterations: Registration[] }) => {
+    for (const r of p.unregisterations) {
+      if (r.method === watchMethod) {
+        watches.delete(r.id);
+      }
+    }
+    return null;
+  });
   rpc.onRequest("workspace/diagnostic/refresh", () => null);
   rpc.onNotification("window/logMessage", (p) => {
     logs += String(p.message) + "\n";
@@ -202,7 +237,11 @@ export async function openEditor(
         rootUri,
         workspaceFolders: [{ name: "fixture", uri: rootUri }],
         capabilities: {
-          workspace: { configuration: true, workspaceFolders: true },
+          workspace: {
+            configuration: true,
+            workspaceFolders: true,
+            didChangeWatchedFiles: { dynamicRegistration: true },
+          },
           textDocument: {
             synchronization: { dynamicRegistration: true },
             diagnostic: { dynamicRegistration: true },
@@ -242,6 +281,31 @@ export async function openEditor(
     async open(uri: string, text: string, languageId = "typescript") {
       await rpc.sendNotification("textDocument/didOpen", {
         textDocument: { uri, languageId, version: 1, text },
+      });
+    },
+    async changeOnDisk(file: string, text: string) {
+      const change = 2; // Both LSP WatchKind.Change and FileChangeType.Changed.
+      // Watch registration is asynchronous even after diagnostics has returned.
+      // Gate the edit on the matching registration, never on a guessed delay.
+      const matched = () =>
+        [...watches.values()].some((group) =>
+          group.some(
+            (w) => ((w.kind ?? 7) & change) !== 0 && path.matchesGlob(file, w.globPattern),
+          ),
+        );
+      if (!matched()) {
+        const registered = new Promise<void>((resolve) => {
+          pendingWatches.set(matched, resolve);
+        });
+        try {
+          await wait(registered, 5000, `file-change watch registration for ${file}`);
+        } finally {
+          pendingWatches.delete(matched);
+        }
+      }
+      await writeFile(file, text);
+      await rpc.sendNotification(watchMethod, {
+        changes: [{ uri: pathToFileURL(file).href, type: change }],
       });
     },
     async change(uri: string, text: string, version: number) {

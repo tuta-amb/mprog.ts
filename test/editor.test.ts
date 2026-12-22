@@ -320,6 +320,37 @@ test("the native caller gets erased syntax inputs, author docs and modes; the sp
   assert.equal(didExecute(), false);
 });
 
+test("a saved change to an unopened macro updates its open caller via a registered file watch", {
+  timeout: 30000,
+}, async (t) => {
+  const source = [
+    'import type { Quote } from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function value(): Quote<number> { return quote { 1 }; }",
+    "",
+  ].join("\n");
+  const caller =
+    'import { value } from "./definition.tmacro" with {type:"macro"};\n' +
+    "export const result: number = value();\n";
+  const { editor, callerUri, file, didExecute } = await project(t, source, caller);
+  assert.deepEqual(await editor.diagnostics(callerUri), []);
+  await editor.changeOnDisk(
+    file,
+    source.replace("Quote<number>", "Quote<string>").replace("{ 1 }", '{ "one" }'),
+  );
+  assert.ok(
+    (await editor.diagnostics(callerUri)).some((d) => d.code === 2322),
+    "the stored macro changed from number to string while its caller stayed open",
+  );
+  await editor.changeOnDisk(file, source);
+  assert.deepEqual(
+    await editor.diagnostics(callerUri),
+    [],
+    "restoring the saved ABI clears the error",
+  );
+  assert.equal(didExecute(), false);
+});
+
 test("an invalid contract never exposes an implementation as its caller view", () => {
   const source = [
     'import type { Quote } from "mprog.ts/meta";',
