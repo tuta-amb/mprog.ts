@@ -1,0 +1,64 @@
+# The result of a macro is its public result
+
+**Stage C proposal, not a shipped guarantee.** This is the implementation contract for [G07](quality-gates.md), with the declaration handoff to G12. The [language contract](../SPEC.md) is unchanged. No new author annotation, runtime helper, type language or TypeScript fork.
+
+If `wide(): Quote<string>` emits `"x"`, the program evaluates the string `"x"`, but the caller still sees **string**. These are two separate checks:
+
+1. Did the actual emitted expression implement the instantiated result promised at this call?
+2. Does replacing the call preserve what the rest of the program sees, including overload selection, declarations and control-flow analysis?
+
+A cast alone does not prove (1); `satisfies` alone does not prove (2). Neither permits a compiler to execute an expression to discover its type.
+
+## Freeze what the caller knew
+
+Use the same checked project, options and native TypeScript version as the caller. Prepare the nonexecuting caller projection, including only the specified simple assertion-const annotation promotion. Validate the whole caller before invoking a builder. For each macro application, keep its origin, canonical export, native resolved signature and its actual type arguments. Obtain `R` from `getReturnTypeOfSignature` on **that** signature, not the definition's unsubstituted annotation, a new inference from generated syntax, or the surrounding expected type. This matters for an ignored result and for type arguments inferred from return context alone. Record relevant unchanged enclosing overload declarations/instantiations and captured contextual evidence, not just the return type of the outermost expression.
+
+Check the application-facing formal and result types for retained build-only identities **after** instantiation, as well as checking public definitions, generic constraints/defaults and their dependencies. Do this for original and surviving generated calls. A statically visible discarded child still gets its signature checked; it does *not* get invoked to test its hypothetical output. Every demanded output must pass the result check, even in an expression statement.
+
+Use the canonical meta declarations in this project. Follow bound type arguments, relevant aliases and the application-facing declaration closure, including signature/predicate results and members. Reuse native types and the declaration dependency walker, with a visited set and a bound; if closure cannot be established, report it. Never implement a parallel conditional-type evaluator. For example, the return of `empty<T>(): Quote<T[]>` instantiated with `Hidden = Quote<number>` is a perfectly legal TS array; its native element has a brand property rooted in the canonical declaration, even though the array prints as `Hidden[]`. A different user interface with a property named `quote` is not that brand. A release-time grep for `.tmacro` will not catch the ignored call. This gate does not claim to make deliberate user `any` or false assertions sound.
+
+## Share a reifier, not a printed type
+
+Use the same short-lived type witness and binding/origin machinery as reflection. Prefer a real source type or accessible alias with verified meaning at the destination. Otherwise ask the native checker for `typeToTypeNode(R, site, …)` and the native printer for a *candidate*. Reparse it in its actual lexical and module context. Verify its references against the intended declarations, including type vs value vs namespace, private/unique identities and ordinary module resolution. Certify the original signature's instantiation and the rebound type under one live native checker; for example, an erased scratch type at an equivalent lexical site leaves the original call in place for comparison. Recheck binding anchors when the final edit moves. Numeric type/symbol IDs are not cross-snapshot evidence. Never retain a stale checker or interpret `typeToString` as program text.
+
+A useful alternative for a single canonical macro signature is a native return-type query on its faithfully rebound callable, explicitly instantiated with certified arguments. The non-generic signature or a named argument will often give the very same native type. Do not copy a structurally printed argument and assume equality: fresh anonymous types can have different native IDs even with identical displays. Preserve named declaration provenance. For genuinely anonymous structural syntax use the native serialization, check the rebound references and native relations, and check the actual surrounding signatures/declarations. Mutual assignability alone is not a certificate of identity (e.g. `any`), and adding a local alias is invalid if a parameter's scope or a flow-sensitive type query changes there. If no faithful representation can be certified, give a located error suggesting a nameable application type. No substitute `any`, invented import, absolute machine path or private type clone.
+
+## Check in place; seal only after proof
+
+Carry a private compiler-owned record for each expansion: original site and revision, certified `R`, expression interval and captured occurrences. Do not recognize checks by matching user-written source against a special string. A strict data child is checked and sealed *before* its parent observes it. Revalidate after surviving nested macros expand; a check in an intermediate snapshot cannot authorize arbitrary later text.
+
+**Ordinary case.** In a check-only snapshot, use a native constrained identity application in the original expression slot. Schematically, with fresh binders and a certified type at both occurrences of `R`:
+
+```ts
+(function<A extends (R)>(value: A): (R) { return value; })(E)
+```
+
+The operand is still at the call site, **not** moved into a new function body. Check its ordinary native diagnostics and its capture ledger. The constraint contextualizes fresh callbacks; inference of `A` admits an already-typed structural subtype with extra members. The outer expression presents the promised `R`, so callers do not re-infer from the child's literal. A function expression avoids the generic-arrow/parenthesized-return parser ambiguity for named aliases. Check the bound native node and signature; this function is *never executed or emitted*.
+
+As an independent relation check in this snapshot, let `S` be the type of the **uncast operand**, and `A` the inferred argument on this exact synthesized signature. Require native `isTypeAssignableTo(S, A)` and `isTypeAssignableTo(A, R)`; reject unknown signatures and error recovery. Checking `S → R` alone rejects fresh wider records; checking only `A → R` can silently accept a failed inference that fell back to the constraint. Also require uncompromised checking of the generated operand and witness. A `// @ts-ignore` over a bad proof can suppress its only diagnostic; a nested unresolved name can recover as `any` even when the root type isn't erroneous. Do not certify code under `noCheck` or a file/directive that masks the proof. Use a fully checked internal copy or diagnose that precise uncheckable invocation. Do not remove unrelated user diagnostics or globally disable their source directives.
+
+After proof, remove the synthetic application and use a checked, erased seal such as `((E) as R)` where a seal is needed. Rebind using native TS: contextual parameters, overload results and origin bindings must still agree. Preserve the public *value* boundary where reference semantics differ (external callee/tag or `typeof`), without detaching a method invoked **inside** a fragment. Generated JS evaluates `E` only as the macro requested; it has no identity helper or extra runtime call. A user-authored lookalike is ordinary code and cannot authorize a seal, data admission or erasure.
+
+**Already exact / flow-sensitive case.** Prefer literal replacement if the correctly grouped generated expression is already natively the certified `R` and its reference/flow semantics match the public call. In particular, for the standalone call in `if (!x) panic(die);` with public return `never`, check the actual emitted direct `die()` in that statement slot. Require the genuine bound call, its native `never` return, the capture/owner evidence and a successful check of the following source. Do **not** wrap the *whole* call in parentheses, a cast, a comma or the check-only function: even seemingly inert outer parentheses can defeat TS narrowing. Use exact native analysis, not a hard-coded function name or a hand-coded flow checker. If a promised observable effect cannot be preserved, diagnose at the original call. Do not invent an extra throwing call.
+
+Finally check the whole final program under the caller's options. A macro dropping a captured assignment may invalidate a later use; report the original use and expansion trace rather than resurrecting a side effect or filtering its TS code. Compare selected declaration origins and instantiations of surviving affected calls (even overloads returning the same type), contextual callbacks, and the public declaration surface. Map offsets/occurrences through edits; the same numeric start offset can belong to two nested calls. Release only checked JS and requested declarations, never proof snapshots. Keep the previous good artifacts on failure.
+
+## An erased callable still has a type
+
+Distinguish the native `TypeQueryNode` naming the actual imported macro from the runtime `TypeOfExpression`. An exported `type F = typeof times` or `ReturnType<typeof validator<Person>>` may survive. A runtime `console.log(typeof times)` or escaped function does not. A same-spelling unrelated local is untouched.
+
+When such a type use survives, replace its marked import with a collision-free **ambient** callable witness for the *canonical caller signature*, not the builder. Rebind each verified type query to that witness. Preserve generics, constraints/defaults, parameter modes after erasure, predicates, and dependencies via ordinary accessible type declarations/imports. Keep the file a module. No JS binding or runtime macro import is introduced. If a declaration would need an inaccessible/private dependency, fail there; do not leave a dangling import to a mapped supplemental file. Check emitted declarations and a clean consumer with no macro module installed, library checking on. Compare callable/overload/predicate behavior, not unnormalized bytes of declarations that necessarily differed in their erased import.
+
+## Native controls and release evidence
+
+Small probes on TypeScript **7.1.2** produced these observations; they are not a claim Stage C has landed.
+
+| Probe | Observation / regression gate |
+| --- | --- |
+| `pick("x"): 1; pick(string): 2` consuming a public `string` | Native original and sealed forms selected the wide signature, emitted `chosen: 2` and `result: string`. Bare `"x"` and `satisfies string` selected the first overload and declared a literal. Real expansion with a caller requiring `2` reproduced TS2322 before this fix. |
+| Records, callbacks, tuples | For `{x:1,y:"two"}` vs `{x:number}`, direct native `S → R` was false, but both constrained proof relations were true. A missing/wrong field, wrong literal, wrong callback return, and reversed tuple failed the first relation; an inferred callback parameter had type `number`. The same tests must pass through the real builder and final checker. |
+| Native flow | `die()` and `(die)()` after `if (!x)` narrowed the subsequent `x`. `(die())`, `die() as never`, `die() satisfies never`, and the proof-call wrapper all yielded TS18048. Test the unwrapped real expansion, a deliberately invalid follow-on use and dropped assignment. |
+| Type identity and brand | The native type-node builder qualified an exported shadowed type with `import("./dep").Shape` where display text was just `Shape`. A genuinely private dependency could still print a shadowable local name. Require declaration provenance or reject. `empty<Hidden>()` reproduced an invalid acceptance before the post-instantiation gate; `empty<number>()` is the positive control. |
+| Type-only callable | Native ambient callable witnesses gave no executable binding; a separate consumer successfully narrowed `unknown` with the preserved instantiated assertion-function type. Real expansion previously rejected both type and value uses indiscriminately. Keep a runtime-`typeof` rejection, and break an ambient dependency to prove the consumer check can fail. |
+
+Run the red/green cases through the installed CLI, native checker and declaration emit; execute positive JS and check it has no runtime dependency on this mechanism. Test both the explicitly annotated assertion const and the checked build-only promotion, with an unrelated error left intact. Failure spans belong to real source, with the macro invocation and expansion origin, not an invented helper in a virtual file.
