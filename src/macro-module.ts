@@ -93,7 +93,6 @@ function initialize(
 /** One prepared module per build; one active lexical frame per invocation. */
 export async function prepareMacroModule(filename: string, source: string) {
   const { contract, lowering, bindings } = analyzeMacroDefinition(filename, source);
-  let builders: Builders | undefined;
   let active: Runtime | undefined;
   function frame(): Runtime {
     if (!active) {
@@ -111,6 +110,38 @@ export async function prepareMacroModule(filename: string, source: string) {
       },
     }),
   });
+  // A ready module's builder may fail repeatedly, but evaluating its module
+  // body has one sticky outcome per build, including the original exception.
+  let initialization:
+    | { phase: "unstarted" | "initializing" }
+    | { phase: "ready"; builders: Builders }
+    | { phase: "failed"; reason: unknown } = { phase: "unstarted" };
+  function builders() {
+    switch (initialization.phase) {
+      case "ready":
+        return initialization.builders;
+      case "failed":
+        throw initialization.reason;
+      case "initializing":
+        throw new Error(`Re-entered macro module initialization: ${filename}`);
+      default:
+        break;
+    }
+    initialization = { phase: "initializing" };
+    try {
+      const ready = initialize(
+        filename,
+        [...bindings, lowerMacro(source, lowering)].join("\n"),
+        lowering.runtimeName,
+        host,
+      );
+      initialization = { phase: "ready", builders: ready };
+      return ready;
+    } catch (reason) {
+      initialization = { phase: "failed", reason };
+      throw reason;
+    }
+  }
   function invokeAnnotated(
     name: string,
     args: readonly unknown[],
@@ -129,13 +160,7 @@ export async function prepareMacroModule(filename: string, source: string) {
     });
     active = runtime;
     try {
-      builders ??= initialize(
-        filename,
-        [...bindings, lowerMacro(source, lowering)].join("\n"),
-        lowering.runtimeName,
-        host,
-      );
-      const fn = builders[name];
+      const fn = builders()[name];
       return runtime.renderAnnotated(fn(...args));
     } catch (e) {
       throw new Error(

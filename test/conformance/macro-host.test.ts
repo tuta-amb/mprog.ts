@@ -52,3 +52,63 @@ test("builder state is shared by its calls, but never by distinct builds", async
     assert.deepEqual(result.default, [1, 2, true]);
   }
 });
+
+function rootFailure(run: () => unknown) {
+  try {
+    run();
+  } catch (error) {
+    let root: unknown = error;
+    while (root instanceof Error && root.cause !== undefined) {
+      root = root.cause;
+    }
+    assert.ok(root instanceof Error);
+    assert.equal(root.message, "registry setup failed");
+    return root;
+  }
+  assert.fail("expected the module initializer to throw");
+}
+
+test("failed initialization runs once per build, even when its first failure was caught", async (t) => {
+  const log = t.mock.method(console, "info", () => {});
+  const source =
+    meta +
+    `
+    console.info("registry setup");
+    throw new Error("registry setup failed");
+    export function read(): Quote<number> { return quote { 1 }; }`;
+  const reasons = [];
+  for (let build = 0; build < 2; build++) {
+    const module = await prepareMacroModule("registry.tmacro", source);
+    const first = rootFailure(() => module.invoke("read", [], {}));
+    const again = rootFailure(() => module.invoke("read", [], {}));
+    reasons.push([first, again]);
+  }
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [["registry setup"], ["registry setup"]],
+  );
+  for (const [first, again] of reasons) {
+    assert.equal(again, first);
+  }
+  assert.notEqual(reasons[0][0], reasons[1][0]);
+});
+
+test("a caught callable failure does not poison or reinitialize a ready module", async (t) => {
+  const log = t.mock.method(console, "info", () => {});
+  const module = await prepareMacroModule(
+    "ready.tmacro",
+    meta +
+      `
+    console.info("ready setup"); let attempts = 0;
+    export function read(): Quote<number> {
+      if (++attempts === 1) throw new Error("try the builder again");
+      return quote { ~{attempts} };
+    }`,
+  );
+  assert.throws(() => module.invoke("read", [], {}), /try the builder again/u);
+  assert.equal(readValue(module.invoke("read", [], {})), 2);
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [["ready setup"]],
+  );
+});
