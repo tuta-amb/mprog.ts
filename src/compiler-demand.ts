@@ -1,4 +1,4 @@
-import * as ast from "typescript/ast";
+import type * as ast from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { constantValue } from "./compiler-constants.ts";
@@ -34,6 +34,7 @@ export function nextInvocation(
   checker: Checker,
   file: string,
   ledger: CaptureLedger,
+  verifyAlias?: (declaration: ast.VariableDeclaration) => void,
 ): Ready {
   const active = new Set<ast.CallExpression>();
   let call = root;
@@ -56,11 +57,14 @@ export function nextInvocation(
         if (parameters[i]?.mode === "syntax") {
           suspended.push(i);
         } else {
-          args[i] = constantValue(checker, expr, (dependency) => {
-            const resolved = calls.get(dependency);
-            if (resolved) {
-              throw new NeedsChild(resolved);
-            }
+          args[i] = constantValue(checker, expr, {
+            verifyAlias,
+            demand(dependency) {
+              const resolved = calls.get(dependency);
+              if (resolved) {
+                throw new NeedsChild(resolved);
+              }
+            },
           });
         }
       }
@@ -76,31 +80,4 @@ export function nextInvocation(
     }
     return { call, module, args, strictChild: call !== root };
   }
-}
-
-/** A direct macro call produces a value, not an ECMAScript Reference.
- * Most consumer contexts already perform GetValue; these distinguish the two. */
-export function needsValueBoundary(call: ast.CallExpression): boolean {
-  let n: ast.Expression = call;
-  while (n.parent) {
-    const p = n.parent;
-    if (
-      (ast.isParenthesizedExpression(p) ||
-        ast.isAsExpression(p) ||
-        ast.isNonNullExpression(p) ||
-        ast.isTypeAssertion(p) ||
-        ast.isExpressionWithTypeArguments(p) ||
-        ast.isSatisfiesExpression(p)) &&
-      p.expression === n
-    ) {
-      n = p;
-      continue;
-    }
-    return (
-      (ast.isTypeOfExpression(p) && p.expression === n) ||
-      (ast.isCallExpression(p) && p.expression === n) ||
-      (ast.isTaggedTemplateExpression(p) && p.tag === n)
-    );
-  }
-  return false;
 }

@@ -1,5 +1,6 @@
 import * as ast from "typescript/ast";
 import type { Checker, Symbol as NativeSymbol } from "typescript/sync";
+import { transparentOperand } from "./compiler-expression.ts";
 
 const K = ast.SyntaxKind;
 type Atom = string | number | boolean | bigint | null | undefined;
@@ -10,6 +11,7 @@ const numeric = (v: Constant): v is number | bigint =>
 
 export class ConstantAdmissionError extends Error {
   readonly node: ast.Node;
+  readonly reason: string;
   constructor(node: ast.Node, reason: string, cause?: ConstantAdmissionError) {
     super(
       reason +
@@ -19,6 +21,7 @@ export class ConstantAdmissionError extends Error {
       cause ? { cause } : undefined,
     );
     this.node = node;
+    this.reason = cause?.reason ?? reason;
   }
 }
 function fail(node: ast.Node, reason = "expected a compile-time constant"): never {
@@ -27,18 +30,6 @@ function fail(node: ast.Node, reason = "expected a compile-time constant"): neve
 function finite(node: ast.Node, v: number): number {
   return Number.isFinite(v) ? v : fail(node, "expected a finite numeric constant");
 }
-function wrapper(n: ast.Expression): ast.Expression | undefined {
-  if (
-    ast.isParenthesizedExpression(n) ||
-    ast.isAsExpression(n) ||
-    ast.isSatisfiesExpression(n) ||
-    ast.isNonNullExpression(n) ||
-    ast.isTypeAssertion(n)
-  ) {
-    return n.expression;
-  }
-}
-
 /** Source order proves completion only after proving the execution region.
  * A deferred body, namespace or another switch clause is not that region. */
 function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): boolean {
@@ -47,8 +38,7 @@ function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): 
     !ast.isVariableDeclarationList(list) ||
     (list.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const ||
     (decl.flags & ast.NodeFlags.Ambient) !== 0 ||
-    !ast.isVariableStatement(list.parent) ||
-    !ast.isIdentifier(decl.name)
+    !ast.isVariableStatement(list.parent)
   ) {
     return false;
   }
@@ -118,12 +108,28 @@ const binary = new Set<ast.SyntaxKind>([
 export function constantValue(
   checker: Checker,
   input: ast.Expression,
-  demand?: (node: ast.CallExpression) => void,
+  proof?: {
+    readonly demand: (node: ast.CallExpression) => void;
+    readonly verifyAlias?: (declaration: ast.VariableDeclaration) => void;
+  },
 ): Constant {
   const active = new Set<number>();
   // Cache only completed immutable aliases, in this one snapshot/read.
   const aliases = new Map<number, Atom>();
   let nodes = 0;
+  function checked(node: ast.Expression): void {
+    // A native recovery type can arrive via a suppressed type alias outside
+    // this expression. It is not the ordinary, deliberately authored TS any.
+    if (
+      checker.getTypeAtLocation(node).isErrorType() ||
+      checker.getContextualType(node)?.isErrorType()
+    ) {
+      fail(
+        node,
+        "cannot certify data with a TypeScript error-recovery type; fix its type declaration",
+      );
+    }
+  }
   function binding(n: ast.Identifier, sym: NativeSymbol | undefined, depth: number): Atom {
     if (sym && checker.isUndefinedSymbol(sym)) {
       return undefined;
@@ -133,6 +139,7 @@ export function constantValue(
       !sym ||
       !decl ||
       !ast.isVariableDeclaration(decl) ||
+      !ast.isIdentifier(decl.name) ||
       !decl.initializer ||
       active.has(sym.id) ||
       !initializedBefore(decl, n)
@@ -145,6 +152,8 @@ export function constantValue(
     if (aliases.has(sym.id)) {
       return aliases.get(sym.id);
     }
+    proof?.verifyAlias?.(decl);
+    checked(decl.name);
     active.add(sym.id);
     try {
       const value = read(decl.initializer, depth + 1);
@@ -159,7 +168,9 @@ export function constantValue(
       if (error instanceof ConstantAdmissionError && error.node !== n) {
         throw new ConstantAdmissionError(
           n,
-          "the binding's initializer is not an admissible compile-time constant",
+          "the binding's initializer is not an admissible compile-time constant (" +
+            error.reason +
+            ")",
           error,
         );
       }
@@ -173,7 +184,10 @@ export function constantValue(
       return fail(n, "constant expression exceeds the nesting or size budget");
     }
     const inner = (x: ast.Expression) => read(x, depth + 1);
-    const nested = wrapper(n);
+    // Check only materialized nodes. A missing optional property or an arm
+    // not visited by the lazy operators imposes no extra value dependency.
+    checked(n);
+    const nested = transparentOperand(n);
     if (nested) {
       return inner(nested);
     }
@@ -201,7 +215,7 @@ export function constantValue(
     if (ast.isVoidExpression(n)) {
       let operand = n.expression;
       for (let i = depth; i < 128; i++) {
-        const nested = wrapper(operand);
+        const nested = transparentOperand(operand);
         if (!nested) {
           break;
         }
@@ -227,6 +241,7 @@ export function constantValue(
           ast.isIdentifier(p.name) &&
           !p.objectAssignmentInitializer
         ) {
+          checked(p.name);
           entries.push([
             p.name.text,
             binding(p.name, checker.getShorthandAssignmentValueSymbol(p), depth),
@@ -336,7 +351,7 @@ export function constantValue(
       }
     }
     if (ast.isCallExpression(n)) {
-      demand?.(n);
+      proof?.demand(n);
     }
     return fail(n);
   }

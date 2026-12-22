@@ -29,6 +29,8 @@ export interface VerbatimSpan {
   stage: number;
 }
 export interface Projection {
+  /** Exact native placeholder for each original splice, not its relocated operand. */
+  holeSites: ReadonlyMap<number, number>;
   text: string;
   /** End of projected implementation, immediately before synthetic declarations. */
   implementationEnd: number;
@@ -74,6 +76,7 @@ export {};
 export function projectMacro(source: string): Projection {
   const { roots, quotes, diagnostics, names } = readMacro(source);
   const relocated: Projection["relocated"] = [];
+  const holeSites = new Map<number, number>();
   const p = helperPrefix(source, names);
   const spans: VerbatimSpan[] = [];
   let text = "";
@@ -113,6 +116,7 @@ export function projectMacro(source: string): Projection {
     const name = q && bindings.get(q)?.get(h);
     text += " "; // `typeof~{value}` must not merge with a synthetic identifier.
     if (h.category === "type" || name !== undefined) {
+      holeSites.set(h.start, text.length);
       relocated.push({ sourceStart: h.bodyStart, sourceEnd: h.bodyEnd, generatedUse: text.length });
       text += (name ?? `${p}type<typeof ${p}t${h.start}>`) + " ";
       return;
@@ -120,6 +124,7 @@ export function projectMacro(source: string): Projection {
     if (h.groupCall) {
       text += "(";
     }
+    holeSites.set(h.start, text.length);
     text += p + (h.category === "stmt" ? "stmt" : "expr") + "((";
     contents(h, stage - 1);
     text += h.groupCall ? "\n)))" : "\n))";
@@ -164,7 +169,7 @@ export function projectMacro(source: string): Projection {
   body(0, source.length, roots, 0);
   const implementationEnd = text.length;
   text += declarations(p);
-  return { text, implementationEnd, spans, quotes, diagnostics, relocated };
+  return { text, implementationEnd, spans, quotes, diagnostics, relocated, holeSites };
 }
 
 /**
