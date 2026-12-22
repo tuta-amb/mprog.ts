@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { transformMacro } from "../src/mapper.ts";
-import { type CompletionList, openEditor, type Position } from "./support/editor-client.ts";
+import {
+  type CompletionList,
+  openEditor,
+  type Position,
+  removeEditorFixture,
+} from "./support/editor-client.ts";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -123,7 +128,7 @@ async function project(t: TestContext, source: string, caller: string) {
     try {
       await editor?.close();
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeEditorFixture(root);
     }
   });
   await mkdir(join(root, "node_modules"));
