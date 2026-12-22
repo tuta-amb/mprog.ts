@@ -135,8 +135,24 @@ function bindingScope(decl: ast.Node): ast.Node {
   }
   return p;
 }
+// In a type query TS represents the 'this' keyword as an Identifier. It
+// denotes the value receiver; its resolved class/parameter is not a new name.
+function isQueriedThis(n: ast.Node): boolean {
+  if (!ast.isIdentifier(n) || n.text !== "this") {
+    return false;
+  }
+  let name: ast.EntityName = n;
+  while (ast.isQualifiedName(name.parent) && name.parent.left === name) {
+    name = name.parent;
+  }
+  return ast.isTypeQueryNode(name.parent) && name.parent.exprName === name;
+}
+
 function nonReference(n: ast.Identifier): boolean {
   const p = n.parent;
+  if (n.text === "this" && ast.isParameterDeclaration(p) && p.name === n) {
+    return true; // This pseudo-parameter is erased by TS, never freshened into a JS argument.
+  }
   if (
     (ast.isPropertyAccessExpression(p) && p.name === n) ||
     (ast.isQualifiedName(p) && p.right === n) ||
@@ -276,10 +292,19 @@ export function analyzeStaging(
     const related = cause && sourceLocation(cause, "Declared here.");
     diagnostics.push({ ...location, code, related: related ? [related] : [] });
   }
-  function receiverOwner(n: ast.Node) {
+  function receiverOwner(n: ast.Node, meaning: "value" | "type" = "value") {
     let current = n;
     while (current.parent && !ast.isSourceFile(current)) {
       const parent = current.parent;
+      // A class and its members do not provide a receiver for the expressions
+      // that decorate them. Nested ordinary functions have already been seen.
+      if (ast.isDecorator(current)) {
+        const cls = ast.isClassLikeDeclaration(parent) ? parent : parent.parent;
+        if (ast.isClassLikeDeclaration(cls)) {
+          current = cls;
+          continue;
+        }
+      }
       // A member's key is evaluated while constructing the object/class, not
       // by calling its method or initializing a field on an instance. Only
       // bypass these owners on the *name* edge; defaults and bodies keep them.
@@ -300,9 +325,22 @@ export function analyzeStaging(
         continue;
       }
       if (
-        (ast.isFunctionLike(parent) && !ast.isArrowFunction(parent)) ||
-        ast.isClassLikeDeclaration(parent)
+        ast.isClassLikeDeclaration(parent) ||
+        (meaning === "type" && ast.isInterfaceDeclaration(parent))
       ) {
+        return parent;
+      }
+      if (
+        ast.isFunctionLike(parent) &&
+        !ast.isArrowFunction(parent) &&
+        !ast.isFunctionOrConstructorTypeNode(parent) &&
+        (meaning === "value" || ("body" in parent && parent.body))
+      ) {
+        // A polymorphic 'this' in a member names its containing type, not
+        // the method or the runtime value passed in that method's this slot.
+        if (meaning === "type" && ast.isClassLikeDeclaration(parent.parent)) {
+          return parent.parent;
+        }
         return parent;
       }
       current = parent;
@@ -314,17 +352,18 @@ export function analyzeStaging(
       ? c.getShorthandAssignmentValueSymbol(p)
       : c.getSymbolAtLocation(n);
   }
-  function checkReceiver(n: ast.Node, mapped: { start: number; stage: number }) {
+  function checkReceiver(n: ast.Node, mapped: { start: number; stage: number }, query: boolean) {
     // Projection arrows don't supply a receiver. Shorthand {arguments} has
     // the same value symbol as a bare read, distinct from its property key.
-    if (ast.isIdentifier(n) && lexicalSymbol(n)?.declarations.length) {
+    if (ast.isIdentifier(n) && n.text === "arguments" && lexicalSymbol(n)?.declarations.length) {
       return;
     }
     // TS resolves new.target to its actual constructor/function, even when
     // anonymous. The 'target' token is *not* a lexical identifier to rename.
-    const nativeOwner = ast.isMetaProperty(n)
-      ? c.getSymbolAtLocation(n)?.declarations[0]?.resolve()
-      : undefined;
+    const nativeOwner =
+      ast.isMetaProperty(n) || query
+        ? c.getSymbolAtLocation(n)?.declarations[0]?.resolve()
+        : undefined;
     const owner = nativeOwner ?? receiverOwner(n);
     const atHole = witness.receiver(mapped.start, owner);
     const actual = atHole ? receiverOwner(atHole) : owner;
@@ -334,6 +373,46 @@ export function analyzeStaging(
         "MP_STAGE",
         `Stage error: '${n.getText()}' cannot capture a receiver across stages`,
         actual && (nameOf(actual) ?? actual.getFirstToken()),
+      );
+    } else if (query && atHole && actual && actual !== receiverOwner(n)) {
+      report(
+        n,
+        "MP_STAGE",
+        "The moved witness would change the value receiver of 'typeof this'. Name its type explicitly.",
+        nameOf(actual) ?? actual.getFirstToken(),
+      );
+    }
+  }
+  function checkThisType(n: ast.ThisTypeNode, mapped: { start: number; stage: number }) {
+    // On an authored this-type node TS supplies its exact class/interface.
+    // A moved witness still has to be meaningful at its original hole; a new
+    // receiver/type boundary cannot reinterpret that checked native identity.
+    const symbol = c.getSymbolAtLocation(n);
+    const declared = symbol?.declarations[0]?.resolve();
+    const atHole = witness.receiver(mapped.start, declared);
+    const owner = atHole ? receiverOwner(atHole, "type") : declared;
+    const name = owner && (nameOf(owner) ?? owner.getFirstToken());
+    const binding = name?.getSourceFile() === file && map.fromGenerated(name.getStart());
+    if (binding && binding.stage !== mapped.stage) {
+      report(
+        n,
+        "MP_STAGE",
+        `Stage error: the polymorphic 'this' type cannot cross from stage ${binding.stage} to stage ${mapped.stage}. Name the application type or splice a type witness.`,
+        name,
+      );
+    } else if (
+      atHole &&
+      binding &&
+      symbol &&
+      !symbol.declarations.some((d) => d.resolve() === owner)
+    ) {
+      // A nested quote can return to the same numbered stage with a different
+      // class. A member checked against Builder is not evidence for App.
+      report(
+        n,
+        "MP_STAGE",
+        "The moved witness would change the owner of the polymorphic 'this' type. Name its type explicitly.",
+        name,
       );
     }
   }
@@ -353,19 +432,24 @@ export function analyzeStaging(
   }
   function walk(n: ast.Node): void {
     const mapped = map.fromGenerated(n.getStart());
+    const query = !!mapped && isQueriedThis(n);
     if (
       mapped &&
-      (n.kind === ast.SyntaxKind.ThisKeyword ||
+      (query ||
+        n.kind === ast.SyntaxKind.ThisKeyword ||
         n.kind === ast.SyntaxKind.SuperKeyword ||
         (ast.isMetaProperty(n) && n.keywordToken === ast.SyntaxKind.NewKeyword) ||
         (ast.isIdentifier(n) && n.text === "arguments" && !nonReference(n)))
     ) {
-      checkReceiver(n, mapped);
+      checkReceiver(n, mapped, query);
+    }
+    if (mapped && ast.isThisTypeNode(n)) {
+      checkThisType(n, mapped);
     }
     if (mapped && ast.isPrivateIdentifier(n)) {
       checkPrivateBrand(n, mapped);
     }
-    if (ast.isIdentifier(n) && mapped && !nonReference(n)) {
+    if (ast.isIdentifier(n) && mapped && !query && !nonReference(n)) {
       const p = n.parent;
       const shorthand = ast.isShorthandPropertyAssignment(p) && p.name === n;
       const projected = lexicalSymbol(n);

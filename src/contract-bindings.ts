@@ -53,21 +53,30 @@ function resolved(checker: Checker, symbol: TSSymbol | undefined) {
 function rootName(name: ts.EntityName): ts.Identifier {
   return ts.isIdentifier(name) ? name : rootName(name.left);
 }
-/** Native roles distinguish a type reference (including a qualified one) from
- * typeof, a computed key, or another value use of the exact same merged symbol. */
-function typeSide(name: ts.Identifier): boolean {
+/** In A.B.C the prefixes name scopes, not the types of A and B. In typeof
+ * A.B.C (or a computed key) the native context instead requires a value. */
+function meaningOfUse(name: ts.Identifier): SymbolFlags {
   const owner = name.parent;
   if (
     (ts.isTypeAliasDeclaration(owner) || ts.isInterfaceDeclaration(owner)) &&
     owner.name === name
   ) {
-    return true;
+    return SymbolFlags.Type;
   }
   let use: ts.Node = name;
   while (ts.isPropertyAccessOrQualifiedName(use.parent)) {
     use = use.parent;
   }
-  return ts.isPartOfTypeNode(use);
+  if (!ts.isPartOfTypeNode(use)) {
+    return SymbolFlags.Value;
+  }
+  if (
+    (ts.isQualifiedName(use) && use.right !== name) ||
+    (ts.isPropertyAccessExpression(use) && use.name !== name)
+  ) {
+    return SymbolFlags.Namespace;
+  }
+  return SymbolFlags.Type;
 }
 function typeDeclarationText(s: ts.Statement, types: ReadonlySet<LocalType>): string | undefined {
   if ((ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)) && types.has(s)) {
@@ -242,6 +251,16 @@ export class ContractBindings {
       }
       if (ts.isIdentifier(node)) {
         const ref = c.getSymbolAtLocation(node);
+        if (
+          ref?.declarations.some(
+            (d) => d.kind === ts.SyntaxKind.ImportEqualsDeclaration && d.path === this.file.path,
+          )
+        ) {
+          fail(
+            root,
+            `The public macro signature depends on local import-equals alias '${ref.name}'. Use a type alias (export type inside a namespace) or a direct type-only import instead.`,
+          );
+        }
         if (ref && this.changedFormals.has(ref.id)) {
           fail(
             root,
@@ -260,12 +279,24 @@ export class ContractBindings {
           if (this.canonical?.has(target.id)) {
             buildOnly();
           }
+          const meaning = meaningOfUse(node);
+          if (meaning === SymbolFlags.Namespace && target.flags & SymbolFlags.Namespace) {
+            // The required member is visited separately. Its own declaration
+            // supplies the namespace nesting, or its import was retained above.
+            return;
+          }
           for (const handle of target.declarations) {
+            if (handle.kind === ts.SyntaxKind.EnumMember && handle.path === this.file.path) {
+              fail(
+                root,
+                `The public macro signature depends on local enum member '${target.name}'; use an application enum from a type-only import instead`,
+              );
+            }
             if (
               (handle.kind === ts.SyntaxKind.FunctionDeclaration ||
                 handle.kind === ts.SyntaxKind.VariableDeclaration) &&
               target.flags & (SymbolFlags.Type | SymbolFlags.Namespace) &&
-              typeSide(node)
+              meaning === SymbolFlags.Type
             ) {
               continue;
             }

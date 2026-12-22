@@ -828,3 +828,172 @@ test("type/value merging does not erase a real value query or a class's nominal 
     assert.throws(() => contract.makeShim(src), /local value|application type/i);
   }
 });
+
+const qualifiedShapes = `import type * as M from "mprog.ts/meta";
+interface Shape { builderOnly:M.Quote<number> }
+namespace Shape {
+  export interface Child { value:string }
+  export interface Group { hiddenGroupBrand:M.Identifier }
+  export namespace Group { export type Leaf = {readonly tag:"leaf"} }
+}
+interface Payload extends Shape.Child, Shape.Group.Leaf {}
+`;
+
+test("a qualified type selects the namespace member, not the prefix's unrelated interface", () => {
+  const source =
+    qualifiedShapes +
+    `export function m(x:M.Quote<Shape.Child>):M.Quote<Shape.Child>{return x}
+export function deep(x:M.Quote<Payload>):M.Quote<Payload>{return x}`;
+  inProgram(
+    [
+      [pkg, ambient.loadMetaDeclarations()],
+      [definition, source],
+    ],
+    [definition],
+    clean,
+  );
+  const views = transformMacro(source);
+  assert.deepEqual(views.diagnostics, []);
+  const checked = checkMacroDefinition("qualified.tmacro", source);
+  assert.equal(views.text, checked.shim);
+  assert.doesNotMatch(checked.shim, /builderOnly|hiddenGroupBrand|mprog\.ts\/meta/);
+  const body = views.supplemental?.[0];
+  assert(body);
+  inProgram(
+    [
+      [pkg, ambient.loadMetaDeclarations()],
+      [definition, body.text],
+      [sig, checked.shim],
+      [
+        caller,
+        `
+    import {m,deep} from "./signature";
+    const value:string=m({value:"Ada"}).value;
+    const tag:"leaf"=deep({value:"Ada",tag:"leaf"}).tag;
+    // @ts-expect-error the member still requires a string
+    m({value:12});
+    // @ts-expect-error the merged interface is not the payload
+    m({builderOnly:123});
+    // @ts-expect-error the nested member still requires its tag
+    deep({value:"Ada"});
+  `,
+      ],
+    ],
+    [caller, definition],
+    clean,
+  );
+});
+
+test("using a merged interface itself still rejects its real build-only field at the boundary", () => {
+  for (const selected of ["Shape", "Shape.Group"]) {
+    const signature = `export function m(x:M.Quote<${selected}>):M.Quote<number>{throw 0}`;
+    const src = qualifiedShapes + signature;
+    const start = qualifiedShapes.length + signature.indexOf(selected);
+    inProgram(
+      [
+        [pkg, ambient.loadMetaDeclarations()],
+        [definition, src],
+      ],
+      [definition],
+      clean,
+    );
+    assert(
+      transformMacro(src).diagnostics?.some(
+        (d) =>
+          d.code === 1003 &&
+          d.start === start &&
+          d.length === selected.length &&
+          /build.only/.test(d.messageText),
+      ),
+    );
+    assert.throws(
+      () => checkMacroDefinition("direct.tmacro", src),
+      (e: unknown) =>
+        e instanceof MacroDefinitionError &&
+        e.diagnostics.some(
+          (d) =>
+            d.code === "MP_CONTRACT" &&
+            d.start === start &&
+            d.length === selected.length &&
+            /build.only/.test(d.message),
+        ),
+    );
+  }
+});
+
+test("an enum's merged namespace may supply an interface without projecting the local nominal enum", () => {
+  const prelude =
+    marker + "enum Axis { x } namespace Axis { export interface Label {text:string} } ";
+  const source = prelude + "export function m(x:Code<Axis.Label>):Code<Axis.Label>{return x}";
+  inProgram(
+    [
+      [pkg, ambient.loadMetaDeclarations()],
+      [definition, source],
+    ],
+    [definition],
+    clean,
+  );
+  const view = transformMacro(source);
+  assert.deepEqual(view.diagnostics, []);
+  assert.equal(checkMacroDefinition("axis.tmacro", source).shim, view.text);
+  assert.doesNotMatch(view.text, /enum Axis/);
+  inProgram(
+    [
+      [sig, view.text],
+      [caller, 'import {m} from "./signature"; const s:string=m({text:"axis"}).text;'],
+    ],
+    [caller],
+    clean,
+  );
+
+  for (const payload of ["Axis", "Axis.x", "typeof Axis.x"]) {
+    const bad = prelude + `export function n(x:Code<${payload}>):Code<number>{throw 0}`;
+    assert.throws(() => contract.makeShim(bad), /local (?:value|enum)|application type/i);
+  }
+});
+
+test("a file-local import-equals member gets a located workaround rather than a dangling namespace alias", () => {
+  const prefix =
+    marker +
+    "namespace Other { export interface Child {ok:boolean} } namespace Shape { export import Child = Other.Child } ";
+  const signature = "export function m(x:Code<Shape.Child>):Code<number>{throw 0}";
+  const source = prefix + signature;
+  const start = prefix.length + signature.indexOf("Shape.Child");
+  inProgram(
+    [
+      [pkg, ambient.loadMetaDeclarations()],
+      [definition, source],
+    ],
+    [definition],
+    clean,
+  );
+  const d = transformMacro(source).diagnostics?.find(
+    (d) => d.code === 1003 && d.start === start && d.length === "Shape.Child".length,
+  );
+  assert(d);
+  assert.match(d.messageText, /import.equals|import =/i);
+  assert.match(d.messageText, /type alias|export type/i);
+  assert.throws(
+    () => checkMacroDefinition("alias.tmacro", source),
+    (e: unknown) =>
+      e instanceof MacroDefinitionError &&
+      e.diagnostics.some(
+        (d) => d.code === "MP_CONTRACT" && d.start === start && d.length === "Shape.Child".length,
+      ),
+  );
+  const repaired = source.replace(
+    "export import Child = Other.Child",
+    "export type Child = Other.Child",
+  );
+  const view = transformMacro(repaired);
+  assert.deepEqual(view.diagnostics, []);
+  assert.equal(checkMacroDefinition("alias.tmacro", repaired).shim, view.text);
+  inProgram(
+    [
+      [sig, view.text],
+      [caller, 'import {m} from "./signature"; m({ok:true});'],
+    ],
+    [caller],
+    clean,
+  );
+});

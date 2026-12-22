@@ -483,3 +483,129 @@ test("receiver diagnostics in a computed method relate its authored key, not the
     "({[~{key}](v=~{arguments.length}){return v;}}) };}";
   expectsReceiver(source, source.indexOf("arguments"), "arguments", "[~{key}]");
 });
+
+test("polymorphic this is the native class type, not a type the consumer can reinterpret", () => {
+  const up =
+    imports +
+    "class Builder { make():Code<unknown>{return quote { (p: this) => p };} } " +
+    "export function m():Code<unknown>{ return new Builder().make(); }";
+  expectsReceiver(up, up.indexOf(": this") + 2, "this", "Builder");
+  const down =
+    imports +
+    "export function m():Code<unknown>{return quote { class C { f(){return ~{((a:this|null)=>a===null)(null)};} } };}";
+  expectsReceiver(down, down.indexOf("a:this") + 2, "this", "C");
+  definitions.checkMacroDefinition(
+    file,
+    imports +
+      "export function m():Code<unknown>{return quote { class C { f(a:this){return a;} } };}",
+  );
+  definitions.checkMacroDefinition(
+    file,
+    imports +
+      "export function m():Code<number>{return quote { (()=>{interface Clone{duplicate():this} return 1;})() };}",
+  );
+});
+
+test("a moved operand cannot exchange the builder's polymorphic this for a quoted class's type", () => {
+  const make = (template: string) =>
+    imports +
+    'import type {Type} from "mprog.ts/meta"; ' +
+    "class Builder { make(t:Type<number>):Code<unknown>{return quote { " +
+    template +
+    " };} } export function m():Code<number>{return quote {1};}";
+  const operand = "~{((_:this|null)=>t)(null)}";
+  const bad = make("class Inner { value=0 as " + operand + "; }");
+  expectsReceiver(bad, bad.indexOf("_:this") + 2, "this", "Inner");
+  // There is no new receiver in an arrow. The type belongs to Builder at stage 0.
+  definitions.checkMacroDefinition(file, make("(() => 0 as " + operand + ")()"));
+  definitions.checkMacroDefinition(
+    file,
+    make(
+      "class Inner { value=0 as ~{ (()=>{ class Local{ clone(a:this):this{return a;} } return t; })() };}",
+    ),
+  );
+});
+
+test("native rejection of a static polymorphic this type is not hidden by owner checking", () => {
+  const source =
+    imports +
+    "export function m():Code<object>{return quote {class C {static f(x:this){return x;}}};}";
+  assert.throws(
+    () => definitions.checkMacroDefinition(file, source),
+    (error: unknown) => {
+      assert.ok(error instanceof definitions.MacroDefinitionError);
+      assert.ok(
+        error.diagnostics.some(
+          (d) => d.code === "TS2526" && d.start === source.indexOf("x:this") + 2 && d.length === 4,
+        ),
+        error.message,
+      );
+      return true;
+    },
+  );
+});
+
+test("member and class decorator expressions evaluate in their surrounding lexical receiver", () => {
+  const make = (template: string) =>
+    imports +
+    'class Builder{ tag="outer"; make():Code<object>{return quote { ' +
+    template +
+    " };}} export function m():Code<object>{return new Builder().make();}";
+  for (const template of [
+    "class C { @((_:unknown, _c:ClassMethodDecoratorContext)=>{ void KEY; }) member(){} }",
+    "class C { @((_:unknown, _c:ClassFieldDecoratorContext)=>{ void KEY; }) field=1; }",
+    "(()=>{ @((_:unknown,_c:ClassDecoratorContext)=>{ void KEY; }) class C {} return C; })()",
+  ]) {
+    const bad = make(template.replace("KEY", "this.tag"));
+    expectsReceiver(bad, bad.indexOf("this.tag"), "this", "make");
+    definitions.checkMacroDefinition(file, make(template.replace("KEY", "~{this.tag}")));
+  }
+});
+
+test("an ordinary function inside a decorator still supplies its own receiver", () => {
+  const make = (value: string) =>
+    imports +
+    "export function m():Code<object>{return quote { class C { " +
+    "@((_:unknown,_c:ClassMethodDecoratorContext)=>{void (function local(this:unknown){return " +
+    value +
+    ";})();}) member(){} } };}";
+  const bad = make("~{!!this}");
+  expectsReceiver(bad, bad.indexOf("!!this") + 2, "this", "local");
+  definitions.checkMacroDefinition(file, make("!!this"));
+});
+
+test("a nested quote in a relocated operand cannot keep a type checked against the wrong class", () => {
+  const source =
+    imports +
+    'import type {Type} from "mprog.ts/meta"; ' +
+    "class Builder { builderOnly=1; make(t:Type<number>):Code<unknown>{return quote { class App { " +
+    "value=0 as ~{ (()=>{const q=quote { (p:this)=>p.builderOnly };return t;})() }; } };}} " +
+    "export function m():Code<number>{return quote {1};}";
+  expectsReceiver(source, source.indexOf("p:this") + 2, "this", "App");
+});
+
+test("receiver queries and the erased this parameter retain their native ABI in runnable output", async () => {
+  const { compileProject } = await import("../src/compiler.ts");
+  const result = await compileProject({
+    entry: "main.ts",
+    files: {
+      "m.tmacro":
+        imports +
+        "export function m():Code<number>{return quote { (()=>{ " +
+        "class C { n=40; read(x:typeof this.n){return x;} } " +
+        "function add(this:C, v:number){return this.read(this.n)+v;} return add.call(new C(),2); })() };}",
+      "main.ts": 'import {m} from "./m.tmacro" with {type:"macro"}; export const answer = m();',
+    },
+  });
+  const js = result.js["main.js"];
+  const out = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  assert.equal(out.answer, 42);
+});
+
+test("a moved typeof-this value query is checked against the receiving owner", () => {
+  const source =
+    imports +
+    'import type {Type} from "mprog.ts/meta"; class Builder{ k=1; make(t:Type<number>):Code<unknown>{ ' +
+    "return quote {class App {k=2; value=0 as ~{(()=>{type K=typeof this.k; return t;})()};}};}} export function m():Code<number>{return quote {1};}";
+  expectsReceiver(source, source.indexOf("typeof this") + "typeof ".length, "this", "App");
+});
