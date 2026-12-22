@@ -5,6 +5,9 @@ import { buildFixture } from "../support/build-fixture.ts";
 const operators = `import type { Quote } from "mprog.ts/meta";
   export function drop<T>(value: Quote<T>): Quote<number> { return quote { 0 }; }
   export function both(value: Quote<number>): Quote<number> { return quote { ~{value} + ~{value} }; }
+  export function once(value: Quote<number>): Quote<number> {
+    return quote { ((v: number) => v + v)(~{value}) };
+  }
   export function id<T>(value: Quote<T>): Quote<T> { return value; }
   export function strict<T>(value: T): Quote<number> { return quote { ~{Number(Boolean(value))} }; }
   export function add(a: number, b: number): Quote<number> { console.log("add"); return quote { ~{a + b} }; }
@@ -15,7 +18,8 @@ const ticks = `import type { Quote } from "mprog.ts/meta";
 const trap = `import type { Quote } from "mprog.ts/meta";
   throw Error("discarded module was initialized");
   export function danger(): Quote<number> { throw Error("discarded builder was called"); }`;
-const header = 'import { drop,both,id,strict,add,read } from "./op.tmacro" with {type:"macro"};';
+const header =
+  'import { drop,both,once,id,strict,add,read } from "./op.tmacro" with {type:"macro"};';
 const files = (app: string) => ({
   "op.tmacro": operators,
   "ticks.tmacro": ticks,
@@ -124,4 +128,45 @@ test("invalid operands remain native errors even if a syntax formal would discar
   assert.equal(build.status, 1, build.stdout);
   assert.match(build.stderr, /TS2345/u);
   assert.doesNotMatch(build.stdout, /init|tick|add/u);
+});
+
+test("strict demand observes the declared result type, directly and through a primitive alias", (t) => {
+  const project = buildFixture(t, {
+    "op.tmacro": `import { getTypeArg, type Quote } from "mprog.ts/meta";
+      export function wide(): Quote<string> { return quote { "x" }; }
+      export function observed<const T extends string>(value:T): Quote<string> {
+        const type = getTypeArg<T>();
+        return quote { ~{type.kind} };
+      }`,
+    "main.ts": `import {wide, observed} from "./op.tmacro" with {type:"macro"};
+      const alias = wide();
+      console.log(observed(wide()), observed(alias));`,
+  });
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "string string");
+});
+
+test("dropping, duplicating and binding syntax control application effects, not build effects", (t) => {
+  const project = buildFixture(
+    t,
+    files(`
+    let count = 0;
+    function next() { console.log("app read"); return ++count; }
+    console.log([drop(next()), count, both(next()), count, once(next()), count].join(","));
+  `),
+  );
+  const build = project.build();
+  assert.equal(build.status, 0, build.stderr);
+  assert.doesNotMatch(build.stdout, /app read/u);
+  const app = project.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.deepEqual(app.stdout.trim().split(/\r?\n/u), [
+    "app read",
+    "app read",
+    "app read",
+    "0,0,3,2,6,3",
+  ]);
 });

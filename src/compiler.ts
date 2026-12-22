@@ -171,10 +171,11 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       }
       return;
     }
-    const imp =
+    const symbol =
       ast.isCallExpression(n) && ast.isIdentifier(n.expression) && spellings.has(n.expression.text)
-        ? bindings.get(c.getSymbolAtLocation(n.expression)?.id ?? -1)
+        ? c.getSymbolAtLocation(n.expression)
         : undefined;
+    const imp = symbol && bindings.get(symbol.id);
     if (!imp || !ast.isCallExpression(n)) {
       n.forEachChild((child) => visit(child, underMacro));
       return;
@@ -429,8 +430,10 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           TypeFormatFlags.NoTruncation,
         );
         const start = node.getStart();
-        let before = needsValueBoundary(node) ? "((void 0, " : "((";
-        let after = `) satisfies (${contract}))`;
+        // Native checking and public type sealing are separate: a preceding
+        // primitive const alias must not reveal a narrower generated literal.
+        let before = needsValueBoundary(node) ? "(((void 0, " : "(((";
+        let after = `) satisfies (${contract})) as (${contract}))`;
         if (ready.strictChild) {
           // A constrained generic checks structural subtypes, including a fresh
           // object with extra fields, while contextualizing its argument. Give

@@ -48,7 +48,7 @@ export interface InvocationSite {
 export interface PreparedMacroModule {
   readonly shim: string;
   readonly typeParams: Readonly<Record<string, readonly string[]>>;
-  readonly parameters?: MacroShim["parameters"];
+  readonly parameters: MacroShim["parameters"];
   invokeAnnotated?(
     name: string,
     args: readonly unknown[],

@@ -47,7 +47,7 @@ export function nextInvocation(
     if (!module || !Object.hasOwn(module.typeParams, imp.name)) {
       throw new Error("Unknown macro " + imp.name + " in " + imp.module);
     }
-    const parameters = module.parameters?.[imp.name] ?? [];
+    const parameters = module.parameters[imp.name];
     const args: unknown[] = [];
     const suspended: number[] = [];
     try {
