@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { compileProject } from "../src/api.ts";
 import { createPhaseReporter, workerArguments } from "../src/worker-protocol.ts";
@@ -114,4 +117,124 @@ test("a forgotten interval cannot hold a successful dedicated worker alive", {
     timeoutMs: 12_000,
   };
   assert.match((await compileProject(options)).js["main.js"], /42/u);
+});
+
+test("a nonzero worker exit discards a completed result", { timeout: 20_000 }, async () => {
+  await assert.rejects(
+    compileProject(
+      body(
+        "declare const process:{exitCode:number}; export function value():Quote<number>{process.exitCode=17;return quote {42};}",
+      ),
+    ),
+    /worker.*(?:exit|clos).*(?:17)/iu,
+  );
+});
+
+test("malformed or duplicate worker messages cannot publish an unchecked result", {
+  timeout: 25_000,
+}, async () => {
+  for (const message of [
+    { unexpected: true },
+    { v: 1, kind: "result", rounds: 0, js: [["main.js", "throw Error()"]], expanded: [] },
+  ]) {
+    await assert.rejects(
+      compileProject(
+        body(
+          `declare const process:{send(v:unknown):void}; export function value():Quote<number>{process.send(${JSON.stringify(message)});return quote {42};}`,
+        ),
+      ),
+      /invalid|duplicate|protocol/iu,
+    );
+  }
+});
+
+test("a structural signal that cannot register never strands an idle worker", () => {
+  // Run from a separate supervisor so this test also detects a live handle
+  // after rejection; the bounded launcher closes its IPC on failure.
+  const api = new URL("../src/api.ts", import.meta.url).href;
+  const p = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+    import assert from 'node:assert/strict'; import {compileProject} from ${JSON.stringify(api)};
+    const signal={aborted:false,addEventListener(){throw Error('registration failed')},removeEventListener(){}};
+    await assert.rejects(compileProject({entry:'a.ts',files:{'a.ts':'export const a=1'},signal}),/registration failed/);
+    process.stdout.write('rejected');`,
+    ],
+    { timeout: 6000, windowsHide: true, encoding: "utf8" },
+  );
+  assert.ifError(p.error);
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal(p.stdout, "rejected");
+});
+
+test("public worker delivers original UTF-16 primary and related diagnostic spans", {
+  timeout: 20_000,
+}, async () => {
+  const input = body(
+    "/* 🌱 */\r\nconst data = 2;\r\nexport function value():Quote<number>{return quote {data + 1};}",
+  );
+  const { compileProject: inProcess } = await import("../src/compiler.ts");
+  const { MacroDefinitionError } = await import("../src/definition-diagnostic.ts");
+  const reference = await inProcess(input).then(
+    () => undefined,
+    (err: unknown) => err,
+  );
+  assert.ok(reference instanceof MacroDefinitionError);
+  assert.ok(
+    reference.diagnostics.some(
+      (d) =>
+        d.related.length && input.files["op.tmacro"].slice(d.start, d.start + d.length) === "data",
+    ),
+  );
+  await assert.rejects(compileProject(input), (actual: unknown) => {
+    assert.ok(actual instanceof MacroDefinitionError);
+    assert.equal(actual.message, reference.message);
+    assert.deepEqual(actual.diagnostics, reference.diagnostics);
+    return true;
+  });
+});
+
+test("a lost IPC channel stops the worker rather than waiting for its deadline", {
+  timeout: 20_000,
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mprog ipc close "));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+  const entered = join(dir, "entered");
+  const escaped = join(dir, "escaped");
+  const opts =
+    body(`declare const process:{getBuiltinModule(n:"node:fs"):{writeFileSync(path:string,text:string):void};once(event:"disconnect",cb:()=>void):void;disconnect():void};
+    export function value():Quote<number>{
+      const fs=process.getBuiltinModule("node:fs");fs.writeFileSync(${JSON.stringify(entered)},"");
+      process.once("disconnect",()=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2500);fs.writeFileSync(${JSON.stringify(escaped)},"");});
+      process.disconnect();return quote {42};
+    }`);
+  await assert.rejects(compileProject(opts), /worker.*(?:disconnect|clos)/iu);
+  assert.equal(existsSync(entered), true);
+  assert.equal(existsSync(escaped), false, "the disconnected worker continued its own work");
+});
+
+test("a supervisor's own IPC channel never becomes the compiler worker protocol", {
+  timeout: 20_000,
+}, async () => {
+  const api = new URL("../src/api.ts", import.meta.url).href;
+  const parent = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+    const {compileProject}=await import(${JSON.stringify(api)});
+    const {rounds,js}=await compileProject({entry:'app.ts',files:{'app.ts':'export default 42;'}});
+    const {default:value}=await import('data:text/javascript,'+encodeURIComponent(js['app.js']));
+    process.send({rounds,value},()=>process.disconnect());`,
+    ],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], timeout: 15_000, windowsHide: true },
+  );
+  const replies: unknown[] = [];
+  parent.on("message", (msg: unknown) => replies.push(msg));
+  assert.equal((await once(parent, "close"))[0], 0);
+  assert.deepEqual(replies, [{ rounds: 0, value: 42 }]);
 });

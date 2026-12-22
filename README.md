@@ -39,9 +39,9 @@ node dist/cli.js expand examples/validator/main.ts
 
 `expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` emits JavaScript. **All three commands execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
 
-Each explicit build runs in a fresh Node process. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
+Each explicit build runs in a fresh, noninteractive Node process. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
 
-This is not a sandbox. Macros have the build user's permissions and must finish their own external tools before returning. A deliberately detached or unjoined process can outlive its builder and keep a captured log stream open. Compose builders directly rather than starting a second explicit build inside one. Launched workers preserve explicit Node `--conditions`/`-C` labels and inherit `NODE_OPTIONS`; resolution conditions from Node configuration files are not supported.
+This is not a sandbox. Macros have the build user's permissions and must finish their own external tools before returning. A deliberately detached or unjoined process can outlive its builder and keep a captured log stream open. Compose builders directly rather than starting a second explicit build inside one. Launched workers preserve explicit Node `--conditions`/`-C` labels and inherit `NODE_OPTIONS`; launcher eval, debugger and loader arguments are not replayed. Node configuration files are not supported for worker launches.
 
 ## Choose what runs when
 

@@ -41,6 +41,9 @@ async function terminateTree(child: ChildProcess) {
   if (pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
+    throw new Error("Cannot confirm an owned build-worker PID");
+  }
   if (process.platform !== "win32") {
     // detached:true created this group; never address the caller's group.
     try {
@@ -83,6 +86,13 @@ export async function runBuild(
   }
   if (!validTimeout(timeoutMs)) {
     throw new RangeError("timeoutMs must be an integer between 1 and 2147483647");
+  }
+  if (
+    signal !== undefined &&
+    (typeof signal?.addEventListener !== "function" ||
+      typeof signal.removeEventListener !== "function")
+  ) {
+    throw new TypeError("signal must support abort listener registration and removal");
   }
   if (signal?.aborted) {
     throw new Error(`${entry}: build aborted before starting`);
@@ -143,22 +153,33 @@ export async function runBuild(
       reply = msg;
     }
   });
+  child.once("disconnect", () => {
+    // A worker may disconnect while user code is still running. Without a
+    // terminal frame there is no longer a path to a checked result.
+    if (!reply) {
+      stop(new Error(`${where()}: build worker disconnected without a result`));
+    }
+  });
   try {
-    signal?.addEventListener("abort", abort);
-    if (signal?.aborted) {
-      abort();
-    } else if (performance.now() >= deadline) {
-      timeout();
-    } else {
-      try {
+    try {
+      signal?.addEventListener("abort", abort);
+      if (signal?.aborted) {
+        abort();
+      }
+      if (performance.now() >= deadline) {
+        timeout();
+      }
+      if (!failure) {
         child.send(request, (error) => {
           if (error) {
             stop(error);
           }
         });
-      } catch (error) {
-        stop(new Error(`Cannot start build worker: ${text(error)}`));
       }
+    } catch (error) {
+      // Even a structurally valid caller-owned signal may throw while adding
+      // a listener. Never strand an already-forked worker awaiting its input.
+      stop(new Error(`Cannot start build worker: ${text(error)}`, { cause: error }));
     }
     await Promise.race([interrupted, closed]);
     // A busy caller may not have serviced the timer yet.
@@ -181,6 +202,7 @@ export async function runBuild(
           throw error;
         }
       } catch (error) {
+        child.channel?.unref();
         child.unref();
         throw new Error(`${text(failure)}; worker tree cleanup failed: ${text(error)}`, {
           cause: failure,
@@ -257,7 +279,7 @@ async function execute(message: unknown) {
 if (import.meta.main && process.send && process.env[workerMarker] === "1") {
   process.once("message", (message: unknown) => {
     execute(message).then(
-      () => process.exit(0),
+      () => process.exit(),
       () => process.exit(1),
     );
   });

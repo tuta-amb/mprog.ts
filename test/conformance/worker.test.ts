@@ -312,7 +312,11 @@ test("a real CLI wall deadline preserves the last good build and unrelated files
   const definition = join(dir, "op.tmacro");
   writeFileSync(definition, `${meta} export function outer(): Quote<number> {return quote {42};}`);
   const opts = { cwd: dir, encoding: "utf8" as const, timeout: 25_000, windowsHide: true };
+  const start = performance.now();
   const good = spawnSync(process.execPath, [cli, "build", "main.ts"], opts);
+  // Account for a cold native compiler on slower hosted runners. Success below
+  // requires proof that the actual initializer reached its blocking child.
+  const timeoutMs = Math.min(22_000, Math.max(8000, Math.ceil((performance.now() - start) * 3)));
   assert.ifError(good.error);
   assert.equal(good.status, 0, good.stderr);
   const out = join(dir, "dist");
@@ -330,11 +334,15 @@ test("a real CLI wall deadline preserves the last good build and unrelated files
     ),
   );
   writeFileSync(join(dir, "continue"), "");
-  const job = spawn(process.execPath, [cli, "build", "main.ts", "--timeout-ms", "8000"], {
-    cwd: dir,
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
+  const job = spawn(
+    process.execPath,
+    [cli, "build", "main.ts", "--timeout-ms", String(timeoutMs)],
+    {
+      cwd: dir,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    },
+  );
   const closed = once(job, "close");
   let stderr = "";
   let stdout = "";
@@ -347,10 +355,15 @@ test("a real CLI wall deadline preserves the last good build and unrelated files
   assert.ok(job.pid);
   writeFileSync(join(dir, "supervisor"), String(job.pid));
   try {
-    const [status] = await bounded(closed, 25_000, "CLI wall deadline");
+    const [status] = await bounded(closed, timeoutMs + 10_000, "CLI wall deadline");
     assert.equal(status, 1, stderr); // A build failure, not unknown option/usage.
     assert.match(stderr, /timed?\s*out|timeout|deadline/iu);
     assert.doesNotMatch(stderr, /unknown option|test watchdog/iu);
+    assert.ok(
+      existsSync(join(dir, "helper-ready")),
+      "deadline must stop the actual initializer, not merely a slow worker startup",
+    );
+    assert.match(stderr, /main\.ts:\d+:\d+/u);
     assert.equal(stdout, "");
     assert.deepEqual(readFileSync(join(out, "main.js")), before);
     assert.equal(readFileSync(join(out, "user.txt"), "utf8"), "keep");

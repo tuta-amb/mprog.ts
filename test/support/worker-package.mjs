@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 /** Reuse the existing genuine tarball install. No source paths or symlinks to
  * the compiler are available to the consumer or to its spawned worker. */
 export async function checkInstalledWorker(t, { consumer, installed, work, npm, node }) {
+  const bin = JSON.parse(await readFile(join(installed, "package.json"), "utf8")).bin.mprog;
   await t.test("public signal and timeout need no DOM or Node ambient types", async () => {
     const dir = join(consumer, "worker types");
     await mkdir(dir);
@@ -135,7 +136,6 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
       export default [selected(),hostPid()] as const;`,
       );
 
-      const bin = JSON.parse(await readFile(join(installed, "package.json"), "utf8")).bin.mprog;
       const workerPids = [];
       function launch(args, nodeOptions) {
         const p = spawnSync(process.execPath, args, {
@@ -230,6 +230,50 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
           "installed macro unexpectedly ran in the launcher itself",
         );
       }
+    },
+  );
+  await t.test(
+    "installed expand leaves raw logs on stderr and application logging untouched",
+    async () => {
+      const dir = join(consumer, "worker streams");
+      await mkdir(dir);
+      await writeFile(
+        join(dir, "app.ts"),
+        'import {answer} from "./answer.tmacro" with {type:"macro"}; console.log("application",answer());',
+      );
+      const definition = join(dir, "answer.tmacro");
+      const author =
+        'import type {Quote} from "mprog.ts/meta"; export function answer():Quote<number>{return quote {42};}';
+      const logging =
+        'declare const process:{getBuiltinModule(name:"node:fs"):{writeSync(fd:number,text:string):void}}; const fs=process.getBuiltinModule("node:fs"); fs.writeSync(1,"raw stdout\\n"); fs.writeSync(2,"raw stderr\\n");';
+      function command(verb) {
+        const p = spawnSync(process.execPath, [join(installed, bin), verb, "app.ts"], {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 30_000,
+          windowsHide: true,
+        });
+        assert.ifError(p.error);
+        return p;
+      }
+      await writeFile(definition, author);
+      const quiet = command("expand");
+      assert.equal(quiet.status, 0, quiet.stderr);
+      await writeFile(definition, author + logging);
+      const loud = command("expand");
+      assert.equal(loud.status, 0, loud.stderr);
+      assert.equal(loud.stdout, quiet.stdout);
+      assert.match(loud.stderr, /raw stdout\r?\nraw stderr/u);
+      const build = command("build");
+      assert.equal(build.status, 0, build.stderr);
+      assert.equal(build.stdout.trim(), "raw stdout");
+      assert.equal(node(["dist/app.js"], dir).trim(), "application 42");
+      await writeFile(definition, author + logging + 'throw Error("late packed failure");');
+      const failed = command("expand");
+      assert.equal(failed.status, 1, failed.stderr);
+      assert.equal(failed.stdout, "");
+      assert.match(failed.stderr, /raw stdout/u);
+      assert.match(failed.stderr, /late packed failure/u);
     },
   );
 }
