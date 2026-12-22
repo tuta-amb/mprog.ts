@@ -96,3 +96,22 @@ test("the build narrows an unannotated validator result without hiding other dia
   assert.equal(built.first([{ name: "Alice" }]), "ALICE");
   await assert.rejects(compile(source + 'const unrelated: number = "no";'), /TS2322/);
 });
+
+for (const [form, row] of [
+  ["literal-key Record", 'Record<"score" | "age", number>'],
+  ["Pick", 'Pick<{score:number; age:number; other:string}, "score" | "age">'],
+  ["computed and quoted keys", '{["score"]:number; "age":number}'],
+  [
+    "closed remapped keys",
+    `{[P in "stable" | "other" as P extends "stable" ? "score" : K]: number}`,
+  ],
+] as const) {
+  test(`the actual validator checks both numeric fields expressed with ${form}`, async () => {
+    const { check } = await load(
+      `type Row<K extends string> = ${row}; export const check = make<Row<"age">>(1);`,
+    );
+    check([{ score: 7, age: 22 }]);
+    assert.throws(() => check([{ score: 7 }]), /number in age at index 0/u);
+    assert.throws(() => check([{ score: "no", age: 22 }]), /number in score at index 0/u);
+  });
+}

@@ -205,3 +205,44 @@ test("primitive expression nodes remain valid property-access receivers", () => 
   assert.equal(expression(rt.render(rt.quote("expr", ["", ".toFixed(1)"], [() => 3]))), "3.0");
   assert.equal(expression(rt.render(rt.quote("expr", ["", ".length"], [() => "abc"]))), 3);
 });
+
+test("reflecting a field's type or optionality need not ask for its name or type syntax", () => {
+  const rt = createRuntime();
+  const requested: string[] = [];
+  const number = {
+    kind: "number",
+    name: "number",
+    fields: [],
+    members: [],
+    get syntax() {
+      requested.push("type syntax");
+      return "number";
+    },
+  };
+  const field = {
+    get name() {
+      requested.push("field name");
+      return "value";
+    },
+    kind: "number",
+    type: number,
+    optional: false,
+  };
+  const row = rt.type("Row", {
+    kind: "object",
+    name: "Row",
+    syntax: "Row",
+    fields: [field],
+    members: [],
+  });
+  try {
+    assert.equal(row.fields.length, 1);
+    assert.equal(row.fields[0].optional, false);
+    assert.equal(row.fields[0].type.kind, "number");
+    assert.deepEqual(requested, []);
+    assert.equal(row.fields[0].name, "value");
+    assert.deepEqual(requested, ["field name"]);
+  } finally {
+    rt.close();
+  }
+});
