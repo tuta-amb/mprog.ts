@@ -9,6 +9,35 @@ import { transformMacro } from "../src/mapper.ts";
 import { openEditor, type CompletionList, type Position } from "./support/editor-client.ts";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
+
+/** Compare the original document, not the LSP server's choice of URI escaping.
+ * Fold only a Windows drive letter: even Windows can use case-sensitive folders. */
+function refersToFile(uri: string, file: string, windows = process.platform === "win32"): boolean {
+  // A virtual document can have the same path but a different query or fragment.
+  if (/[?#]/.test(uri)) return false;
+  let path: string;
+  try { path = fileURLToPath(uri, {windows}); }
+  catch { return false; } // Non-file URI, malformed escape, encoded path separator, etc.
+  const drive = (p: string) => windows ? p.replace(/^[a-z]:/i, d => d.toUpperCase()) : p;
+  return drive(path) === drive(file);
+}
+
+test("definition URIs may encode a Windows drive or punctuation, never a different document", () => {
+  const file = String.raw`D:\work!\Case #.tmacro`;
+  const uri = "file:///d%3A/work%21/Case%20%23.tmacro";
+  assert.ok(refersToFile(uri, file, true));
+  for (const other of [
+    uri.replace("d%3A", "e%3A"), uri.replace("work", "Work"), uri.replace("Case", "case"),
+    uri + ".0.ts", uri + "?virtual", uri + "#supplemental", uri.replace("file:", "mprog:"),
+    uri.replace("work%21/", "work%21%2F"),
+  ]) assert.equal(refersToFile(other, file, true), false, other);
+  const unc = String.raw`\\server\Share\Case.tmacro`;
+  assert.ok(refersToFile("file://server/Share/Case.tmacro", unc, true));
+  assert.equal(refersToFile("file://elsewhere/Share/Case.tmacro", unc, true), false);
+  assert.ok(refersToFile("file:///D:/work%21/Case.tmacro", "/D:/work!/Case.tmacro", false));
+  assert.equal(refersToFile("file:///d:/work%21/Case.tmacro", "/D:/work!/Case.tmacro", false), false);
+});
+
 function pos(text: string, offset: number): Position {
   const lines = text.slice(0, offset).split("\n");
   return { line: lines.length - 1, character: lines.at(-1)!.length };
@@ -51,7 +80,8 @@ function accept(text: string, list: CompletionList, label: string, start: number
 /** A real consumer project: its own mapper configuration, unlocked editor buffers,
  * and an initializer that would leave evidence on disk if a macro were loaded. */
 async function project(t: TestContext, source: string, caller: string) {
-  const root = await mkdtemp(join(tmpdir(), "mprog editor "));
+  // Node and the native LSP can spell this same directory as "!" and "%21".
+  const root = await mkdtemp(join(tmpdir(), "mprog editor! "));
   const file = join(root, "definition.tmacro");
   const callerPath = join(root, "app.ts");
   const uri = pathToFileURL(file).href;
@@ -108,10 +138,14 @@ test("native edits fix an unsaved unfinished quote in original UTF-16 coordinate
   assert.deepEqual(await editor.diagnostics(uri), [], "completed quote should typecheck in its supplemental view");
   assert.deepEqual(await editor.diagnostics(callerUri), [], "caller should see the erased return type");
   const locs = await editor.definitions(callerUri, pos(caller, caller.lastIndexOf("getter") + 2));
-  const loc = (Array.isArray(locs) ? locs : [locs]).find(d => d?.uri === uri);
-  assert.ok(loc, "definition must resolve into the original macro, not a virtual file");
+  const locations = Array.isArray(locs) ? locs : locs ? [locs] : [];
+  const detail = `expected the original document ${uri}; native definitions: ${JSON.stringify(locs)}`;
+  assert.ok(locations.length, detail);
   const def = complete.indexOf("getter");
-  assert.deepEqual(loc.range, {start: pos(complete, def), end: pos(complete, def + "getter".length)});
+  for (const loc of locations) {
+    assert.ok(refersToFile(loc.uri, file), detail);
+    assert.deepEqual(loc.range, {start: pos(complete, def), end: pos(complete, def + "getter".length)}, detail);
+  }
   const wrong = complete.replace("p.name", "p.missing");
   await editor.change(uri, wrong, 4);
   const missing = (await editor.diagnostics(uri)).find(d => d.code === 2339);
