@@ -96,3 +96,18 @@ test("the build narrows an unannotated validator result without hiding other dia
   assert.equal(built.first([{ name: "Alice" }]), "ALICE");
   await assert.rejects(compile(source + 'const unrelated: number = "no";'), /TS2322/);
 });
+
+test("the validator rejects a sparse array even if its prototype supplies a valid row", async () => {
+  const { check } = await load("interface Row { name: string } export const check = make<Row>(2);");
+  const rows = [{ name: "first" }, { name: "second" }];
+  check(rows);
+  // Give this single array its own prototype; never mutate Array.prototype.
+  const inherited = Object.create(Array.prototype, { 1: { value: { name: "inherited" } } });
+  Object.setPrototypeOf(rows, inherited);
+  check(rows); // A non-default prototype does not make an own element a hole.
+  assert.equal(Reflect.deleteProperty(rows, "1"), true);
+  assert.equal(rows.length, 2);
+  assert.equal(Object.hasOwn(rows, 1), false);
+  assert.equal(rows[1].name, "inherited");
+  assert.throws(() => check(rows), /sparse|index 1|missing.*element/iu);
+});
