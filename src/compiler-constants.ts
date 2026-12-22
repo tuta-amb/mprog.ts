@@ -1,5 +1,6 @@
 import * as ast from "typescript/ast";
 import type { Checker, Symbol as NativeSymbol } from "typescript/sync";
+import { transparentOperand } from "./compiler-expression.ts";
 
 const K = ast.SyntaxKind;
 type Atom = string | number | boolean | bigint | null | undefined;
@@ -27,18 +28,6 @@ function fail(node: ast.Node, reason = "expected a compile-time constant"): neve
 function finite(node: ast.Node, v: number): number {
   return Number.isFinite(v) ? v : fail(node, "expected a finite numeric constant");
 }
-function wrapper(n: ast.Expression): ast.Expression | undefined {
-  if (
-    ast.isParenthesizedExpression(n) ||
-    ast.isAsExpression(n) ||
-    ast.isSatisfiesExpression(n) ||
-    ast.isNonNullExpression(n) ||
-    ast.isTypeAssertion(n)
-  ) {
-    return n.expression;
-  }
-}
-
 /** Source order proves completion only after proving the execution region.
  * A deferred body, namespace or another switch clause is not that region. */
 function initializedBefore(decl: ast.VariableDeclaration, use: ast.Identifier): boolean {
@@ -177,7 +166,7 @@ export function constantValue(
       return fail(n, "constant expression exceeds the nesting or size budget");
     }
     const inner = (x: ast.Expression) => read(x, depth + 1);
-    const nested = wrapper(n);
+    const nested = transparentOperand(n);
     if (nested) {
       return inner(nested);
     }
@@ -205,7 +194,7 @@ export function constantValue(
     if (ast.isVoidExpression(n)) {
       let operand = n.expression;
       for (let i = depth; i < 128; i++) {
-        const nested = wrapper(operand);
+        const nested = transparentOperand(operand);
         if (!nested) {
           break;
         }

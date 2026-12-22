@@ -15,7 +15,8 @@ import {
 import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
-import { type MacroApplication, needsValueBoundary, nextInvocation } from "./compiler-demand.ts";
+import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
+import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import { dataWitnessPrefix, verifiesDataWitness, verifyBoundaries } from "./compiler-proof.ts";
 import { reflect } from "./compiler-reflect.ts";
 import type {
@@ -148,8 +149,7 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       ast.isCallExpression(n) &&
       n.expression.kind === ast.SyntaxKind.ImportKeyword &&
       n.arguments[0] &&
-      ast.isStringLiteral(n.arguments[0]) &&
-      n.arguments[0].text.endsWith(".tmacro")
+      literalSpecifier(n.arguments[0])?.endsWith(".tmacro")
     ) {
       throw at(n, "Cannot dynamically import a compile-time module at runtime");
     }
