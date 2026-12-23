@@ -5,8 +5,6 @@ import {
   type Checker,
   isErrorType,
   isLiteralType,
-  type Signature,
-  SignatureKind,
   SymbolFlags,
   type Type,
   TypeFlags,
@@ -55,6 +53,48 @@ export function builderReference(project: HostProject, expr: ts.Expression) {
   return actual?.declarations.length === 1
     ? exported(project, actual.declarations[0].resolve())
     : undefined;
+}
+
+// Only follow value-preserving syntax and immutable, inferred aliases. A
+// callable type (even typeof inner<number>) can describe a different value.
+function callTarget(project: HostProject, call: ts.CallExpression) {
+  let value = call.expression;
+  let typeArguments = call.typeArguments;
+  const seen = new Set<ts.VariableDeclaration>();
+  while (true) {
+    if (ts.isParenthesizedExpression(value) || ts.isNonNullExpression(value)) {
+      value = value.expression;
+      continue;
+    }
+    if (ts.isExpressionWithTypeArguments(value)) {
+      typeArguments ??= value.typeArguments;
+      value = value.expression;
+      continue;
+    }
+    if (!ts.isIdentifier(value)) {
+      return;
+    }
+    const macro = builderReference(project, value);
+    if (macro) {
+      return { macro, typeArguments };
+    }
+    const symbol = project.checker.getSymbolAtLocation(value);
+    const d = symbol?.declarations.length === 1 && symbol.declarations[0].resolve();
+    if (
+      !d ||
+      !ts.isVariableDeclaration(d) ||
+      !ts.isIdentifier(d.name) ||
+      d.type ||
+      !d.initializer ||
+      !ts.isVariableDeclarationList(d.parent) ||
+      (d.parent.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const ||
+      seen.has(d)
+    ) {
+      return;
+    }
+    seen.add(d);
+    value = d.initializer;
+  }
 }
 
 function literalOrIntrinsic(t: Type) {
@@ -142,15 +182,13 @@ export function hostCalls(
   const calls: HostCall[] = [];
   const edits: Rewrite[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
-  function plan(
-    n: ts.CallExpression | ts.ExpressionWithTypeArguments,
-    sig: Signature | undefined,
-    span: ts.Node,
-  ) {
-    const macro = builderReference(project, n.expression);
-    if (!macro) {
+  function plan(n: ts.CallExpression) {
+    const target = callTarget(project, n);
+    if (!target) {
       return;
     }
+    const { macro, typeArguments } = target;
+    const span = n.expression;
     const from = map.fromGenerated(span.getStart());
     const to = map.fromGenerated(span.end - 1);
     if (from?.stage !== 0 || !to) {
@@ -165,6 +203,7 @@ export function hostCalls(
         message,
         related: [],
       });
+    const sig = c.getResolvedSignature(n);
     if (!sig || sig.declaration?.resolve() !== macro.declaration) {
       report(
         "This macro requires a direct call or a native-certified specialization of its actual declaration.",
@@ -191,7 +230,7 @@ export function hostCalls(
         }
         slots.push({ outer: outer.id, index });
       } else {
-        const source = n.typeArguments?.[i];
+        const source = typeArguments?.[i];
         if (!literalOrIntrinsic(t) && !(source && explicitlyClosed(c, source))) {
           report(
             "This builder type argument needs an unsupported generic substitution. Forward a parameter directly, supply an independently closed type, or pass a Type witness to an ordinary helper.",
@@ -204,26 +243,21 @@ export function hostCalls(
     const lines = unit.source.slice(0, from.start).split(/\r\n|[\r\n\u2028\u2029]/u);
     const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
     const idx = calls.push({ target: macro.id, slots, location }) - 1;
-    edits.push({ start: from.start, end: to.start + 1, text: `${runtimeName}.bind(${idx})` });
+    // Read the actual callee at the original evaluation point, including
+    // its TDZ check. Leave every non-call use to TypeScript's native erasure.
+    const callee = unit.source.slice(from.start, to.start + 1);
+    edits.push({
+      start: from.start,
+      end: to.start + 1,
+      text: `${runtimeName}.bind(${idx},${callee})`,
+    });
   }
   function visit(n: ts.Node) {
     if (n.getStart() >= unit.projection.implementationEnd) {
       return;
     }
-    if (
-      ts.isCallExpression(n) &&
-      map.fromGenerated(n.getStart())?.stage === 0 &&
-      builderReference(project, n.expression)
-    ) {
-      plan(n, c.getResolvedSignature(n), n.expression);
-    } else if (
-      ts.isExpressionWithTypeArguments(n) &&
-      !ts.isHeritageClause(n.parent) &&
-      map.fromGenerated(n.getStart())?.stage === 0 &&
-      builderReference(project, n.expression)
-    ) {
-      const sigs = c.getSignaturesOfType(c.getTypeAtLocation(n), SignatureKind.Call);
-      plan(n, sigs.length === 1 ? sigs[0] : undefined, n);
+    if (ts.isCallExpression(n) && map.fromGenerated(n.getStart())?.stage === 0) {
+      plan(n);
     }
     n.forEachChild(visit);
   }

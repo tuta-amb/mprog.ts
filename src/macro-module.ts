@@ -22,10 +22,24 @@ interface Module {
     | { phase: "ready"; builders: Builders }
     | { phase: "failed"; reason: unknown };
 }
+// One synchronous application. Keep diagnostics separate from authored
+// values, including frozen Errors, primitives and objects with coercion hooks.
+interface InvocationTrace {
+  failure?: { reason: unknown; locations: string[] };
+}
 interface Activation {
+  readonly trace: InvocationTrace;
   readonly id: BuilderId;
   readonly runtime: Runtime;
   slots?: readonly ReflectedType[];
+}
+
+function describeFailure(reason: unknown) {
+  try {
+    return String(reason instanceof Error ? reason.message : reason);
+  } catch {
+    return "Unprintable thrown value";
+  }
 }
 
 /** No global active invocation, caches or module imports. This registry is
@@ -87,10 +101,16 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
         }
         return child(m, name, Array.from(args), []);
       },
-      bind(index: number) {
+      bind(index: number, callee: unknown) {
         const recipe = m.analysis.calls[index];
         return (...args: unknown[]) => {
+          const trace = context().trace;
+          trace.failure = undefined;
           try {
+            const target = known(recipe.target.file);
+            if (callee !== nativeFunction(target, recipe.target.name).value) {
+              throw new Error("The builder binding no longer names its certified declaration");
+            }
             const slots = recipe.slots.map((s) => {
               if ("closed" in s) {
                 return s.closed();
@@ -106,16 +126,22 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
               }
               return lexical.slots[s.index];
             });
-            return child(known(recipe.target.file), recipe.target.name, args, slots);
-          } catch (cause) {
-            throw new Error(
-              `${recipe.location}: ${cause instanceof Error ? cause.message : String(cause)}`,
-              { cause },
-            );
+            return child(target, recipe.target.name, args, slots);
+          } catch (reason) {
+            recordFailure(trace, reason, recipe.location);
+            throw reason;
           }
         };
       },
     });
+  }
+  function recordFailure(trace: InvocationTrace, reason: unknown, location: string) {
+    if (!trace.failure || !Object.is(trace.failure.reason, reason)) {
+      trace.failure = { reason, locations: [] };
+    }
+    if (trace.failure.locations.length < 8) {
+      trace.failure.locations.unshift(location);
+    }
   }
   function load(m: Module): Builders {
     switch (m.state.phase) {
@@ -152,6 +178,7 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
     name: string,
     args: readonly unknown[],
     slots: readonly ReflectedType[],
+    trace: InvocationTrace,
     finish: (runtime: Runtime, value: unknown) => T,
     site?: InvocationSite,
   ) {
@@ -163,7 +190,7 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
       shadowedGlobals: site?.shadowedGlobals,
       preservesGlobal: site?.preservesGlobal,
     });
-    const owner: Activation = { id: { file: m.unit.key, name }, runtime, slots };
+    const owner: Activation = { id: { file: m.unit.key, name }, runtime, slots, trace };
     const previous = current;
     current = owner;
     try {
@@ -189,7 +216,7 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
       }
     }
     const parent = context();
-    return run(m, name, args, slots, (_rt, value) => parent.runtime.promote(value));
+    return run(m, name, args, slots, parent.trace, (_rt, value) => parent.runtime.promote(value));
   }
 
   function prepare(file: string) {
@@ -231,20 +258,26 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
       if (!Object.hasOwn(contract.typeParams, name)) {
         throw new Error(`${file}: no macro export named '${name}'`);
       }
+      const trace: InvocationTrace = {};
       try {
         return run(
           m,
           name,
           args,
           contract.typeParams[name].map((k) => types[k]),
+          trace,
           (runtime, result) => runtime.renderAnnotated(result),
           site,
         );
       } catch (cause) {
-        throw new Error(
-          `${file}: macro '${name}' failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-          { cause },
-        );
+        const failure = trace.failure;
+        const locations = failure && Object.is(failure.reason, cause) ? failure.locations : [];
+        const message = describeFailure(cause);
+        throw new Error(`${file}: macro '${name}' failed: ${[...locations, message].join(": ")}`, {
+          cause,
+        });
+      } finally {
+        trace.failure = undefined;
       }
     }
     return {

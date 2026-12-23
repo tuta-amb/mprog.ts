@@ -112,3 +112,21 @@ test("a caught callable failure does not poison or reinitialize a ready module",
     [["ready setup"]],
   );
 });
+
+test("diagnostic formatting cannot replace an escaping non-coercible child reason", async () => {
+  using module = await prepareMacroModule(
+    "reason.tmacro",
+    `${meta}
+export function fail(): Quote<number> { throw Object.create(null); }
+export function outer(): Quote<number> { return fail(); }`,
+  );
+  assert.throws(
+    () => module.invoke("outer", [], {}),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /reason\.tmacro:3:\d+: /u);
+      assert.ok(error.cause && Object.getPrototypeOf(error.cause) === null);
+      return true;
+    },
+  );
+});
