@@ -19,42 +19,43 @@ const prefix = `
   const variants={idle:{read(n:number):number{return n+1}},active:{read(n:number):number{return n+2}}};
   let state:"idle"|"active"="idle";
 `;
-test("the pinned native checker selects distinct authored methods of equal structural type", () => {
+function selectedMethod(input: string) {
   const file = "/app.ts";
-  const declarationView = prefix.replace(
+  const text = input.replace(
     /^\s*import[^;]+;/u,
-    "declare function keep<T>(value:T):T; declare function drop<T>(value:T):number;",
+    "declare function keep<T>(value:T):T; declare function drop<T>(value:T):number; declare function choose<T>(a:T,b:NoInfer<T>):T;",
   );
-  const selected = (effect: string) => {
-    const text = `${declarationView}${effect}; export const observed=keep(variants[state]).read(10);`;
-    using api = new API();
-    using snap = api.createSnapshot({
-      fileSystem: createProjectFileSystem([[file, text]]),
-      createPrograms: [
-        {
-          rootFiles: [file],
-          compilerOptions: {
-            strict: true,
-            module: ModuleKind.ESNext,
-            target: ast.ScriptTarget.ES2022,
-            types: [],
-          },
+  using api = new API();
+  using snap = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[file, text]]),
+    createPrograms: [
+      {
+        rootFiles: [file],
+        compilerOptions: {
+          strict: true,
+          module: ModuleKind.ESNext,
+          target: ast.ScriptTarget.ES2022,
+          types: [],
         },
-      ],
-    });
-    const { program, checker } = firstProject(snap);
-    assert.deepEqual(program.getSemanticDiagnostics(), []);
-    const source = requireSourceFile(program, file);
-    const token = ast.getTokenAtPosition(source, text.lastIndexOf("read(10)"));
-    assert.ok(
-      ast.isPropertyAccessExpression(token.parent) && ast.isCallExpression(token.parent.parent),
-    );
-    const signature = checker.getResolvedSignature(token.parent.parent);
-    const method = signature.declaration?.resolve();
-    assert.ok(method && ast.isMethodDeclaration(method));
-    assert.equal(checker.typeToString(checker.getReturnTypeOfSignature(signature)), "number");
-    return method.getText();
-  };
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snap);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const source = requireSourceFile(program, file);
+  const token = ast.getTokenAtPosition(source, text.lastIndexOf("read(10)"));
+  assert.ok(
+    ast.isPropertyAccessExpression(token.parent) && ast.isCallExpression(token.parent.parent),
+  );
+  const signature = checker.getResolvedSignature(token.parent.parent);
+  const method = signature.declaration?.resolve();
+  assert.ok(method && ast.isMethodDeclaration(method));
+  assert.equal(checker.typeToString(checker.getReturnTypeOfSignature(signature)), "number");
+  return method.getText();
+}
+test("the pinned native checker selects distinct authored methods of equal structural type", () => {
+  const selected = (effect: string) =>
+    selectedMethod(`${prefix}${effect}; export const observed=keep(variants[state]).read(10);`);
   assert.match(selected('drop(state="active")'), /n\+2/u);
   assert.match(selected("0"), /n\+1/u);
 });
@@ -312,6 +313,91 @@ for (const retain of [false, true]) {
       assert.equal(app.app().stdout.trim(), "12");
     } else {
       assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/iu);
+    }
+  });
+}
+
+const nestedOps = (retain: boolean) =>
+  operations(retain) +
+  `export function choose<T>(first:Quote<T>,second:Quote<NoInfer<T>>):Quote<T>{return second;}`;
+const nestedVariants = `
+  import {keep,drop,choose} from "./ops.tmacro" with {type:"macro"};
+  const cold={read(n:number){return n+1}}, hot={read(n:number){return n+2}};
+  interface Ring {next: Ring}
+  const ring:Ring={get next(){return this;}};
+  const variants={idle:{handlers:{current:cold},reserve:hot,ring},active:{handlers:{current:hot},reserve:cold,ring}};
+  let state:"idle"|"active"="idle";
+`;
+for (const retain of [false, true]) {
+  test(`copying a nested table of handlers ${retain ? "preserves" : "cannot silently switch"} the selected method`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": nestedOps(retain),
+      "main.ts":
+        nestedVariants +
+        `
+        drop(state="active"); const receiver=keep(variants[state]);
+        const table=receiver.handlers; export const value=table.current.read(10);console.log(value);
+      `,
+    });
+    const built = app.build();
+    assert.equal(built.status, retain ? 0 : 1, built.stdout + built.stderr);
+    if (retain) {
+      assert.equal(app.app().stdout.trim(), "12");
+    } else {
+      assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/u);
+    }
+  });
+}
+
+test("a deliberately different captured handler is not responsible for its sibling's declaration", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": nestedOps(false),
+    "main.ts":
+      nestedVariants +
+      `
+      const chosen=choose(variants["active"],variants["idle"]);
+      console.log(chosen.handlers.current.read(10));
+      drop(state="active"); const receiver=keep(variants[state]);drop(receiver.handlers.current.read(10));
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "11");
+});
+
+test("native nested selections distinguish a receiver's actual path from the same declaration on a sibling", () => {
+  const read = ";const selected=keep(variants[state]);selected.handlers.current.read(10);";
+  assert.match(selectedMethod(nestedVariants + 'drop(state="active")' + read), /n\+2/u);
+  assert.match(selectedMethod(nestedVariants + "0" + read), /n\+1/u);
+  assert.match(
+    selectedMethod(
+      nestedVariants + 'choose(variants["active"],variants["idle"]).handlers.current.read(10);',
+    ),
+    /n\+2/u,
+  );
+  assert.match(
+    selectedMethod(nestedVariants + "variants.idle.handlers.current.read(10);"),
+    /n\+1/u,
+  );
+  assert.match(selectedMethod(nestedVariants + "variants.idle.reserve.read(10);"), /n\+2/u);
+});
+for (const certain of [false, true]) {
+  test(`a nested handler after a ${certain ? "definite" : "possible"} mutable restoration`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": nestedOps(false),
+      "main.ts":
+        nestedVariants +
+        `
+      drop(state="active");const first=keep(variants[state]);let current=first;
+      ${certain ? "current=variants.active;" : "if([].length){current=variants.active;}"}
+      const table=current.handlers;console.log(table.current.read(10));`,
+    });
+    const built = app.build();
+    assert.equal(built.status, certain ? 0 : 1, built.stderr + built.stdout);
+    if (certain) {
+      assert.equal(app.app().stdout.trim(), "12");
+    } else {
+      assert.match(built.stderr, /selected native method/u);
     }
   });
 }
