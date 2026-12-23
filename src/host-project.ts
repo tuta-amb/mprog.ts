@@ -14,6 +14,7 @@ import {
 } from "typescript/sync";
 import { loadMetaDeclarations } from "./ambient.ts";
 import type { ResidualCallee } from "./capture-types.ts";
+import type { OrdinaryDependency } from "./configured-host-loader.ts";
 import { planResidualViews } from "./host-residual.ts";
 
 import { firstProject, requireSourceFile } from "./native-project.ts";
@@ -45,6 +46,11 @@ export function hostSources(definitions: ReadonlyMap<string, string>) {
 /** Additional evidence from native configured mapped source; closed projects
  * continue to use their own checked builder and caller declarations. */
 export interface ConfiguredHostEvidence {
+  ordinaryDependency(
+    stmt: ts.ImportDeclaration,
+    at: string,
+    required: readonly string[],
+  ): OrdinaryDependency;
   runtimeImport(
     identifier: ts.Identifier,
     symbol: NativeSymbol,

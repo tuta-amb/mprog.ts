@@ -3,6 +3,7 @@ import { dirname, isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { Project } from "typescript/sync";
+import type { HostExecutableEvidence } from "./configured-host-loader.ts";
 import {
   type ConfiguredSession,
   reportDiagnostics as diagnostics,
@@ -368,6 +369,7 @@ export interface ConfiguredCandidate {
   readonly revision: string;
   readonly expanded: readonly (readonly [file: string, text: string])[];
   readonly runtimeProofs?: readonly RuntimeProof[];
+  readonly hostExecutable?: HostExecutableEvidence;
 }
 export interface ExpansionNeeded {
   readonly inputs: ReadonlySet<string>;

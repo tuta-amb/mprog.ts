@@ -1,6 +1,8 @@
 /** Private to one installed version of the compiler. Native checker objects,
  * functions and application values never leave the worker. */
+import { isBuiltin } from "node:module";
 import { isAbsolute } from "node:path";
+import type { HostExecutableEvidence, HostResolution } from "./configured-host-loader.ts";
 import type { RuntimeProof } from "./configured-runtime.ts";
 import type { DefinitionDiagnostic } from "./definition-diagnostic.ts";
 
@@ -43,6 +45,7 @@ export interface ConfiguredPlanRun {
     readonly revision: string;
     readonly expanded: readonly (readonly [string, string])[];
     readonly runtimeProofs?: readonly RuntimeProof[];
+    readonly hostExecutable?: HostExecutableEvidence;
   };
 }
 
@@ -58,7 +61,15 @@ type PlanWire =
   | (PlanMetadata & { kind: "expansion" })
   | (PlanMetadata & { kind: "ready"; files: Files; expanded?: string });
 
-export type Request = Run | ConfiguredRun | ConfiguredPlanRun;
+/** Native file-only selection precedes ownership and planning. Keep the
+ * selected lexical file path, including any native symlink context. */
+export interface ConfiguredDiscoveryRun {
+  v: 1;
+  kind: "discover-configured";
+  entry: string;
+}
+
+export type Request = Run | ConfiguredRun | ConfiguredPlanRun | ConfiguredDiscoveryRun;
 
 export type Reply =
   | { v: 1; kind: "phase"; site: BuildSite | null }
@@ -70,8 +81,10 @@ export type Reply =
       expanded: Files;
       rounds: number;
       runtimeProofs?: readonly RuntimeProof[];
+      hostExecutable?: HostExecutableEvidence;
     }
   | { v: 1; kind: "configured-plan"; plan: PlanWire }
+  | { v: 1; kind: "configured-discovery"; entry: string; config: string }
   | { v: 1; kind: "failure"; message: string; diagnostics?: readonly DefinitionDiagnostic[] };
 
 const record = (v: unknown): v is Record<string, unknown> =>
@@ -140,12 +153,21 @@ function isConfiguredPlanRun(v: unknown): v is ConfiguredPlanRun {
     (v.candidate === undefined ||
       (record(v.candidate) &&
         configuredCandidate(v.candidate) &&
-        only(v.candidate, ["revision", "expanded", "runtimeProofs"]))) &&
+        only(v.candidate, ["revision", "expanded", "runtimeProofs", "hostExecutable"]))) &&
     only(v, ["v", "kind", "config", "removedPaths", "build", "entry", "candidate"])
   );
 }
 export function isRequest(v: unknown): v is Request {
-  return isRun(v) || isConfiguredRun(v) || isConfiguredPlanRun(v);
+  return (
+    isRun(v) ||
+    isConfiguredRun(v) ||
+    isConfiguredPlanRun(v) ||
+    (record(v) &&
+      v.v === 1 &&
+      v.kind === "discover-configured" &&
+      absolutePath(v.entry) &&
+      only(v, ["v", "kind", "entry"]))
+  );
 }
 function location(v: unknown) {
   return (
@@ -231,13 +253,44 @@ function runtimeProof(v: unknown): v is RuntimeProof {
   );
 }
 
+function hostResolution(v: unknown): v is HostResolution {
+  return (
+    record(v) &&
+    absolutePath(v.importer) &&
+    typeof v.specifier === "string" &&
+    v.specifier.length > 0 &&
+    !v.specifier.includes("\0") &&
+    typeof v.url === "string" &&
+    (executableURL(v.url) || (v.url.startsWith("node:") && isBuiltin(v.url))) &&
+    only(v, ["specifier", "importer", "url"])
+  );
+}
+
+/** A checked ordinary build dependency can additionally resolve Node builtins.
+ * File fingerprints deliberately reuse the same physical-revision evidence as
+ * transported application edges; no loader capabilities cross IPC. */
+function hostExecutable(v: unknown): v is HostExecutableEvidence {
+  return (
+    record(v) &&
+    Array.isArray(v.files) &&
+    v.files.every(observation) &&
+    new Set(v.files.map((item) => item.path)).size === v.files.length &&
+    Array.isArray(v.resolutions) &&
+    v.resolutions.every(hostResolution) &&
+    new Set(v.resolutions.map((item) => JSON.stringify([item.importer, item.specifier]))).size ===
+      v.resolutions.length &&
+    only(v, ["files", "resolutions"])
+  );
+}
+
 function configuredCandidate(v: Record<string, unknown>) {
   return (
     revision(v.revision) &&
     files(v.expanded) &&
     v.expanded.every(([name]) => absolutePath(name)) &&
     (v.runtimeProofs === undefined ||
-      (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof)))
+      (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof))) &&
+    (v.hostExecutable === undefined || hostExecutable(v.hostExecutable))
   );
 }
 
@@ -300,10 +353,14 @@ export function isReply(v: unknown): v is Reply {
       return (
         configuredCandidate(v) &&
         uint(v.rounds) &&
-        only(v, ["v", "kind", "revision", "expanded", "rounds", "runtimeProofs"])
+        only(v, ["v", "kind", "revision", "expanded", "rounds", "runtimeProofs", "hostExecutable"])
       );
     case "configured-plan":
       return plan(v.plan) && only(v, ["v", "kind", "plan"]);
+    case "configured-discovery":
+      return (
+        absolutePath(v.entry) && absolutePath(v.config) && only(v, ["v", "kind", "entry", "config"])
+      );
     case "failure":
       return (
         typeof v.message === "string" &&

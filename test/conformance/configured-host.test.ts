@@ -247,11 +247,11 @@ test("a quoted ordinary imported helper carries actual native identity only thro
 test("an undemanded native-checked ordinary build import does not initialize or poison another builder", (t) => {
   const f = diskProject(t);
   const flag = "mprogConfiguredOrdinaryHostNeverRan";
-  f.write("src/seed.ts", "export const seed=3;");
+  f.write("src/seed.cts", "export const seed=3;");
   const unused = f.write(
     "src/unused.tmacro",
     meta +
-      `import {seed} from "./seed.js";Object.defineProperty(globalThis,"${flag}",{value:true,configurable:true});export function unused():Quote<number>{return quote{~{seed}}}`,
+      `import {seed} from "./seed.cjs";Object.defineProperty(globalThis,"${flag}",{value:true,configurable:true});export function unused():Quote<number>{return quote{~{seed}}}`,
   );
   f.write("src/good.tmacro", meta + "export function good():Quote<number>{return quote{42}}");
   const main = f.write(
@@ -272,6 +272,69 @@ test("an undemanded native-checked ordinary build import does not initialize or 
   assert.throws(
     () => blocked.invoke("unused", [], {}, site),
     /ordinary.*build.*(import|loader)|loader.*ordinary/iu,
+  );
+  assert.equal(Object.hasOwn(globalThis, flag), false);
+});
+
+test("configured transport preserves shorthand key and defers unsupported namespace until a surviving quote", (t) => {
+  const f = diskProject(t);
+  f.write("src/helper.ts", "export function pick(n:number){return n+1;}");
+  f.write(
+    "src/outer.tmacro",
+    meta +
+      'import {pick} from "./helper.js";import * as all from "./helper.js";' +
+      "export function good():Quote<number>{void quote{all.pick(100)};const o=quote{({pick})};return quote{~{o}.pick(41)}}" +
+      "export function bad():Quote<number>{return quote{all.pick(1)}}",
+  );
+  const main = f.write(
+    "src/main.ts",
+    `import {good} from "./outer.tmacro" ${marked};export const v=good();`,
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  using registry = createConfiguredMacroRegistry(session, definitions);
+  const module = registry.prepare(edge(session, main).key);
+  const site = { file: main, offset: 0, reservedNames: new Set<string>() };
+  assert.ok(module.invokeAnnotated);
+  const good = module.invokeAnnotated("good", [], {}, site);
+  assert.equal(good.runtimeImports?.length, 1);
+  assert.match(good.text, /pick:\s*\$mprog\$runtime1/u);
+  assert.doesNotMatch(good.text, /100/u);
+  assert.throws(() => module.invoke("bad", [], {}, site), /runtime transport.*named ordinary/u);
+});
+
+test("configured demanding a build loader blocker rejects the entire actual dependency closure before initialization", (t) => {
+  const f = diskProject(t);
+  const flag = "mprogConfiguredReadyBeforeBlocker";
+  f.write("src/seed.cts", "export const seed=3;");
+  f.write(
+    "src/ready.tmacro",
+    meta +
+      `Object.defineProperty(globalThis,"${flag}",{value:true,configurable:true});export function ready():Quote<number>{return quote{1}}`,
+  );
+  f.write(
+    "src/blocked.tmacro",
+    meta +
+      'import {seed} from "./seed.cjs"; export function blocked():Quote<number>{return quote{~{seed}}}',
+  );
+  f.write(
+    "src/outer.tmacro",
+    meta +
+      `import {ready} from "./ready.tmacro" ${marked};import {blocked} from "./blocked.tmacro" ${marked};export function outer():Quote<number>{const a=ready();const b=blocked();return quote{~{a}+~{b}}}`,
+  );
+  const main = f.write(
+    "src/main.ts",
+    `import {outer} from "./outer.tmacro" ${marked};export const v=outer();`,
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  using registry = createConfiguredMacroRegistry(session, definitions);
+  const module = registry.prepare(edge(session, main).key);
+  assert.throws(
+    () => module.invoke("outer", [], {}, { file: main, offset: 0, reservedNames: new Set() }),
+    /blocked\.tmacro.*ordinary build loader/isu,
   );
   assert.equal(Object.hasOwn(globalThis, flag), false);
 });
