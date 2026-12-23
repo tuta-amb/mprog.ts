@@ -142,6 +142,115 @@ test("an emitted declaration cannot switch ordinary physical package instances e
   assert.throws(() => verify(f), /ordinary.*declaration identity|ordinary.*different physical/iu);
 });
 
+test("an author-local type alias cannot become a different external declaration after emission", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();import type {Public} from "public-shape";export type API=Public;const witness:API="author";',
+  );
+  f.write("src/private.ts", 'export type Public="author";');
+  f.write("node_modules/public-shape/package.json", {
+    name: "public-shape",
+    version: "1.0.0",
+    type: "module",
+    exports: { ".": "./index.d.ts" },
+  });
+  f.write("node_modules/public-shape/index.d.ts", 'export type Public="consumer";');
+  f.write(
+    "tsconfig.json",
+    config(["src/main.ts"], { paths: { "public-shape": ["./src/private.ts"] } }),
+  );
+  ok(f.native("--noEmit"));
+  assert.throws(() => verify(f), /public-shape.*declaration identity/iu);
+});
+
+test("a retained local type uses its actual native emitted declaration producer in both output modes", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();import type {Public} from "./private.js";export type API=Public;const witness:API="author";',
+  );
+  const source = f.write("src/private.ts", 'export type Public="author";');
+  ok(f.native("--noEmit"));
+  for (const declarationOnly of [false, true]) {
+    f.write(
+      "tsconfig.json",
+      config(["src/main.ts", "src/private.ts"], { emitDeclarationOnly: declarationOnly }),
+    );
+    const result = verify(f);
+    const declaration = [...result.outputFiles].find(([name]) =>
+      name.endsWith("/out/private.d.ts"),
+    );
+    assert.ok(declaration);
+    assert.ok(declaration[1].sourceFileName?.endsWith("/src/private.ts"));
+    assert.match(declaration[1].text, /author/u);
+    assert.equal(readFileSync(source, "utf8"), 'export type Public="author";');
+  }
+  assert.equal(existsSync(f.path("out")), false);
+});
+
+test("native declaration-directory package mode cannot erase an original local owner", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();import type {Public} from "public-shape";export type API=Public;const witness:API="author";',
+  );
+  f.write("src/private.ts", 'export type Public="author";');
+  f.write("node_modules/public-shape/package.json", {
+    name: "public-shape",
+    version: "1.0.0",
+    type: "module",
+    exports: { ".": { import: "./esm.d.mts", require: "./cjs.d.cts" } },
+  });
+  f.write("node_modules/public-shape/esm.d.mts", 'export type Public="consumer-esm";');
+  f.write("node_modules/public-shape/cjs.d.cts", 'export type Public="consumer-cjs";');
+  f.write("types/package.json", { type: "commonjs" });
+  f.write(
+    "tsconfig.json",
+    config(["src/main.ts"], {
+      declarationDir: "types",
+      paths: { "public-shape": ["./src/private.ts"] },
+    }),
+  );
+  ok(f.native("--noEmit"));
+  assert.throws(() => verify(f), /public-shape.*declaration identity/iu);
+});
+
+test("a local declaration can retain the same native producer when its output package mode changes", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();import type {Public} from "./private.js";export type API=Public;',
+  );
+  f.write("src/private.ts", 'export type Public="author";');
+  f.write("types/package.json", { type: "commonjs" });
+  f.write("tsconfig.json", config(["src/main.ts"], { declarationDir: "types" }));
+  ok(f.native("--noEmit"));
+  verify(f);
+});
+
+for (const explicit of [false, true]) {
+  test(`a package mode change ${explicit ? "preserves" : "cannot guess"} two native resolution modes`, (t) => {
+    const first = explicit ? ' with {"resolution-mode":"import"}' : "";
+    const { f } = dual(
+      t,
+      `import {make} from "dual";export const answer:number=make();import type {Public as ESM} from "mode-shape"${first};import type {Public as CJS} from "mode-shape" with {"resolution-mode":"require"};export type API=${explicit ? "[ESM,CJS]" : "ESM"};const c:CJS="cjs";`,
+    );
+    f.write("node_modules/mode-shape/package.json", {
+      name: "mode-shape",
+      version: "1.0.0",
+      type: "module",
+      exports: { ".": { import: "./esm.d.mts", require: "./cjs.d.cts" } },
+    });
+    f.write("node_modules/mode-shape/esm.d.mts", 'export type Public="esm";');
+    f.write("node_modules/mode-shape/cjs.d.cts", 'export type Public="cjs";');
+    f.write("types/package.json", { type: "commonjs" });
+    f.write("tsconfig.json", config(["src/main.ts"], { declarationDir: "types" }));
+    ok(f.native("--noEmit"));
+    if (explicit) {
+      verify(f);
+    } else {
+      assert.throws(() => verify(f), /mode-shape.*ambiguous.*declaration identity/iu);
+    }
+  });
+}
+
 test("a genuine normal public declaration package and ordinary compiler-looking properties stay valid", (t) => {
   const f = diskProject(t);
   f.write("node_modules/tmacro/package.json", {

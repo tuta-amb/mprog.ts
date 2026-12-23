@@ -459,11 +459,20 @@ export function planConfigured(
       throw new Error("TypeScript skipped the configured project's emit.");
     }
     if (conditionalSite) {
-      // The mapper-free consumer can rely on a different package manifest
-      // from the author's paths-based resolution. Check its actual closure in
-      // this fresh planner, including at the publication cutoff.
       verifyConditionalOwners(session, application, emitted);
-      verifyStandaloneDeclarations(application, emitted, r.removedPaths, conditionalSite);
+    }
+    if (conditionalSite || (publishing && candidate)) {
+      // A native authoring check can hide an unshipped paths alias, even if
+      // no ordinary package selected a mapped type. Prove the actual public
+      // declarations for every macro-affected publication, also at cutoff.
+      // NoEmit, expand, and a wholly ordinary project's native emission keep
+      // their existing semantics.
+      verifyStandaloneDeclarations(
+        application,
+        emitted,
+        r.removedPaths,
+        conditionalSite ?? r.config,
+      );
     }
     if (publishing) {
       for (const [name, product] of emitted.outputFiles) {

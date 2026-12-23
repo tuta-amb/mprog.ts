@@ -55,6 +55,12 @@ Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
 
 Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds and maps for transformed files currently give diagnostics rather than partial output. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 
+When a publishing build involves macros, its emitted declarations must also work for
+an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
+real exported package subpath or a relative import that reaches the emitted declaration.
+An unresolved or redirected public type stops publication and leaves the old outputs
+untouched. A completely macro-free project retains native TypeScript emission.
+
 ### Ordinary packages stay ordinary
 
 Only `with { type: "macro" }` asks mprog to expand a call. A package can expose a
@@ -75,7 +81,10 @@ This profile currently needs a native JavaScript output plan and an explicit ESM
 format (`.mjs` or a module package). With `noEmit` or `emitDeclarationOnly`, it
 reports the unverified link rather than using an old build. Unmarked re-exports, namespace/default
 imports and type-only uses of a mapped signature are not yet supported. Ordinary
-TypeScript imports from regular packages are unaffected.
+TypeScript imports from regular packages are unaffected. A runtime dependency carried
+by a quote is checked under the same Node conditions as the build; use that profile
+when launching the emitted application. Discarded quoted imports do not impose a
+runtime dependency.
 
 ## Choose what runs when
 

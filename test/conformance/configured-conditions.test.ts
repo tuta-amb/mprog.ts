@@ -43,7 +43,7 @@ function fixture(t: TestContext) {
   const prod = put(`${pkg}/prod.mjs`, moduleText);
   const entry = put(`${pkg}/entry.mjs`, moduleText);
   const commonjs = put(`${pkg}/wrong.cjs`, 'throw Error("must not evaluate");');
-  const importer = root + "/dist/../dist/app.mjs";
+  const importer = `${root}/dist/../dist/app.mjs`;
   const source = put("src/app.ts", "");
   put("node_modules/decoy/package.json", JSON.stringify({ name: "decoy", type: "module" }));
   const decoy = put(
@@ -161,4 +161,37 @@ test("native physical package and the expected actual executable identity must b
   const f = fixture(t);
   failure(verify([], [], f.importer, f.decoy, f.entry), /physical package/u);
   failure(verify([], [], f.importer, f.declaration, f.dev), /executable identity/u);
+});
+
+test("observing the native ESM conditions alone does not claim that a prospective target already exists or executes", (t) => {
+  const f = fixture(t);
+  const probe = (conditions: string[]) =>
+    spawnSync(
+      process.execPath,
+      [
+        "--experimental-import-meta-resolve",
+        "--input-type=module",
+        "-e",
+        `import {verifyImportConditions} from ${JSON.stringify(helper)};
+    const [path,url,conditions]=JSON.parse(process.argv[1]);
+    verifyImportConditions('@fixture/dual/missing',path,url,conditions,'app.ts:1:1');
+    console.log('profile only');`,
+        JSON.stringify([f.importer, pathToFileURL(f.missing).href, conditions]),
+      ],
+      {
+        encoding: "utf8",
+        timeout: 15000,
+        env: Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "NODE_OPTIONS"),
+        ),
+      },
+    );
+  const match = probe([]);
+  assert.equal(match.status, 0, match.stderr);
+  assert.equal(match.stdout.trim(), "profile only");
+  const mismatch = probe(["development"]);
+  assert.equal(mismatch.status, 1, mismatch.stderr);
+  assert.match(mismatch.stderr, /conditions do not match/u);
+  // The stricter mapped-signature proof still needs an actual executable.
+  failure(verify([], [], f.importer, f.declaration, f.missing, "missing"), /missing/u);
 });

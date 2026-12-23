@@ -114,17 +114,18 @@ test("publication rechecks bare ESM resolution in a fresh process instead of ren
     f.write("node_modules/final-target/package.json", {
       name: "final-target",
       type: "module",
-      exports: "./" + name + ".mjs",
+      exports: `./${name}.mjs`,
     });
   change("one");
   const proof = {
-    at: origin + ":1",
+    at: `${origin}:1`,
     origin,
     importer,
     originalSpecifier: "final-target",
     specifier: "final-target",
     url: pathToFileURL(selected).href,
     local: false,
+    conditional: { conditions: [] },
     observations: [],
   };
   // Deliberately no file receipts here: isolate actual loader re-resolution.

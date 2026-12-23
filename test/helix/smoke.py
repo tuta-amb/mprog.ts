@@ -189,8 +189,16 @@ def exercise(base, hx):
         ui.send(b"\x1b")
         ui.wait(lambda: b"NOR" in ui.screen, "normal mode")  # don't send Alt-: accidentally
         ui.send(b":write\r")
-        ui.wait(lambda: macro.read_bytes() == SOURCE.replace(b"p.na ", b"p.name "),
-                "only the property to change, preserving emoji and CRLF")
+
+        def saved_completion():
+            try:
+                return macro.read_bytes() == SOURCE.replace(b"p.na ", b"p.name ")
+            except FileNotFoundError:
+                # Helix's atomic save may briefly move the old pathname away.
+                # Absence is not success; the existing bounded wait retries.
+                return False
+
+        ui.wait(saved_completion, "only the property to change, preserving emoji and CRLF")
         assert app.read_text() == APP
         good = check_saved()
         assert good.returncode == 0, good.stdout + good.stderr

@@ -79,8 +79,13 @@ test("runtime observations in a configured terminal have a fixed native-proof sc
   assert.equal(wire.isReply(withProof(proof)), true);
   const conditional = { declaration: config, conditions: ["development"] };
   assert.equal(wire.isReply(withProof({ ...proof, local: false, conditional })), true);
+  assert.equal(
+    wire.isReply(withProof({ ...proof, local: false, conditional: { conditions: [] } })),
+    true,
+  );
   for (const malformed of [
     { ...proof, conditional },
+    { ...proof, local: false },
     { ...proof, local: false, conditional: { ...conditional, declaration: "relative.tmacro" } },
     { ...proof, local: false, conditional: { ...conditional, conditions: [17] } },
     { ...proof, local: false, conditional: { ...conditional, execute: true } },
