@@ -1042,6 +1042,104 @@ test("native global and module augmentations publish types even with no exports"
   );
 });
 
+function nativeMixinBases(emitted: Files) {
+  return withNative(emitted, "main.d.ts", ({ program, checker }) => {
+    const source = requireSourceFile(program, absolute("main.d.ts"));
+    return source.statements.filter(ast.isClassDeclaration).map((c) => {
+      const clause = c.heritageClauses?.find((h) => h.token === ast.SyntaxKind.ExtendsKeyword);
+      assert.ok(clause?.types[0] && ast.isExpressionWithTypeArguments(clause.types[0]));
+      const declaration = checker
+        .getSymbolAtLocation(clause.types[0].expression)
+        ?.valueDeclaration?.resolve();
+      assert.ok(declaration && ast.isVariableDeclaration(declaration) && declaration.type);
+      return { name: declaration.name.getText(), start: declaration.getStart() };
+    });
+  });
+}
+
+test("native mixed-in classes retain synthesized base types under their actual heritage bindings", async (t) => {
+  const body = `const base=<T>(v:T)=>class{get value(){return v;}};
+    export const Store_base="reserved" as const; export const answer=two();
+    export class Store extends base("ok" as const){} export class Other extends base(42 as const){}`;
+  const client =
+    'import {Store,Other,Store_base,answer} from "./main.js";const a:"ok"=new Store().value,b:42=new Other().value,c:"reserved"=Store_base,n:number=answer;';
+  const native = declarations({ "main.ts": "declare function two():number;" + body });
+  assert.deepEqual(consume(native, client), []);
+  assert.equal(new Set(nativeMixinBases(native).map((d) => d.start)).size, 2);
+  const files = {
+    "main.ts": marked("two") + body,
+    "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+  };
+  assert.deepEqual(
+    consume(declarations((await compileProject({ entry: "main.ts", files })).expanded), client),
+    [],
+  );
+  const fixture = buildFixture(t, {
+    ...files,
+    "main.ts":
+      files["main.ts"] + ";console.log(new Store().value,new Other().value,Store_base,answer);",
+  });
+  const built = fixture.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(fixture.app().stdout.trim(), "ok 42 reserved 2");
+});
+
+test("erasing a marked import may rename a native mixin helper without changing its base type", async () => {
+  const body =
+    'const mix=<T>(v:T)=>class{readonly value=v;};export class Store extends mix("ok" as const){}';
+  const use = "export const n=Store_base();" + body;
+  const native = declarations({
+    "lib.ts": "export declare function two():number;",
+    "main.ts": 'import {two as Store_base} from "./lib.js";' + use,
+  });
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("two as Store_base") + use,
+      "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+    },
+  });
+  const after = declarations(built.expanded);
+  assert.notEqual(nativeMixinBases(native)[0].name, nativeMixinBases(after)[0].name);
+  const client = 'import {Store,n} from "./main.js";const v:"ok"=new Store().value,k:number=n;';
+  assert.deepEqual(consume(native, client), []);
+  assert.deepEqual(consume(after, client), []);
+});
+
+test("a synthesized mixin base cannot publish a different inherited field after expansion", async () => {
+  const ref = "declare function drop(v:string):number;";
+  const state = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;';
+  const mix = "const mix=()=>class{readonly value=snap;};";
+  for (const [exp, client] of [
+    [
+      "export class Store extends mix(){}",
+      'import {Store} from "./main.js";const v:"active"=new Store().value;',
+    ],
+    [
+      "export default class extends mix(){}",
+      'import Store from "./main.js";const v:"active"=new Store().value;',
+    ],
+  ] as const) {
+    const body = state + mix + exp;
+    assert.deepEqual(consume(declarations({ "main.ts": ref + body }), client), []);
+    assert.ok(
+      consume(declarations({ "main.ts": body.replace('drop(mode="active");', "0;") }), client).some(
+        (d) => d.code === 2322,
+      ),
+    );
+    const build = (keep: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: {
+          "main.ts": marked("drop") + body,
+          "ops.tmacro": `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${keep ? "(~{v},0)" : "0"}};}`,
+        },
+      });
+    await assert.rejects(build(false), /main\.ts:\d+:\d+:.*changed.*published/iu);
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+});
+
 test("an anonymous default factory publishes its actual native return without a synthetic source name", async () => {
   const body = `export default function<T>(value:T){return new class{readonly field=value;};}`;
   const client =

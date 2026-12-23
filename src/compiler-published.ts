@@ -186,7 +186,39 @@ export function publishedTypes(
         }
       }
     };
-    function bound(name: ast.DeclarationName) {
+    const bases = new Map<ast.VariableDeclaration, ast.HeritageClause | null>();
+    function indexBase(n: ast.ClassDeclaration) {
+      const original = n.name ? exact(n.name)?.parent : anonymousDefault(n);
+      if (!original || !ast.isClassDeclaration(original)) {
+        return;
+      }
+      const clause = (d: ast.ClassDeclaration) =>
+        d.heritageClauses?.find(
+          (h) => h.token === ast.SyntaxKind.ExtendsKeyword && h.types.length === 1,
+        );
+      const owner = clause(original);
+      const base = clause(n)?.types[0];
+      if (!owner || !base || !ast.isExpressionWithTypeArguments(base)) {
+        return;
+      }
+      // A mixin expression can become a declaration-only const. Follow the
+      // emitted extends reference to its actual local declaration, not a
+      // generated suffix or a neighboring source-map segment.
+      const helper = facade.checker
+        .getSymbolAtLocation(base.expression)
+        ?.valueDeclaration?.resolve();
+      if (
+        helper &&
+        helper.getSourceFile() === sourceFile &&
+        ast.isVariableDeclaration(helper) &&
+        helper.type &&
+        !helper.initializer
+      ) {
+        const earlier = bases.get(helper);
+        bases.set(helper, earlier === undefined || earlier === owner ? owner : null);
+      }
+    }
+    function index() {
       if (!indexed) {
         indexed = true;
         const out = facade.checker.getSymbolAtLocation(sourceFile);
@@ -204,10 +236,16 @@ export function publishedTypes(
               pair(facade.checker.getSymbolAtLocation(n), checker.getSymbolAtLocation(at));
             }
           }
+          if (ast.isClassDeclaration(n)) {
+            indexBase(n);
+          }
           n.forEachChild(scan);
         };
         scan(sourceFile);
       }
+    }
+    function bound(name: ast.DeclarationName) {
+      index();
       const symbol = facade.checker.getSymbolAtLocation(name);
       return symbol && owners.get(unalias(facade.checker, symbol).id)?.name;
     }
@@ -261,11 +299,22 @@ export function publishedTypes(
           ast.isVariableDeclaration(n) && name && ast.isIdentifier(name) && name.text === temporary
             ? originalDefault
             : undefined;
-        const owner =
+        let owner: ast.Node | undefined =
           mapped ??
           def ??
           anonymous ??
           (name && !parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
+        let printed = n;
+        if (!owner && ast.isVariableDeclaration(n) && n.type) {
+          index();
+          const base = bases.get(n);
+          if (base) {
+            // The helper's chosen name is private. Its whole native base type,
+            // including constructors and inherited members, is public.
+            owner = base;
+            printed = n.type;
+          }
+        }
         if (owner) {
           scope = {
             owner,
@@ -273,9 +322,9 @@ export function publishedTypes(
               api,
               file,
               source: result.text,
-              kind: n.kind,
-              start: n.getStart(),
-              end: n.end,
+              kind: printed.kind,
+              start: printed.getStart(),
+              end: printed.end,
             },
             guarded: typed && !mapped && !def && !anonymous,
           };
