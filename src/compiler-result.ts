@@ -121,7 +121,31 @@ function checkTypeBindings(
       )
     );
   }
-  function same(a: Type, b: Type): boolean {
+  // A method declared directly in an anonymous record is naturally printed
+  // as a method signature. This does not license substituting another object's
+  // method, or a function property with different native parameter variance.
+  function ownMethod(method: Type, owner: Type) {
+    const container = owner.getSymbol()?.declarations;
+    const members = method.getSymbol()?.declarations;
+    return (
+      !!members?.length &&
+      members.every((d) => {
+        if (
+          d.kind !== ast.SyntaxKind.MethodDeclaration &&
+          d.kind !== ast.SyntaxKind.MethodSignature
+        ) {
+          return false;
+        }
+        const parent = d.resolve()?.parent;
+        return (
+          !!parent &&
+          (ast.isObjectLiteralExpression(parent) || ast.isTypeLiteralNode(parent)) &&
+          container?.some((c) => c.resolve() === parent)
+        );
+      })
+    );
+  }
+  function same(a: Type, b: Type, containers?: readonly [Type, Type]): boolean {
     if (a.isErrorType() || b.isErrorType()) {
       return false;
     }
@@ -171,7 +195,11 @@ function checkTypeBindings(
     ) {
       return list(a.getTypes(), b.getTypes());
     }
-    if (!(callableRoot && a === wanted && b === printed) && (!anonymous(a) || !anonymous(b))) {
+    if (
+      !(callableRoot && a === wanted && b === printed) &&
+      (!anonymous(a) || !anonymous(b)) &&
+      !(containers && ownMethod(a, containers[0]) && ownMethod(b, containers[1]))
+    ) {
       return false;
     }
     const members = checker.getPropertiesOfType(a);
@@ -180,7 +208,7 @@ function checkTypeBindings(
       !members.every((s) => {
         const l = checker.getTypeOfPropertyOfType(a, s.name);
         const r = checker.getTypeOfPropertyOfType(b, s.name);
-        return !!l && !!r && same(l, r);
+        return !!l && !!r && same(l, r, [a, b]);
       })
     ) {
       return false;
