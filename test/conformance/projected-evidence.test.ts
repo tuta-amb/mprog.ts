@@ -32,6 +32,30 @@ for (const [label, code] of [
   ],
   ["destructured getter", `${box}\nconst {x}=new Box(); console.log(row({x}).x);`],
   [
+    "object binding after another own data property",
+    `${record}\nconst {other,x}=value; console.log(row({x}).x);`,
+  ],
+  [
+    "object binding before another own data property",
+    `${record}\nconst {x,other}=value; console.log(row({x}).x);`,
+  ],
+  [
+    "getter after an own data property",
+    `let reads=0;
+    const value:{x:number;other:number}={
+      // @ts-expect-error unrelated data property
+      other:"bad", get x(){reads++; return 42;}
+    }; const {other,x}=value;
+    console.log(row({x}).x); if(reads!==1) throw new Error("getter read twice");`,
+  ],
+  [
+    "binding before an unrelated valid accessor",
+    `// @ts-expect-error unrelated assignment
+    const noise:number="bad";
+    const value:{x:number;after:number}={x:42,get after(){this.x=0;return 0;}};
+    const {x,after}=value;console.log(row({x}).x);`,
+  ],
+  [
     "member of a constructed class",
     `${box}\nconst value=new Box();console.log(row({x:value.x}).x);`,
   ],
@@ -82,6 +106,24 @@ for (const [label, code] of [
     // @ts-expect-error selected default
     const fallback:number="wrong";
     const {x: selected=fallback}=value;row({x:selected});`,
+  ],
+  [
+    "preceding sibling accessor that mutates the selected binding",
+    `const value:{x:number;before:number;source:number}={
+    x:42,
+    // @ts-expect-error source used by the preceding getter
+    source:"bad",
+    get before(){this.x=this.source;return 0;}
+  };const {before,x}=value;row({x});`,
+  ],
+  [
+    "following sibling accessor that mutates the selected object",
+    `const value:{selected:{x:number};after:number;source:number}={
+    selected:{x:42},
+    // @ts-expect-error source used by the following getter
+    source:"bad",
+    get after(){this.selected.x=this.source;return 0;}
+  };const {selected,after}=value;row(selected);`,
   ],
   ["whole class after a selected read", `${box}\nconst b=new Box();row({x:b.x});row(b);`],
 ] as const) {
