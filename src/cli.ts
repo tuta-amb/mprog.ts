@@ -16,11 +16,14 @@ import { runBuild } from "./build-worker.ts";
 import { DEFAULT_TIMEOUT_MS, validTimeout } from "./worker-protocol.ts";
 
 const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
+       mprog <build|check> -p <config-or-directory>
+       mprog expand <source> -p <config-or-directory>
 
   build   Type-check, expand macros, and emit JavaScript under --out-dir
   check   Check macro definitions, invocations, and expanded code; write nothing
   expand  Print the fully expanded TypeScript entry to stdout; write nothing
 
+  -p, --project <path>    Select one native configured project
   --root <directory>      Source root (default: directory containing entry)
   --out-dir <directory>   Output directory within source root (default: dist)
   --max-rounds <number>   Maximum expansion passes before reporting an error
@@ -40,7 +43,7 @@ function options(argv: string[]) {
   let entry: string | undefined;
   const flags = new Map<string, string>();
   for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
+    const arg = rest[i] === "-p" ? "--project" : rest[i];
     if (!arg.startsWith("-")) {
       if (entry) {
         throw new UsageError("Expected exactly one entry file.");
@@ -48,17 +51,32 @@ function options(argv: string[]) {
       entry = arg;
       continue;
     }
-    if (!["--root", "--out-dir", "--max-rounds", "--timeout-ms"].includes(arg)) {
+    if (!["--root", "--out-dir", "--max-rounds", "--timeout-ms", "--project"].includes(arg)) {
       throw new UsageError("Unknown option: " + arg);
     }
     if (flags.has(arg)) {
       throw new UsageError("Repeated option: " + arg);
     }
     const value = rest[++i];
-    if (!value || value.startsWith("--")) {
+    if (!value || value.startsWith("-")) {
       throw new UsageError("Missing value for " + arg);
     }
     flags.set(arg, value);
+  }
+  const project = flags.get("--project");
+  if (project) {
+    if (flags.has("--root") || flags.has("--out-dir")) {
+      throw new UsageError("Use compilerOptions.rootDir and outDir with --project.");
+    }
+    for (const flag of ["--max-rounds", "--timeout-ms"]) {
+      if (flags.has(flag)) {
+        throw new UsageError(`${flag} is not supported for configured projects yet.`);
+      }
+    }
+    if ((command === "expand") !== Boolean(entry)) {
+      throw new UsageError("With --project, only expand takes a source file, and requires one.");
+    }
+    return { profile: "configured" as const, command: command as Command, project, entry };
   }
   if (!entry?.endsWith(".ts") || entry.endsWith(".d.ts")) {
     throw new UsageError("Specify a .ts entry file.");
@@ -80,6 +98,7 @@ function options(argv: string[]) {
     throw new UsageError("--timeout-ms must be an integer between 1 and 2147483647.");
   }
   return {
+    profile: "closed" as const,
     timeoutMs,
     command: command as Command,
     entry: resolve(entry),
@@ -162,6 +181,11 @@ async function cli(argv: string[]) {
   }
 }
 async function run(opts: ReturnType<typeof options>, signal: AbortSignal) {
+  if (opts.profile === "configured") {
+    const { runConfigured } = await import("./configured-command.ts");
+    await runConfigured(opts, signal);
+    return;
+  }
   if (!inside(opts.root, opts.entry)) {
     throw new UsageError("Entry must be inside --root.");
   }

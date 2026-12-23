@@ -97,6 +97,39 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
     await readFile(join(root, "LICENSE")),
   );
 
+  // Exercise the shipped configured-project CLI from outside both the package
+  // and the selected project. No source-tree mapper, compiler, or bin lookup.
+  const configured = join(consumer, "configured project 🦊");
+  await mkdir(configured);
+  const ordinary = "export const answer = 6 * 7;\r\n";
+  const source = join(configured, "main.mts");
+  await writeFile(source, ordinary);
+  await writeFile(
+    join(configured, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        module: "nodenext",
+        outDir: "out",
+        rootDir: ".",
+        declaration: true,
+        types: [],
+      },
+      files: ["main.mts"],
+    }),
+  );
+  const bin = join(installed, "dist", "cli.js");
+  assert.equal(node([bin, "expand", source, "-p", configured], work), ordinary);
+  assert.equal(existsSync(join(configured, "out")), false);
+  node([bin, "build", "-p", configured], work);
+  assert.equal(
+    node(
+      ["--input-type=module", "-e", 'import {answer} from "./out/main.mjs"; console.log(answer);'],
+      configured,
+    ).trim(),
+    "42",
+  );
+  assert.match(await readFile(join(configured, "out/main.d.mts"), "utf8"), /answer: number/u);
+
   // Check inline links against the installed package, not files from the checkout.
   // A synthetic base resolves relative URL paths without making network requests.
   const packageUrl = new URL("https://tarball.invalid/package/");
