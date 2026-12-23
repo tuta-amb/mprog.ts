@@ -30,7 +30,35 @@ export interface ConfiguredRun {
   maxRounds?: number;
 }
 
-export type Request = Run | ConfiguredRun;
+/** Only native planning data crosses this boundary. A candidate already ran
+ * its builders in the separate configured expansion operation. */
+export interface ConfiguredPlanRun {
+  v: 1;
+  kind: "plan-configured";
+  config: string;
+  removedPaths: readonly string[];
+  build: boolean;
+  entry?: string;
+  candidate?: {
+    readonly revision: string;
+    readonly expanded: readonly (readonly [string, string])[];
+    readonly runtimeProofs?: readonly RuntimeProof[];
+  };
+}
+
+interface PlanMetadata {
+  readonly revision: string;
+  readonly inputs: readonly string[];
+  readonly outDir?: string;
+  readonly noEmit: boolean;
+  readonly declarationOnly: boolean;
+}
+
+type PlanWire =
+  | (PlanMetadata & { kind: "expansion" })
+  | (PlanMetadata & { kind: "ready"; files: Files; expanded?: string });
+
+export type Request = Run | ConfiguredRun | ConfiguredPlanRun;
 
 export type Reply =
   | { v: 1; kind: "phase"; site: BuildSite | null }
@@ -43,6 +71,7 @@ export type Reply =
       rounds: number;
       runtimeProofs?: readonly RuntimeProof[];
     }
+  | { v: 1; kind: "configured-plan"; plan: PlanWire }
   | { v: 1; kind: "failure"; message: string; diagnostics?: readonly DefinitionDiagnostic[] };
 
 const record = (v: unknown): v is Record<string, unknown> =>
@@ -55,6 +84,9 @@ const revision = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9
 const rounds = (v: unknown) => v === undefined || (uint(v) && v > 0 && v <= 1024);
 const only = (v: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(v).every((key) => keys.includes(key));
+function absolutePaths(v: unknown): v is readonly string[] {
+  return Array.isArray(v) && v.every(absolutePath) && new Set(v).size === v.length;
+}
 function files(v: unknown): v is Files {
   if (!Array.isArray(v)) {
     return false;
@@ -90,16 +122,30 @@ export function isConfiguredRun(v: unknown): v is ConfiguredRun {
     v.v === 1 &&
     v.kind === "run-configured" &&
     absolutePath(v.config) &&
-    Array.isArray(v.removedPaths) &&
-    v.removedPaths.every(absolutePath) &&
-    new Set(v.removedPaths).size === v.removedPaths.length &&
+    absolutePaths(v.removedPaths) &&
     revision(v.expectedRevision) &&
     rounds(v.maxRounds) &&
     only(v, ["v", "kind", "config", "removedPaths", "expectedRevision", "maxRounds"])
   );
 }
+function isConfiguredPlanRun(v: unknown): v is ConfiguredPlanRun {
+  return (
+    record(v) &&
+    v.v === 1 &&
+    v.kind === "plan-configured" &&
+    absolutePath(v.config) &&
+    absolutePaths(v.removedPaths) &&
+    typeof v.build === "boolean" &&
+    (v.entry === undefined || absolutePath(v.entry)) &&
+    (v.candidate === undefined ||
+      (record(v.candidate) &&
+        configuredCandidate(v.candidate) &&
+        only(v.candidate, ["revision", "expanded", "runtimeProofs"]))) &&
+    only(v, ["v", "kind", "config", "removedPaths", "build", "entry", "candidate"])
+  );
+}
 export function isRequest(v: unknown): v is Request {
-  return isRun(v) || isConfiguredRun(v);
+  return isRun(v) || isConfiguredRun(v) || isConfiguredPlanRun(v);
 }
 function location(v: unknown) {
   return (
@@ -184,6 +230,65 @@ function runtimeProof(v: unknown): v is RuntimeProof {
     ])
   );
 }
+
+function configuredCandidate(v: Record<string, unknown>) {
+  return (
+    revision(v.revision) &&
+    files(v.expanded) &&
+    v.expanded.every(([name]) => absolutePath(name)) &&
+    (v.runtimeProofs === undefined ||
+      (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof)))
+  );
+}
+
+function plan(v: unknown): v is PlanWire {
+  if (
+    !record(v) ||
+    !absolutePaths(v.inputs) ||
+    (v.outDir !== undefined && !absolutePath(v.outDir)) ||
+    typeof v.noEmit !== "boolean" ||
+    typeof v.declarationOnly !== "boolean"
+  ) {
+    return false;
+  }
+  const keys = ["kind", "revision", "inputs", "outDir", "noEmit", "declarationOnly"];
+  if (v.kind === "expansion") {
+    return revision(v.revision) && only(v, keys);
+  }
+  return (
+    v.kind === "ready" &&
+    (v.revision === "" || revision(v.revision)) &&
+    files(v.files) &&
+    v.files.every(([name]) => absolutePath(name)) &&
+    (!v.noEmit || v.files.length === 0) &&
+    (v.expanded === undefined || typeof v.expanded === "string") &&
+    only(v, [...keys, "files", "expanded"])
+  );
+}
+
+/** Structural validity alone cannot certify an answer for the requested plan.
+ * In particular, a final source candidate cannot receive a new demand for
+ * expansion, nor can validation-only planning return publishable products. */
+export function matchesConfiguredPlan(request: ConfiguredPlanRun, result: PlanWire): boolean {
+  if (
+    request.candidate &&
+    (result.kind !== "ready" || request.candidate.revision !== result.revision)
+  ) {
+    return false;
+  }
+  if (request.build && !result.noEmit && (!result.outDir || !result.revision)) {
+    return false;
+  }
+  if (result.kind === "ready") {
+    if ((!request.build || result.noEmit) && result.files.length) {
+      return false;
+    }
+    if ((request.entry !== undefined) !== (result.expanded !== undefined)) {
+      return false;
+    }
+  }
+  return true;
+}
 export function isReply(v: unknown): v is Reply {
   if (!record(v) || v.v !== 1) {
     return false;
@@ -193,14 +298,12 @@ export function isReply(v: unknown): v is Reply {
       return uint(v.rounds) && files(v.expanded) && files(v.js);
     case "configured-result":
       return (
-        revision(v.revision) &&
+        configuredCandidate(v) &&
         uint(v.rounds) &&
-        files(v.expanded) &&
-        v.expanded.every(([name]) => absolutePath(name)) &&
-        (v.runtimeProofs === undefined ||
-          (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof))) &&
         only(v, ["v", "kind", "revision", "expanded", "rounds", "runtimeProofs"])
       );
+    case "configured-plan":
+      return plan(v.plan) && only(v, ["v", "kind", "plan"]);
     case "failure":
       return (
         typeof v.message === "string" &&

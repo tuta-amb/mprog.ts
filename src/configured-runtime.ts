@@ -1,6 +1,7 @@
 /** Private, checked transport of a named ESM value into a configured application.
  * The TypeScript program proves declaration identity. Node resolves executable
  * edges; native emit supplies ownership and the actual publication filenames. */
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { findPackageJSON } from "node:module";
@@ -192,6 +193,31 @@ function resolveESM(specifier: string, importer: string, at: string) {
 function manifest(path: string): boolean {
   return basename(path).toLowerCase() === "package.json";
 }
+/** A recovered TS AST can still contain an export declaration that Node
+ * cannot parse (including duplicate exports or TS-only syntax in a .js).
+ * Check exactly the planned/surviving text without loading its dependencies
+ * or executing even the module initializer. */
+function moduleSyntax(path: string, text: string, at: string) {
+  const checked = spawnSync(process.execPath, ["--check", "--input-type=module"], {
+    input: text,
+    encoding: "utf8",
+    timeout: 10_000,
+    maxBuffer: 65_536,
+    windowsHide: true,
+    // NODE_OPTIONS can preload code even for --check. Remove all case
+    // spellings, including on Windows where environment keys ignore case.
+    env: Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "NODE_OPTIONS"),
+    ),
+  });
+  if (checked.error || checked.status !== 0) {
+    const detail =
+      checked.error?.message ??
+      checked.stderr?.match(/^SyntaxError:.*$/mu)?.[0] ??
+      `Node exited with ${checked.status ?? checked.signal}`;
+    fail(at, `cannot verify Node ESM syntax for ${path}: ${detail}`);
+  }
+}
 function directExport(api: API, path: string, text: string, name: string, at: string) {
   using parsed = api.createSourceFile(path, text);
   const exported = parsed.sourceFile.statements.some((stmt) => {
@@ -226,6 +252,7 @@ export function verifyRuntimeImports(
 ): RuntimeProof[] {
   const outputs = new Map([...emit.outputFiles].map(([name, file]) => [resolve(name), file.text]));
   const removed = new Set(removedPaths.map((name) => resolve(name)));
+  const checkedSyntax = new Map<string, string>();
   return edges.map(({ ref, caller, alias }) => {
     const observed = new Map<string, string | null>();
     function observe(path: string) {
@@ -363,6 +390,12 @@ export function verifyRuntimeImports(
       return fail(ref.at, "executable target is missing or retired from the native product plan");
     }
     esm(executable);
+    // Many generated edges can refer to the same executable. Reuse a syntax
+    // result only for this ESM proof batch, for the exact path and text.
+    if (checkedSyntax.get(executable) !== bytes) {
+      moduleSyntax(executable, bytes, ref.at);
+      checkedSyntax.set(executable, bytes);
+    }
     directExport(api, executable, bytes, ref.exportName, ref.at);
     return {
       at: ref.at,

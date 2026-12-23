@@ -15,13 +15,13 @@ import {
   sourceLocation,
 } from "./configured-native.ts";
 import type { RuntimeProof } from "./configured-runtime.ts";
+import { checkProjectOutputRoot, readProjectOwnership } from "./project-ownership.ts";
 
 interface Request {
   readonly config: string;
   readonly entry?: string;
   readonly build: boolean;
   readonly removedPaths: readonly string[];
-  readonly verifyOutputRoot?: (root: string, inputs: Iterable<string>) => void;
 }
 export interface ConfiguredPlan {
   readonly kind: "ready";
@@ -390,9 +390,11 @@ export function planConfigured(
     if (!outDir) {
       throw new Error(`${r.config}: a publishing project requires compilerOptions.outDir.`);
     }
-    r.verifyOutputRoot?.(outDir, [
+    // Diagnose relocation or overlap before semantic work. This is read-only;
+    // the supervisor independently authorizes this exact root before demand.
+    checkProjectOutputRoot(readProjectOwnership(r.config), outDir, [
       ...p.program.getConfigFileNames(),
-      ...p.program.getSourceFileNames(),
+      ...p.program.getSourceFileNames().filter(isAbsolute),
     ]);
   }
   checkStructure(p);

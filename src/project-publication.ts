@@ -34,6 +34,8 @@ interface Publication {
   readonly files: Iterable<readonly [absoluteName: string, text: string]>;
   readonly inputs: Iterable<string>;
   readonly revalidate: () => void | Promise<void>;
+  /** Last monotonic deadline check, after synchronously verifying existing bytes. */
+  readonly beforeCommit?: () => void;
   readonly signal?: AbortSignal;
 }
 const declaration = (name: string) => /\.d\.[cm]?ts(?:\.map)?$/u.test(name);
@@ -251,6 +253,7 @@ export async function publishProjectOutputs(
       throw new Error("Output plan changed before commit");
     }
     request.signal?.throwIfAborted();
+    request.beforeCommit?.();
     apply(swaps, created, () => {
       keepBackups = true;
     });

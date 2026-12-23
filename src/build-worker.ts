@@ -5,14 +5,17 @@ import { addAbortListener } from "node:events";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { CompileResult, CompilerOptions } from "./api.ts";
+import type { ConfiguredPlan, ExpansionNeeded } from "./configured-project.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import {
   type BuildSite,
+  type ConfiguredPlanRun,
   type ConfiguredRun,
   createPhaseReporter,
   DEFAULT_TIMEOUT_MS,
   isReply,
   isRequest,
+  matchesConfiguredPlan,
   type Reply,
   type Request,
   type Run,
@@ -27,7 +30,20 @@ const text = (error: unknown) => (error instanceof Error ? error.message : Strin
 type Terminal = Exclude<Reply, { kind: "phase" }>;
 type ClosedResult = Extract<Terminal, { kind: "result" }>;
 type ConfiguredResult = Extract<Terminal, { kind: "configured-result" }>;
-type BuildResult = ClosedResult | ConfiguredResult;
+type PlanResult = Extract<Terminal, { kind: "configured-plan" }>;
+type BuildResult = ClosedResult | ConfiguredResult | PlanResult;
+const resultKind: Record<Request["kind"], BuildResult["kind"]> = {
+  run: "result",
+  "run-configured": "configured-result",
+  "plan-configured": "configured-plan",
+};
+const invalidRequest: Record<Request["kind"], string> = {
+  run: "Expected string project sources and maxRounds between 1 and 1024",
+  "run-configured":
+    "Expected an absolute configured project, unique owned paths, a revision and maxRounds between 1 and 1024",
+  "plan-configured":
+    "Expected a selected configured project, unique owned paths and an optional checked source candidate",
+};
 
 function terminal(reply: Terminal): BuildResult {
   if (reply.kind === "failure") {
@@ -121,6 +137,49 @@ export async function runConfiguredBuild(
   };
 }
 
+/** A native planning operation never initializes a macro module. Run it with
+ * the same bounded lifecycle as expansion because a native compiler or mapper
+ * can block the caller's event loop while creating a checked project view. */
+export async function runConfiguredPlan({
+  config,
+  removedPaths,
+  entry,
+  build,
+  candidate,
+  ...controls
+}: Omit<ConfiguredPlanRun, "v" | "kind"> & WorkerControls): Promise<
+  ConfiguredPlan | ExpansionNeeded
+> {
+  const { plan } = await supervise(
+    {
+      v: 1,
+      kind: "plan-configured",
+      config,
+      removedPaths,
+      entry,
+      build,
+      candidate: candidate && {
+        revision: candidate.revision,
+        expanded: candidate.expanded,
+        runtimeProofs: candidate.runtimeProofs,
+      },
+    },
+    controls,
+    true,
+  );
+  const inputs = new Set(plan.inputs);
+  if (plan.kind === "expansion") {
+    return { ...plan, inputs, outDir: plan.outDir };
+  }
+  return {
+    ...plan,
+    inputs,
+    outDir: plan.outDir,
+    expanded: plan.expanded,
+    files: new Map(plan.files),
+  };
+}
+
 function supervise(
   request: Run,
   controls: WorkerControls,
@@ -131,13 +190,20 @@ function supervise(
   controls: WorkerControls,
   logToStderr: boolean,
 ): Promise<ConfiguredResult>;
+function supervise(
+  request: ConfiguredPlanRun,
+  controls: WorkerControls,
+  logToStderr: boolean,
+): Promise<PlanResult>;
 async function supervise(
   request: Request,
   { timeoutMs = DEFAULT_TIMEOUT_MS, signal }: WorkerControls,
   logToStderr: boolean,
 ): Promise<BuildResult> {
-  const configured = request.kind === "run-configured";
+  const kind = request.kind;
+  const configured = request.kind !== "run";
   const entry = configured ? request.config : request.entry;
+  const expected = resultKind[kind];
   if (process.env[workerMarker] === "1") {
     throw new Error(
       "Nested explicit builds are not supported inside a macro worker; compose the builders directly.",
@@ -158,11 +224,7 @@ async function supervise(
   }
   const deadline = performance.now() + timeoutMs;
   if (!isRequest(request)) {
-    throw new TypeError(
-      configured
-        ? "Expected an absolute configured project, unique owned paths, a revision and maxRounds between 1 and 1024"
-        : "Expected string project sources and maxRounds between 1 and 1024",
-    );
+    throw new TypeError(invalidRequest[kind]);
   }
   const child = fork(new URL(import.meta.url), [], {
     execArgv: workerArguments(process.execArgv, configured),
@@ -210,12 +272,19 @@ async function supervise(
       return;
     }
     if (msg.kind === "phase") {
-      site = msg.site;
-    } else if (
-      (msg.kind === "result" && request.kind !== "run") ||
-      (msg.kind === "configured-result" && request.kind !== "run-configured")
-    ) {
+      if (request.kind === "plan-configured") {
+        stop(new Error(`${where()}: invalid macro progress from a configured planner`));
+      } else {
+        site = msg.site;
+      }
+    } else if (msg.kind !== "failure" && msg.kind !== expected) {
       stop(new Error(`${where()}: invalid build worker result profile`));
+    } else if (
+      msg.kind === "configured-plan" &&
+      request.kind === "plan-configured" &&
+      !matchesConfiguredPlan(request, msg.plan)
+    ) {
+      stop(new Error(`${where()}: configured planner returned a different or incomplete plan`));
     } else if (
       msg.kind === "configured-result" &&
       request.kind === "run-configured" &&
@@ -326,9 +395,36 @@ async function execute(message: unknown) {
   }
   let reply: Terminal;
   try {
-    const reportPhase = createPhaseReporter((site) => send({ v: 1, kind: "phase", site }));
-    if (message.kind === "run-configured") {
+    if (message.kind === "plan-configured") {
+      const { planConfigured } = await import("./configured-project.ts");
+      const plan = planConfigured(
+        {
+          config: message.config,
+          removedPaths: message.removedPaths,
+          entry: message.entry,
+          build: message.build,
+        },
+        message.candidate,
+      );
+      // This fresh process has its own native ESM resolver cache. Do not open
+      // another subprocess or execute the candidate to recheck runtime links.
+      if (message.candidate?.runtimeProofs?.length) {
+        const { verifyRuntimeProof } = await import("./configured-runtime.ts");
+        for (const proof of message.candidate.runtimeProofs) {
+          verifyRuntimeProof(proof);
+        }
+      }
+      reply = {
+        v: 1,
+        kind: "configured-plan",
+        plan:
+          plan.kind === "ready"
+            ? { ...plan, inputs: [...plan.inputs], files: [...plan.files] }
+            : { ...plan, inputs: [...plan.inputs] },
+      };
+    } else if (message.kind === "run-configured") {
       const { evaluateConfigured } = await import("./configured-expand.ts");
+      const reportPhase = createPhaseReporter((site) => send({ v: 1, kind: "phase", site }));
       const result: Omit<ConfiguredResult, "v" | "kind" | "expanded"> & {
         readonly expanded: readonly (readonly [string, string])[];
       } = await evaluateConfigured(
@@ -350,6 +446,7 @@ async function execute(message: unknown) {
       };
     } else {
       const { compileProject } = await import("./compiler.ts");
+      const reportPhase = createPhaseReporter((site) => send({ v: 1, kind: "phase", site }));
       const result = await compileProject({
         entry: message.entry,
         files: Object.fromEntries(message.files),

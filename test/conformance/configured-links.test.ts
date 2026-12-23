@@ -3,11 +3,11 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { toRootedFilePath } from "typescript/path";
+import { runConfiguredBuild, runConfiguredPlan } from "../../src/build-worker.ts";
 import { CaptureLedger } from "../../src/capture.ts";
 import { ConfiguredImports } from "../../src/configured-links.ts";
 import { openConfiguredProject } from "../../src/configured-native.ts";
 import { runtimeReference } from "../../src/configured-runtime.ts";
-import { revalidateRuntimeProofs } from "../../src/configured-runtime-cutoff.ts";
 import { config, diskProject } from "../support/configured-project.ts";
 
 test("generated runtime aliases rebind at exact occurrence, retain a copied value, and vanish if all syntax is discarded with verbatim imports", (t) => {
@@ -96,10 +96,18 @@ test("generated runtime aliases rebind at exact occurrence, retain a copied valu
   assert.equal(links.edges.length, 0);
 });
 
-test("publication rechecks bare ESM resolution in a fresh process instead of renewing the original resolver cache", (t) => {
+test("publication rechecks bare ESM resolution in a fresh process instead of renewing the original resolver cache", async (t) => {
   const f = diskProject(t);
   const importer = f.write("out/main.mjs", "");
-  const origin = f.write("src/maker.tmacro", "");
+  const origin = f.write(
+    "src/maker.tmacro",
+    'import type {Quote} from "mprog.ts/meta"; export function one():Quote<number>{return quote{1};}',
+  );
+  f.write(
+    "src/app.ts",
+    'import {one} from "./maker.tmacro" with {type:"macro"}; export const n=one();',
+  );
+  f.write("tsconfig.json", config(["src/app.ts"]));
   const selected = f.write("node_modules/final-target/one.mjs", "export const v=1;");
   f.write("node_modules/final-target/two.mjs", "export const v=2;");
   const change = (name: string) =>
@@ -120,7 +128,13 @@ test("publication rechecks bare ESM resolution in a fresh process instead of ren
     observations: [],
   };
   // Deliberately no file receipts here: isolate actual loader re-resolution.
-  assert.doesNotThrow(() => revalidateRuntimeProofs([proof]));
+  const request = { config: f.cfg, removedPaths: [], build: false };
+  const admission = await runConfiguredPlan(request);
+  assert.equal(admission.kind, "expansion");
+  const checked = await runConfiguredBuild({ ...request, expectedRevision: admission.revision });
+  const candidate = { ...checked, runtimeProofs: [proof] };
+  const ready = await runConfiguredPlan({ ...request, candidate });
+  assert.equal(ready.kind, "ready");
   change("two");
-  assert.throws(() => revalidateRuntimeProofs([proof]), /identity changed/u);
+  await assert.rejects(runConfiguredPlan({ ...request, candidate }), /identity changed/u);
 });

@@ -193,6 +193,51 @@ function runtimeTests() {
     );
   });
 
+  test("a direct AST export must also have valid Node ESM syntax, without executing initializers", (t) => {
+    const { f, main, builder } = fixture(t, "syntax-runtime/a");
+    f.write("node_modules/syntax-runtime/package.json", {
+      name: "syntax-runtime",
+      version: "1.0.0",
+      type: "module",
+      exports: { "./a": { types: "./types.d.ts", import: "./a.js" } },
+    });
+    f.write("node_modules/syntax-runtime/types.d.ts", "export declare function answer():number;");
+    const executable = "node_modules/syntax-runtime/a.js";
+    f.write(executable, "export function answer(){return 42;}");
+    using session = openConfiguredProject(f.cfg, []);
+    assert.deepEqual(session.base.program.getSemanticDiagnostics(), []);
+    const ref = reference(session, builder);
+    const specifier = runtimeImport(session.base, ref, main);
+    const edge = { ref, caller: main, alias: "$mprog$ref1" };
+    using final = session.open([[main, finalText(specifier)]], "application");
+    const p = session.select(final);
+    assert.deepEqual(p.program.getSemanticDiagnostics(), []);
+    const emitted = p.program.emitToString();
+    const verify = () => verifyRuntimeImports(session.api, p, emitted, [edge], []);
+    assert.equal(verify().length, 1);
+    for (const invalid of [
+      "export function answer(){return +;}",
+      "export declare function answer():number;",
+      "export function answer(){return 42;} export {answer};",
+    ]) {
+      f.write(executable, invalid);
+      assert.throws(verify, /Node ESM syntax/u, invalid);
+    }
+    f.write(executable, 'throw new Error("must never run"); export function answer(){return 42;}');
+    const preload = f.write("unwanted.cjs", 'throw new Error("must never preload");');
+    const previous = process.env.NODE_OPTIONS;
+    try {
+      process.env.NODE_OPTIONS = `--require=${JSON.stringify(preload)}`;
+      assert.equal(verify().length, 1);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.NODE_OPTIONS;
+      } else {
+        process.env.NODE_OPTIONS = previous;
+      }
+    }
+  });
+
   test("native copied package metadata establishes a local ESM output scope; its retirement cannot certify that link", (t) => {
     const { f, main, builder } = fixture(t, "./helper.js");
     f.write("package.json", { name: "fixture-consumer", private: true, type: "commonjs" });
@@ -266,6 +311,6 @@ if (process.execArgv.includes("--experimental-import-meta-resolve")) {
       result.stdout,
       /native copied package metadata establishes a local ESM output scope/u,
     );
-    assert.match(result.stdout, /pass 4\b/u);
+    assert.match(result.stdout, /pass 5\b/u);
   });
 }

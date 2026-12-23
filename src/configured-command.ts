@@ -1,13 +1,12 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { runConfiguredBuild } from "./build-worker.ts";
-import { planConfigured } from "./configured-project.ts";
-import { revalidateRuntimeProofs } from "./configured-runtime-cutoff.ts";
+import { runConfiguredBuild, runConfiguredPlan } from "./build-worker.ts";
 import {
   checkProjectOutputRoot,
   publishProjectOutputs,
   readProjectOwnership,
 } from "./project-publication.ts";
+import { DEFAULT_TIMEOUT_MS } from "./worker-protocol.ts";
 
 export interface ConfiguredCommand {
   readonly command: "check" | "build" | "expand";
@@ -22,6 +21,19 @@ export async function runConfigured(
   request: ConfiguredCommand,
   signal: AbortSignal,
 ): Promise<void> {
+  // One expiry covers native admission, demand, final planning and the last
+  // integrity check under the publication lock. No phase renews the budget.
+  const budget = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadline = performance.now() + budget;
+  function remaining() {
+    signal.throwIfAborted();
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms < 1) {
+      throw new Error(`Configured build timed out after ${budget} ms`);
+    }
+    return ms;
+  }
+  remaining();
   const path = resolve(request.project);
   const selected = statSync(path).isDirectory() ? join(path, "tsconfig.json") : path;
   const owner = readProjectOwnership(selected);
@@ -30,10 +42,21 @@ export async function runConfigured(
     entry: request.entry && resolve(request.entry),
     build: request.command === "build",
     removedPaths: owner.removedPaths,
-    verifyOutputRoot: (outDir: string, inputs: Iterable<string>) =>
-      checkProjectOutputRoot(owner, outDir, inputs),
+    signal,
   };
-  const initial = planConfigured(admission);
+  type Candidate = Awaited<ReturnType<typeof runConfiguredBuild>>;
+  function plan(candidate?: Candidate) {
+    return runConfiguredPlan({ ...admission, candidate, timeoutMs: remaining() });
+  }
+  const initial = await plan();
+  if (admission.build && !initial.noEmit) {
+    if (!initial.outDir) {
+      throw new Error("A publishing project needs an outDir.");
+    }
+    // We authorize the worker only after validating the plan's real root and
+    // current inputs against the same owner used to mask prior products.
+    checkProjectOutputRoot(owner, initial.outDir, initial.inputs);
+  }
   const candidate =
     initial.kind === "expansion"
       ? await runConfiguredBuild(
@@ -42,50 +65,48 @@ export async function runConfigured(
             removedPaths: owner.removedPaths,
             expectedRevision: initial.revision,
             maxRounds: request.maxRounds,
-            timeoutMs: request.timeoutMs,
+            timeoutMs: remaining(),
             signal,
           },
           request.command === "expand",
         )
       : undefined;
-  const plan = candidate ? planConfigured(admission, candidate) : initial;
-  if (plan.kind !== "ready") {
+  const checked = candidate ? await plan(candidate) : initial;
+  if (checked.kind !== "ready") {
     throw new Error("The configured expansion did not produce a complete checked plan.");
   }
-  const proofs = candidate?.runtimeProofs ?? [];
-  if (!admission.build || plan.noEmit) {
-    revalidateRuntimeProofs(proofs);
-  }
+  remaining();
   if (request.command === "expand") {
-    if (plan.expanded === undefined) {
+    if (checked.expanded === undefined) {
       throw new Error("No expanded source for the selected file.");
     }
-    process.stdout.write(plan.expanded);
+    process.stdout.write(checked.expanded);
   }
-  if (!admission.build || plan.noEmit) {
+  if (!admission.build || checked.noEmit) {
     return;
   }
-  if (!plan.outDir) {
+  if (!checked.outDir) {
     throw new Error("A publishing project needs an outDir.");
   }
   await publishProjectOutputs(owner, {
-    outDir: plan.outDir,
-    mode: plan.declarationOnly ? "declarations" : "full",
-    files: plan.files,
-    inputs: plan.inputs,
+    outDir: checked.outDir,
+    mode: checked.declarationOnly ? "declarations" : "full",
+    files: checked.files,
+    inputs: checked.inputs,
     signal,
-    revalidate: () => {
-      // Re-open only the checked bytes, never replay authored initialization.
-      const fresh = planConfigured(admission, candidate);
-      revalidateRuntimeProofs(proofs);
+    revalidate: async () => {
+      // A fresh nonexecuting process checks source revisions, executable
+      // identities and the native output bytes without replaying builders.
+      const fresh = await plan(candidate);
       if (
         fresh.kind !== "ready" ||
-        plan.revision !== fresh.revision ||
-        plan.files.size !== fresh.files.size ||
-        [...plan.files].some(([name, value]) => fresh.files.get(name) !== value)
+        checked.revision !== fresh.revision ||
+        checked.files.size !== fresh.files.size ||
+        [...checked.files].some(([name, value]) => fresh.files.get(name) !== value)
       ) {
         throw new Error("Project inputs or output plan changed during the build; retry.");
       }
     },
+    beforeCommit: remaining,
   });
 }
