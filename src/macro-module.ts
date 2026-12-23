@@ -18,7 +18,8 @@ interface Module {
   readonly unit: HostSource;
   readonly analysis: Analysis;
   state:
-    | { phase: "unstarted" | "initializing" }
+    | { phase: "unstarted" }
+    | { phase: "initializing"; builders?: Builders }
     | { phase: "ready"; builders: Builders }
     | { phase: "failed"; reason: unknown };
 }
@@ -150,22 +151,37 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
       case "failed":
         throw m.state.reason;
       case "initializing":
-        throw new Error(`Re-entered macro module initialization: ${m.unit.key}`);
+        if (m.state.builders) {
+          return m.state.builders;
+        }
+        // Static dependencies are loaded before any authored statement.
+        // A cycle at this point is a link failure, not a catchable body call.
+        throw new Error(`Cyclic macro module initialization: ${m.unit.key}`);
       default:
         break;
     }
-    m.state = { phase: "initializing" };
+    const pending: Extract<Module["state"], { phase: "initializing" }> = { phase: "initializing" };
+    m.state = pending;
     try {
       for (const file of m.analysis.dependencies) {
         load(known(file));
       }
       const { lowering, bindings } = m.analysis;
-      const builders = initialize(
+      initialize(
         m.unit.key,
         [...bindings, lowerMacro(m.unit.source, lowering)].join("\n"),
         lowering.runtimeName,
-        host(m),
+        {
+          ...host(m),
+          install(builders) {
+            pending.builders = builders;
+          },
+        },
       );
+      const { builders } = pending;
+      if (!builders) {
+        throw new Error(`Missing macro module bindings: ${m.unit.key}`);
+      }
       m.state = { phase: "ready", builders };
       return builders;
     } catch (reason) {

@@ -393,3 +393,50 @@ for (const action of [
     assert.doesNotMatch(built.stdout, /unexpected-(?:default|body)-effect/u);
   });
 }
+
+test("a module initializer can invoke its hoisted builder, without skipping its body", (t) => {
+  const app = project(
+    t,
+    `let ran=false,caught=false;
+    try { boot(); } catch { caught=true; }
+    export function boot():Quote<number> {ran=true; return quote{42}}
+    export function outer():Quote<string>{return quote{~{ran+":"+caught}}}`,
+    "console.log(outer(), outer());",
+  );
+  assert.equal(output(app), "true:false true:false");
+});
+
+test("initialization shares native TDZ, then calls the same hoisted builder normally", (t) => {
+  const app = project(
+    t,
+    `let visits=0, early=false;
+    try { read(); } catch(e) { early = e instanceof ReferenceError; }
+    const later=41;
+    read();
+    export function read():Quote<number> {++visits; return quote{~{later+1}}}
+    export function outer():Quote<string>{return quote{~{early+":"+visits}}}`,
+    "console.log(outer(), outer());",
+  );
+  assert.equal(output(app), "true:2 true:2");
+});
+
+test("unsupported recursive module linking cannot be swallowed by a body", (t) => {
+  const app = project(
+    t,
+    `import {child} from "./other.tmacro" with {type:"macro"};
+    console.log("unexpected-outer-init");
+    export function outer():Quote<number> {try{return child()}catch{return quote{999}}}`,
+    "console.log(outer());",
+    {
+      "other.tmacro":
+        meta +
+        `import {outer} from "./ops.tmacro" with {type:"macro"};
+    console.log("unexpected-child-init");
+    export function child():Quote<number>{return outer()}`,
+    },
+  );
+  const result = app.build();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /initializ|cycl/iu);
+  assert.doesNotMatch(result.stdout, /unexpected-(?:outer|child)-init/u);
+});
