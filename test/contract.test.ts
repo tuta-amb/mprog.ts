@@ -63,6 +63,119 @@ function clean(p: Program) {
   );
 }
 
+/** Only the mapper's declaration-only host signature may be removed. The
+ * remaining authored declarations, docs and bytes must equal the real shim. */
+function assertCallerView(checked: contract.MacroShim, mapped: string) {
+  assert.equal(mapped.slice(0, checked.shim.length), checked.shim);
+  let cursor = checked.shim.length;
+  const found = new Set<string>();
+  inProgram(
+    [
+      [pkg, ambient.loadMetaDeclarations()],
+      [sig, mapped],
+    ],
+    [sig],
+    (program, c) => {
+      clean(program);
+      const sf = requireSourceFile(program, sig);
+      const meta = c.getSymbolAtLocation(requireSourceFile(program, pkg));
+      assert.ok(meta);
+      const canonical = c.getExportsOfModule(meta).find((s) => s.name === "Quote");
+      assert.ok(canonical);
+      function payload(type: ast.TypeNode | undefined): string {
+        assert.ok(
+          type && ast.isImportTypeNode(type) && !type.isTypeOf && type.typeArguments?.length === 1,
+        );
+        assert.equal(c.getTypeFromTypeNode(type).getSymbol()?.id, canonical?.id);
+        return type.typeArguments[0].getText();
+      }
+      const generics = (parameters: readonly ast.TypeParameterDeclaration[] | undefined) =>
+        parameters?.map((p) => p.getText()) ?? [];
+      const functions = new Map<string, ast.FunctionDeclaration>();
+      for (const statement of sf.statements) {
+        if (ast.isFunctionDeclaration(statement) && statement.name && statement.end <= cursor) {
+          functions.set(statement.name.text, statement);
+        }
+      }
+      for (const ns of sf.statements.filter((n) => n.end > checked.shim.length)) {
+        assert.equal(ns.getStart(), cursor, "only the companion may follow the exact caller shim");
+        assert.ok(
+          ast.isModuleDeclaration(ns) &&
+            ast.isIdentifier(ns.name) &&
+            ns.body &&
+            ast.isModuleBlock(ns.body),
+        );
+        const fn = functions.get(ns.name.text);
+        assert.ok(fn?.name && Object.hasOwn(checked.parameters, fn.name.text));
+        assert.equal(found.has(fn.name.text), false, "exactly one companion per marked export");
+        assert.deepEqual(
+          ns.getModifiers()?.map((m) => m.kind),
+          [ast.SyntaxKind.ExportKeyword, ast.SyntaxKind.DeclareKeyword],
+        );
+        assert.equal(c.getSymbolAtLocation(ns.name)?.id, c.getSymbolAtLocation(fn.name)?.id);
+        const expected = fn.typeParameters?.length
+          ? ["$mprog$host", "$mprog$host$at"]
+          : ["$mprog$host"];
+        assert.deepEqual(
+          ns.body.statements.map((d) => ast.isTypeAliasDeclaration(d) && d.name.text),
+          expected,
+        );
+        for (const [j, member] of ns.body.statements.entries()) {
+          assert.ok(ast.isTypeAliasDeclaration(member) && ast.isFunctionTypeNode(member.type));
+          assert.deepEqual(
+            member.getModifiers()?.map((m) => m.kind),
+            [ast.SyntaxKind.ExportKeyword],
+          );
+          assert.deepEqual(generics(member.typeParameters), j ? generics(fn.typeParameters) : []);
+          assert.deepEqual(
+            generics(member.type.typeParameters),
+            j ? [] : generics(fn.typeParameters),
+          );
+          assert.equal(payload(member.type.type), fn.type?.getText());
+          assert.equal(member.type.parameters.length, fn.parameters.length);
+          for (const [k, p] of member.type.parameters.entries()) {
+            const ordinary: ast.ParameterDeclaration = fn.parameters[k];
+            assert.deepEqual(
+              [p.name.getText(), !!p.questionToken, !!p.dotDotDotToken],
+              [ordinary.name.getText(), !!ordinary.questionToken, !!ordinary.dotDotDotToken],
+            );
+            assert.equal(
+              checked.parameters[fn.name.text][k].mode === "syntax"
+                ? payload(p.type)
+                : p.type?.getText(),
+              ordinary.type?.getText(),
+            );
+          }
+        }
+        assert.equal(mapped[ns.end], "\n");
+        cursor = ns.end + 1;
+        found.add(fn.name.text);
+      }
+    },
+  );
+  assert.deepEqual([...found].sort(), Object.keys(checked.parameters).sort());
+  assert.equal(cursor, mapped.length);
+}
+
+test("editor-only declaration checks reject extra runtime members and a wrong host payload", () => {
+  const source = marker + "export function keep<T extends string>(v:Code<T>):Code<T>{return v}";
+  const checked = checkMacroDefinition("keep.tmacro", source);
+  const valid = transformMacro(source).text;
+  assertCallerView(checked, valid);
+  const wrong = valid.replace(
+    '=>import("mprog.ts/meta").Quote<T>',
+    '=>import("mprog.ts/meta").Quote<number>',
+  );
+  assert.notEqual(wrong, valid);
+  for (const changed of [
+    wrong,
+    valid + "export declare const leaked:number;\n",
+    valid.replace("/** @internal */", "export const leaked:number; /** @internal */"),
+  ]) {
+    assert.throws(() => assertCallerView(checked, changed), assert.AssertionError);
+  }
+});
+
 test("canonical caller sees payloads, generic constraints, data optionals/rest and predicate results", () => {
   const source =
     marker +
@@ -546,9 +659,10 @@ test("an ordinary namespace named global remains file-local and can supply paylo
   const view = transformMacro(source);
   assert.deepEqual(view.diagnostics, []);
   const checked = checkMacroDefinition("local.tmacro", source);
-  assert.equal(checked.shim, view.text);
+  assertCallerView(checked, view.text);
   inProgram(
     [
+      [pkg, ambient.loadMetaDeclarations()],
       [sig, view.text],
       [
         caller,
@@ -772,7 +886,7 @@ test("strings, ordinary comments and inactive triple-slash spellings are not gra
   const views = transformMacro(source);
   assert.deepEqual(views.diagnostics, []);
   assert(views.supplemental?.[0]?.text.startsWith(comments));
-  assert.equal(checkMacroDefinition("examples.tmacro", source).shim, views.text);
+  assertCallerView(checkMacroDefinition("examples.tmacro", source), views.text);
 });
 
 test("the type side of a merged symbol transfers without its private, same-named build value", () => {
@@ -797,9 +911,10 @@ export function direct(x: Code<Person>, y: Code<Row>): Code<N.Label> { throw 0 }
   const view = transformMacro(source);
   assert.deepEqual(view.diagnostics, []);
   assert.doesNotMatch(view.text, /builderOnly/);
-  assert.equal(checkMacroDefinition("merged.tmacro", source).shim, view.text);
+  assertCallerView(checkMacroDefinition("merged.tmacro", source), view.text);
   inProgram(
     [
+      [pkg, ambient.loadMetaDeclarations()],
       [sig, view.text],
       [
         caller,
@@ -856,7 +971,7 @@ export function deep(x:M.Quote<Payload>):M.Quote<Payload>{return x}`;
   const views = transformMacro(source);
   assert.deepEqual(views.diagnostics, []);
   const checked = checkMacroDefinition("qualified.tmacro", source);
-  assert.equal(views.text, checked.shim);
+  assertCallerView(checked, views.text);
   assert.doesNotMatch(checked.shim, /builderOnly|hiddenGroupBrand|mprog\.ts\/meta/);
   const body = views.supplemental?.[0];
   assert(body);
@@ -936,10 +1051,11 @@ test("an enum's merged namespace may supply an interface without projecting the 
   );
   const view = transformMacro(source);
   assert.deepEqual(view.diagnostics, []);
-  assert.equal(checkMacroDefinition("axis.tmacro", source).shim, view.text);
+  assertCallerView(checkMacroDefinition("axis.tmacro", source), view.text);
   assert.doesNotMatch(view.text, /enum Axis/);
   inProgram(
     [
+      [pkg, ambient.loadMetaDeclarations()],
       [sig, view.text],
       [caller, 'import {m} from "./signature"; const s:string=m({text:"axis"}).text;'],
     ],
@@ -988,9 +1104,10 @@ test("a file-local import-equals member gets a located workaround rather than a 
   );
   const view = transformMacro(repaired);
   assert.deepEqual(view.diagnostics, []);
-  assert.equal(checkMacroDefinition("alias.tmacro", repaired).shim, view.text);
+  assertCallerView(checkMacroDefinition("alias.tmacro", repaired), view.text);
   inProgram(
     [
+      [pkg, ambient.loadMetaDeclarations()],
       [sig, view.text],
       [caller, 'import {m} from "./signature"; m({ok:true});'],
     ],
