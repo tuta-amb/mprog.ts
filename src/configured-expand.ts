@@ -1,10 +1,15 @@
 /** Native handles, macro state, projection evidence and executable builders all
  * stay in this worker. The supervisor receives only the checked source revision. */
 import { compileProject } from "./compiler.ts";
+import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
 import { createConfiguredMacroRegistry } from "./configured-host.ts";
 import { openConfiguredProject, reportDiagnostics } from "./configured-native.ts";
-import { checkedWorkerGraph } from "./configured-project.ts";
-import { type RuntimeProof, verifyRuntimeImports } from "./configured-runtime.ts";
+import { checkedWorkerGraph, verifyConditionalOwners } from "./configured-project.ts";
+import {
+  admitConditionalImports,
+  type RuntimeProof,
+  verifyRuntimeImports,
+} from "./configured-runtime.ts";
 import type { BuildSite } from "./worker-protocol.ts";
 
 interface Job {
@@ -19,6 +24,17 @@ export async function evaluateConfigured(
 ) {
   using session = openConfiguredProject(job.config, job.removedPaths);
   const { revision, graph } = checkedWorkerGraph(session, job.expectedRevision);
+  if (graph.conditional.length) {
+    if (
+      session.base.parsedCommandLine.options.noEmit ||
+      session.base.parsedCommandLine.options.emitDeclarationOnly
+    ) {
+      throw new Error(
+        `${graph.conditional[0].ref.at}: an ordinary conditional package requires a verifiable JavaScript output plan.`,
+      );
+    }
+    admitConditionalImports(session.api, session.base, graph.conditional);
+  }
   using registry = createConfiguredMacroRegistry(session, graph.definitions);
   let runtimeProofs: RuntimeProof[] | undefined;
   const result = await compileProject({
@@ -28,7 +44,7 @@ export async function evaluateConfigured(
     maxRounds: job.maxRounds,
     reportPhase,
     finish(p, edges) {
-      if (!edges.length) {
+      if (!edges.length && !graph.conditional.length) {
         return;
       }
       if (p.parsedCommandLine.options.noEmit || p.parsedCommandLine.options.emitDeclarationOnly) {
@@ -41,7 +57,17 @@ export async function evaluateConfigured(
       if (emit.emitSkipped) {
         throw new Error("TypeScript skipped the runtime dependency output plan.");
       }
-      runtimeProofs = verifyRuntimeImports(session.api, p, emit, edges, job.removedPaths);
+      const conditional = graph.conditional.length ? verifyConditionalOwners(session, p, emit) : [];
+      runtimeProofs = verifyRuntimeImports(
+        session.api,
+        p,
+        emit,
+        [...edges, ...conditional],
+        job.removedPaths,
+      );
+      if (graph.conditional[0]) {
+        verifyStandaloneDeclarations(p, emit, job.removedPaths, graph.conditional[0].ref.at);
+      }
     },
   });
   const hostExecutable = registry.observations();

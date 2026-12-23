@@ -77,7 +77,13 @@ test("runtime observations in a configured terminal have a fixed native-proof sc
   const result = { v: 1, kind: "configured-result", revision, expanded: [[app, ""]], rounds: 1 };
   const withProof = (p: unknown) => ({ ...result, runtimeProofs: [p] });
   assert.equal(wire.isReply(withProof(proof)), true);
+  const conditional = { declaration: config, conditions: ["development"] };
+  assert.equal(wire.isReply(withProof({ ...proof, local: false, conditional })), true);
   for (const malformed of [
+    { ...proof, conditional },
+    { ...proof, local: false, conditional: { ...conditional, declaration: "relative.tmacro" } },
+    { ...proof, local: false, conditional: { ...conditional, conditions: [17] } },
+    { ...proof, local: false, conditional: { ...conditional, execute: true } },
     { ...proof, url: "node:fs" },
     { ...proof, url: `${proof.url}#stale` },
     { ...proof, importer: "main.ts" },

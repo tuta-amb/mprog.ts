@@ -37,7 +37,7 @@ npm run build
 node dist/cli.js expand examples/validator/main.ts
 ```
 
-`expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` respects `noEmit` and `emitDeclarationOnly`; otherwise it publishes the native project output. **All three commands execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
+`expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` respects `noEmit` and `emitDeclarationOnly`; otherwise it publishes the native project output. **All three commands may execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
 
 Each expansion runs in one fresh, noninteractive Node process. Configured native planning and publication checks use separate processes and never rerun builders. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
 
@@ -54,6 +54,28 @@ Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
 ```
 
 Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds and maps for transformed files currently give diagnostics rather than partial output. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
+
+### Ordinary packages stay ordinary
+
+Only `with { type: "macro" }` asks mprog to expand a call. A package can expose a
+`.tmacro` signature to TypeScript and a different, ordinary JavaScript file to Node:
+
+```json
+{ "exports": { ".": { "types": "./signature.tmacro", "import": "./runtime.js" } } }
+```
+
+`import { make } from "that-package"` stays a runtime import. mprog does not run the
+builder or the JavaScript module to check it. It verifies the **named ESM export**
+from the actual output location, checks that TypeScript and Node selected the same
+physical package under matching custom conditions, and checks emitted declarations
+in a fresh TypeScript consumer without the mapper. The package remains responsible
+for describing its JavaScript accurately, as with an ordinary `.d.ts`.
+
+This profile currently needs a native JavaScript output plan and an explicit ESM
+format (`.mjs` or a module package). With `noEmit` or `emitDeclarationOnly`, it
+reports the unverified link rather than using an old build. Unmarked re-exports, namespace/default
+imports and type-only uses of a mapped signature are not yet supported. Ordinary
+TypeScript imports from regular packages are unaffected.
 
 ## Choose what runs when
 

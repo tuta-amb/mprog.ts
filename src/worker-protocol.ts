@@ -237,6 +237,13 @@ function runtimeProof(v: unknown): v is RuntimeProof {
     typeof v.specifier === "string" &&
     executableURL(v.url) &&
     typeof v.local === "boolean" &&
+    (v.conditional === undefined ||
+      (!v.local &&
+        record(v.conditional) &&
+        absolutePath(v.conditional.declaration) &&
+        Array.isArray(v.conditional.conditions) &&
+        v.conditional.conditions.every((c) => typeof c === "string") &&
+        only(v.conditional, ["declaration", "conditions"]))) &&
     Array.isArray(v.observations) &&
     v.observations.every(observation) &&
     new Set(v.observations.map((item) => item.path)).size === v.observations.length &&
@@ -248,6 +255,7 @@ function runtimeProof(v: unknown): v is RuntimeProof {
       "specifier",
       "url",
       "local",
+      "conditional",
       "observations",
     ])
   );

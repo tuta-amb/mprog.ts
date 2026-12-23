@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
-import type { Project } from "typescript/sync";
+import type { EmitOutput, Project } from "typescript/sync";
+import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
 import type { HostExecutableEvidence } from "./configured-host-loader.ts";
 import {
   type ConfiguredSession,
   reportDiagnostics as diagnostics,
-  location,
   isMacroSource as macro,
   isMarked as marked,
   openConfiguredProject,
@@ -15,7 +15,15 @@ import {
   sameFile,
   sourceLocation,
 } from "./configured-native.ts";
-import type { RuntimeProof } from "./configured-runtime.ts";
+import {
+  conditionalImport,
+  cutImports,
+  type EdgeCut,
+  mappedTypeOwner,
+  verifyApplicationEdges,
+  verifyPublicConditionalUses,
+} from "./configured-ordinary.ts";
+import type { RuntimeEdge, RuntimeProof } from "./configured-runtime.ts";
 import { checkProjectOutputRoot, readProjectOwnership } from "./project-ownership.ts";
 
 interface Request {
@@ -114,68 +122,8 @@ function dependencies(p: Project, sf: ts.SourceFile) {
   return edges;
 }
 
-/** A spelling, package ID or matching body is not a checked module instance. */
-function verifyApplicationEdges(p: Project): void {
-  let active: ts.Node | undefined;
-  let residualMacro: string | undefined;
-  for (const name of p.program.getSourceFileNames()) {
-    const sf = source(p, name);
-    if (sf.canonicalSourceFileName || macro(sf)) {
-      residualMacro ??= sf.canonicalSourceFileName ?? name;
-      continue;
-    }
-    if (p.program.getSourceFileMetadata(name)?.isDefaultLibrary) {
-      continue;
-    }
-    for (const spec of sf.imports) {
-      if (!moduleName(spec)) {
-        continue;
-      }
-      const stmt = spec.parent;
-      const hasMarker = ts.isImportDeclaration(stmt) && marked(stmt);
-      const target = p.program.getResolvedModuleFromModuleSpecifier(spec);
-      const owner = target && p.program.getSourceFile(target.resolvedFileName);
-      if (!hasMarker) {
-        if (owner && macro(owner)) {
-          const explicitlyErased =
-            sf.isDeclarationFile ||
-            (ts.isImportDeclaration(stmt) &&
-              stmt.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) ||
-            (ts.isExportDeclaration(stmt) && stmt.isTypeOnly);
-          throw location(
-            spec,
-            explicitlyErased
-              ? "This compile-only type dependency needs a verified standalone declaration before it can be published."
-              : 'TypeScript selected a compile-only declaration; its executable target has not been verified in this profile. Use a marked import with { type: "macro" } only for macro expansion.',
-          );
-        }
-        continue;
-      }
-      resolveMacroImport(p, stmt);
-      active ??= spec;
-    }
-  }
-  if (active) {
-    throw location(
-      active,
-      "Configured macro expansion and runtime linking are not available in this profile yet.",
-    );
-  }
-  // Even a declaration or a triple-slash reference may reach a mapper supplement.
-  // Never publish those artifacts as part of the application.
-  if (residualMacro) {
-    throw new Error(
-      `${residualMacro}: the application graph still references compiler-owned macro output; a standalone declaration was not established.`,
-    );
-  }
-}
-
-/** Compare a native authoring graph with its native ordinary-root view. Dropped module
- * augmentations can change the overload of unexported code without changing .d.ts or diagnostics. */
-interface EdgeCut {
-  readonly source: string;
-  readonly removed: ReadonlySet<number>;
-}
+/** Compare native ownership, resolved edges and ambient contributions on either
+ * side of a discovery-only cut. Byte-identical public types do not suffice. */
 function verifyCuts(all: Project, app: Project, cuts?: ReadonlyMap<string, EdgeCut>): void {
   const original = new Set(all.program.getSourceFileNames());
   const retained = new Set(app.program.getSourceFileNames());
@@ -239,52 +187,100 @@ function verifyCuts(all: Project, app: Project, cuts?: ReadonlyMap<string, EdgeC
   }
 }
 
-/** Ask TypeScript which ordinary sources the application retains. The temporary view
- * erases only identified import declarations, retaining module status. Its unresolved identifiers are never type evidence or emitted artifacts. */
-export function discoverApplication(session: ConfiguredSession) {
-  const native = session.base;
+/** Cut only native matched declarations for discovery. The same operations
+ * apply to the authoring and already-expanded views, without ever moving or
+ * evaluating an unrelated implementation from a package's type condition. */
+function detachedApplication(session: ConfiguredSession, from: Project, authoring: boolean) {
   const cuts = new Map<string, EdgeCut>();
-  const definitions = new Map<string, string>();
-  for (const name of native.program.getSourceFileNames()) {
-    const sf = source(native, name);
+  const imports = new Map<string, ts.ImportDeclaration[]>();
+  const overlays: [string, string][] = [];
+  for (const name of from.program.getSourceFileNames()) {
+    const sf = source(from, name);
     if (
       sf.canonicalSourceFileName ||
-      native.program.getSourceFileMetadata(name)?.isDefaultLibrary
+      macro(sf) ||
+      from.program.getSourceFileMetadata(name)?.isDefaultLibrary
     ) {
       continue;
     }
-    if (macro(sf)) {
-      definitions.set(sf.fileName, sf.originalText);
-      continue;
+    const found = sf.statements
+      .filter(ts.isImportDeclaration)
+      .filter((stmt) => (marked(stmt) ? authoring : !!mappedTypeOwner(from, stmt.moduleSpecifier)));
+    const cut = found.length ? cutImports(sf, found) : undefined;
+    if (cut) {
+      imports.set(name, found);
+      cuts.set(name, cut);
     }
-    const imports = sf.statements.filter(ts.isImportDeclaration).filter(marked);
-    if (!imports.length) {
-      continue;
+    const text = cut?.source ?? sf.originalText;
+    const original = session.base.program.getSourceFile(name);
+    if (cut || (original && text !== original.originalText)) {
+      overlays.push([name, text]);
     }
-    let text = sf.originalText;
-    const removed = new Set<number>();
-    for (const stmt of imports.toReversed()) {
-      resolveMacroImport(native, stmt);
-      const start = stmt.getStart();
-      // Discovery is not source mapping. The only diagnostic positions compared
-      // below are those in the original selected project, never in this view.
-      text = text.slice(0, start) + "export {};" + text.slice(stmt.end);
-      removed.add(stmt.moduleSpecifier.getStart());
+  }
+  const snapshot = session.open(overlays, "application");
+  try {
+    const p = session.select(snapshot);
+    verifyCuts(from, p, cuts);
+    verifyApplicationEdges(p);
+    return { project: p, imports, [Symbol.dispose]: () => snapshot.dispose() };
+  } catch (error) {
+    snapshot.dispose();
+    throw error;
+  }
+}
+
+/** Classify only original import declarations in the native retained graph.
+ * An unrelated marked import inside an ordinary package's private type-side
+ * implementation is neither an application edge nor a request to prepare it. */
+function retainedImports(
+  from: Project,
+  detached: ReturnType<typeof detachedApplication>,
+  include?: (sf: ts.SourceFile) => void,
+): RuntimeEdge[] {
+  const conditional: RuntimeEdge[] = [];
+  const ordinary = detached.project.program
+    .getSourceFileNames()
+    .filter((name) => !detached.project.program.getSourceFileMetadata(name)?.isDefaultLibrary);
+  for (const name of ordinary) {
+    for (const stmt of detached.imports.get(name) ?? []) {
+      if (marked(stmt)) {
+        if (!include) {
+          throw new Error(`${name}: unexpected surviving marked import`);
+        }
+        include(resolveMacroImport(from, stmt).canonical);
+      } else {
+        conditional.push(...(conditionalImport(from, stmt) ?? []));
+      }
     }
-    cuts.set(sf.fileName, { source: text, removed });
+  }
+  if (conditional.length) {
+    const owners = new Set(conditional.map((e) => e.ref.target));
+    for (const name of ordinary) {
+      verifyPublicConditionalUses(from, source(from, name), owners);
+    }
+  }
+  return conditional;
+}
+
+/** Ask TypeScript for the application graph, not just the initial root list.
+ * The discovery-only view never supplies checked expressions or artifacts. */
+export function discoverApplication(session: ConfiguredSession) {
+  const native = session.base;
+  const definitions = new Map<string, string>();
+  const include = (sf: ts.SourceFile) => definitions.set(sf.fileName, sf.originalText);
+  for (const path of native.program.getRootFileNames()) {
+    const root = source(native, path);
+    if (macro(root)) {
+      include(root);
+    }
   }
   const sources = new Map<string, string>();
   const applications = new Set<string>();
+  let conditional: RuntimeEdge[] = [];
   if (session.ordinaryRoots.length) {
-    using discovered = session.open(
-      [...cuts].map(([path, cut]) => [path, cut.source]),
-      "application",
-    );
-    const app = session.select(discovered);
-    verifyCuts(native, app, cuts);
-    // A retained unmarked edge to a compile-only source cannot be ignored in
-    // this initial linked profile. No discovery view is ever an emit input.
-    verifyApplicationEdges(app);
+    using detached = detachedApplication(session, native, true);
+    const app = detached.project;
+    conditional = retainedImports(native, detached, include);
     for (const name of app.program.getSourceFileNames()) {
       const metadata = app.program.getSourceFileMetadata(name);
       if (metadata?.isDefaultLibrary) {
@@ -298,14 +294,43 @@ export function discoverApplication(session: ConfiguredSession) {
         (sf.scriptKind === ts.ScriptKind.TS || sf.scriptKind === ts.ScriptKind.TSX);
       if (editable) {
         applications.add(sf.fileName);
-      } else if (cuts.has(sf.fileName)) {
+      } else if (detached.imports.has(name)) {
         throw new Error(
-          `${sf.fileName}: a marked call must belong to an editable TypeScript application source.`,
+          `${sf.fileName}: a mapped dependency must belong to an editable TypeScript application source.`,
         );
       }
     }
   }
-  return { sources, applications, definitions };
+  // A macro belongs to the build when it is an explicit root, a retained
+  // application's marked import, or a marked dependency of such a macro.
+  for (const path of definitions.keys()) {
+    for (const supplemental of source(native, path).supplementalSourceFileNames ?? []) {
+      for (const stmt of source(native, supplemental)
+        .statements.filter(ts.isImportDeclaration)
+        .filter(marked)) {
+        include(resolveMacroImport(native, stmt).canonical);
+      }
+    }
+  }
+  return { sources, applications, definitions, conditional };
+}
+
+/** Match the real native emit to an independent app-only membership view,
+ * with signature inputs detached. Never publish or typecheck from that cut. */
+export function verifyConditionalOwners(
+  session: ConfiguredSession,
+  final: Project,
+  emit?: EmitOutput,
+): RuntimeEdge[] {
+  using detached = detachedApplication(session, final, false);
+  for (const [name, out] of emit?.outputFiles ?? []) {
+    if (!out.sourceFileName || !detached.project.program.getSourceFile(out.sourceFileName)) {
+      throw new Error(
+        `${name}: native output belongs to a compile-only package dependency, not a retained application source.`,
+      );
+    }
+  }
+  return retainedImports(final, detached);
 }
 
 /** Includes every native input (not only roots), its original revision, the effective config
@@ -404,8 +429,10 @@ export function planConfigured(
   const ordinary = session.ordinaryRoots;
   const files = new Map<string, string>();
   let expanded: string | undefined;
-  function planFrom(application: Project) {
-    verifyApplicationEdges(application);
+  function planFrom(application: Project, conditionalSite?: string) {
+    if (!conditionalSite) {
+      verifyApplicationEdges(application);
+    }
     if (r.entry !== undefined) {
       const sf = application.program.getSourceFile(r.entry);
       if (
@@ -422,7 +449,8 @@ export function planConfigured(
       }
       expanded = sf.originalText;
     }
-    if (!r.build || noEmit) {
+    const publishing = r.build && !noEmit;
+    if (!conditionalSite && !publishing) {
       return;
     }
     const emitted = application.program.emitToString();
@@ -430,8 +458,17 @@ export function planConfigured(
     if (emitted.emitSkipped) {
       throw new Error("TypeScript skipped the configured project's emit.");
     }
-    for (const [name, product] of emitted.outputFiles) {
-      files.set(name, product.text);
+    if (conditionalSite) {
+      // The mapper-free consumer can rely on a different package manifest
+      // from the author's paths-based resolution. Check its actual closure in
+      // this fresh planner, including at the publication cutoff.
+      verifyConditionalOwners(session, application, emitted);
+      verifyStandaloneDeclarations(application, emitted, r.removedPaths, conditionalSite);
+    }
+    if (publishing) {
+      for (const [name, product] of emitted.outputFiles) {
+        files.set(name, product.text);
+      }
     }
   }
   const hasMarked = (sf: ts.SourceFile) =>
@@ -440,9 +477,8 @@ export function planConfigured(
     const sf = source(p, n);
     return (
       !sf.canonicalSourceFileName &&
-      !macro(sf) &&
       !p.program.getSourceFileMetadata(n)?.isDefaultLibrary &&
-      hasMarked(sf)
+      (macro(sf) || hasMarked(sf))
     );
   });
   // Explicit macro libraries are checked at their declared stage even if no
@@ -450,7 +486,7 @@ export function planConfigured(
   const libraries = ordinary.length !== roots.length;
   const graph = (potential || libraries) && discoverApplication(session);
   const active = graph && [...graph.applications].some((n) => hasMarked(source(p, n)));
-  const needsWorker = graph && (active || libraries);
+  const needsWorker = graph && (active || libraries || graph.conditional.length > 0);
   checkTypes(p, active && graph ? graph.applications : undefined);
   const observation =
     needsWorker || (r.build && !noEmit)
@@ -499,7 +535,7 @@ export function planConfigured(
         using all = session.open(overlays);
         verifyCuts(session.select(all), app);
       }
-      planFrom(app);
+      planFrom(app, graph.conditional[0]?.ref.at);
     }
   } else if (candidate) {
     throw new Error("The original project no longer requires this expansion; retry.");

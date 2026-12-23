@@ -9,7 +9,8 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { type API, type EmitOutput, ModuleKind, type Project, SymbolFlags } from "typescript/sync";
-import { sameFile } from "./configured-native.ts";
+import { verifyConditionalResolution } from "./configured-conditions.ts";
+import { isMacroSource, sameFile } from "./configured-native.ts";
 
 export interface RuntimeReference {
   readonly at: string;
@@ -19,6 +20,8 @@ export interface RuntimeReference {
   readonly target: string;
   readonly declarations: readonly string[];
   readonly local: boolean;
+  /** An ordinary authored named import, typed by an external mapped package condition. */
+  readonly conditional?: true;
 }
 export interface RuntimeEdge {
   readonly ref: RuntimeReference;
@@ -38,6 +41,8 @@ export interface RuntimeProof {
   readonly url: string;
   readonly local: boolean;
   readonly observations: readonly Observation[];
+  /** Recheck the original and emitted package conditions in each fresh planner. */
+  readonly conditional?: { readonly declaration: string; readonly conditions: readonly string[] };
 }
 function fail(at: string, reason: string): never {
   throw new Error(`${at}: runtime transport: ${reason}`);
@@ -49,7 +54,7 @@ function moduleSpecifier(item: ts.ImportSpecifier) {
   const stmt = item.parent.parent.parent;
   return ts.isImportDeclaration(stmt) ? stmt : undefined;
 }
-function checkedBinding(p: Project, item: ts.ImportSpecifier, at: string) {
+function checkedBinding(p: Project, item: ts.ImportSpecifier, at: string, conditional = false) {
   const stmt = moduleSpecifier(item);
   if (
     !stmt ||
@@ -74,12 +79,30 @@ function checkedBinding(p: Project, item: ts.ImportSpecifier, at: string) {
     !resolution ||
     !sameFile(resolution.resolvedFileName, target.fileName) ||
     target.canonicalSourceFileName ||
-    target.contentMapper ||
+    (!conditional && target.contentMapper) ||
     !exported ||
     !(exported.flags & SymbolFlags.Value) ||
     !exported.declarations.length
   ) {
     return fail(at, "no unique physical native value binding for the runtime import");
+  }
+  if (conditional) {
+    if (
+      !isMacroSource(target) ||
+      !p.program.getSourceFileMetadata(target.fileName)?.isFromExternalLibrary ||
+      !resolution.isExternalLibraryImport ||
+      relativeSpecifier(spec.text) ||
+      spec.text.startsWith("/") ||
+      /[\\:%?#]/u.test(spec.text) ||
+      exported.declarations.some(
+        (d) => !sameFile(d.resolve()?.getSourceFile().fileName ?? "", target.fileName),
+      )
+    ) {
+      return fail(
+        at,
+        "the mapped type owner is not the bound declaration of an ordinary external package import",
+      );
+    }
   }
   return {
     specifier: spec.text,
@@ -105,8 +128,10 @@ export function runtimeReference(
   p: Project,
   item: ts.ImportSpecifier,
   at: string,
+  profile: "quote" | "conditional" = "quote",
 ): RuntimeReference {
-  const binding = checkedBinding(p, item, at);
+  const conditional = profile === "conditional";
+  const binding = checkedBinding(p, item, at, conditional);
   const source = item.getSourceFile();
   if (
     binding.local !== relativeSpecifier(binding.specifier) ||
@@ -118,7 +143,12 @@ export function runtimeReference(
       "only native local relative imports and bare package exports have an executable transport profile",
     );
   }
-  return { at, origin: source.canonicalSourceFileName ?? source.fileName, ...binding };
+  return {
+    at,
+    origin: source.canonicalSourceFileName ?? source.fileName,
+    ...binding,
+    ...(conditional && { conditional: true as const }),
+  };
 }
 
 function jsProduct(emit: EmitOutput, source: string, at: string) {
@@ -243,6 +273,33 @@ function directExport(api: API, path: string, text: string, name: string, at: st
   }
 }
 
+/** A mapped declaration is only a type witness for an ordinary package. Reject
+ * a missing/incompatible actual executable before unrelated builders can run.
+ * The final emitted importer and its post-publication scope are proved again.
+ * Never initialize the package in either check. */
+export function admitConditionalImports(api: API, p: Project, edges: readonly RuntimeEdge[]): void {
+  const checked = new Map<string, string>();
+  for (const { ref } of edges) {
+    const url = resolveESM(ref.specifier, ref.origin, ref.at);
+    verifyConditionalResolution(
+      ref.specifier,
+      ref.origin,
+      url,
+      ref.target,
+      p.parsedCommandLine.options.customConditions ?? [],
+      ref.at,
+    );
+    const path = fileURLToPath(url);
+    let text = checked.get(path);
+    if (text === undefined) {
+      text = readFileSync(path, "utf8");
+      moduleSyntax(path, text, ref.at);
+      checked.set(path, text);
+    }
+    directExport(api, path, text, ref.exportName, ref.at);
+  }
+}
+
 export function verifyRuntimeImports(
   api: API,
   p: Project,
@@ -310,7 +367,7 @@ export function verifyRuntimeImports(
     if (items.length !== 1) {
       return fail(ref.at, "generated runtime alias has no unique checked import");
     }
-    const rebound = checkedBinding(p, items[0], ref.at);
+    const rebound = checkedBinding(p, items[0], ref.at, ref.conditional);
     if (
       JSON.stringify(rebound.declarations) !== JSON.stringify(ref.declarations) ||
       rebound.exportName !== ref.exportName ||
@@ -378,7 +435,16 @@ export function verifyRuntimeImports(
         );
       }
       for (const parent of [importer, ref.origin]) {
-        const metadata = findPackageJSON(specifier, pathToFileURL(parent));
+        const metadata = ref.conditional
+          ? verifyConditionalResolution(
+              specifier,
+              parent,
+              url,
+              ref.target,
+              p.parsedCommandLine.options.customConditions ?? [],
+              ref.at,
+            )
+          : findPackageJSON(specifier, pathToFileURL(parent));
         if (metadata) {
           observe(metadata);
         }
@@ -405,6 +471,12 @@ export function verifyRuntimeImports(
       specifier,
       url,
       local: ref.local,
+      ...(ref.conditional && {
+        conditional: {
+          declaration: ref.target,
+          conditions: [...new Set(p.parsedCommandLine.options.customConditions ?? [])],
+        },
+      }),
       observations: [...observed].map(([path, revision]) => ({ path, revision })),
     };
   });
@@ -423,5 +495,20 @@ export function verifyRuntimeProof(proof: RuntimeProof): void {
     (!proof.local && resolveESM(proof.originalSpecifier, proof.origin, proof.at) !== proof.url)
   ) {
     fail(proof.at, "runtime executable identity changed; retry the build");
+  }
+  if (proof.conditional) {
+    for (const [specifier, importer] of [
+      [proof.originalSpecifier, proof.origin],
+      [proof.specifier, proof.importer],
+    ]) {
+      verifyConditionalResolution(
+        specifier,
+        importer,
+        proof.url,
+        proof.conditional.declaration,
+        proof.conditional.conditions,
+        proof.at,
+      );
+    }
   }
 }

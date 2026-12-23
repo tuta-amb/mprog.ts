@@ -131,6 +131,74 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   );
   assert.match(await readFile(join(configured, "out/main.d.mts"), "utf8"), /answer: number/u);
 
+  await t.test(
+    "a packed conditional library stays an ordinary named ESM import and ships a standalone declaration",
+    async () => {
+      const library = join(work, "dual package");
+      await mkdir(library);
+      await writeFile(
+        join(library, "package.json"),
+        JSON.stringify({
+          name: "fixture-dual-ordinary",
+          version: "1.0.0",
+          type: "module",
+          exports: { ".": { types: "./signature.tmacro", import: "./actual.mjs" } },
+        }),
+      );
+      await writeFile(
+        join(library, "signature.tmacro"),
+        'import type {Quote} from "mprog.ts/meta"; throw Error("the ordinary import ran its type owner"); export function answer():Quote<number>{return quote {0};}',
+      );
+      await writeFile(join(library, "actual.mjs"), "export function answer(){ return 73; }");
+      const [artifact] = JSON.parse(
+        npm(
+          ["pack", "--json", "--offline", "--ignore-scripts", "--pack-destination", work],
+          library,
+        ),
+      );
+      npm(
+        [
+          "install",
+          "--offline",
+          "--ignore-scripts",
+          "--no-save",
+          "--no-audit",
+          "--no-fund",
+          join(work, artifact.filename),
+        ],
+        consumer,
+      );
+      await writeFile(
+        source,
+        'import {answer as call} from "fixture-dual-ordinary"; export const answer=call();',
+      );
+      const cfg = join(configured, "tsconfig.json");
+      const current = JSON.parse(await readFile(cfg, "utf8"));
+      current.contentMappers = [{ package: "mprog.ts", extensions: [".tmacro"] }];
+      await writeFile(cfg, JSON.stringify(current));
+      node([bin, "build", source], work);
+      assert.match(
+        await readFile(join(configured, "out/main.mjs"), "utf8"),
+        /from "fixture-dual-ordinary"/u,
+      );
+      assert.equal(
+        node(
+          [
+            "--input-type=module",
+            "-e",
+            'import {answer} from "./out/main.mjs"; console.log(answer);',
+          ],
+          configured,
+        ).trim(),
+        "73",
+      );
+      const check = join(configured, "consumer.mts");
+      await writeFile(check, 'import {answer} from "./out/main.mjs"; const ok:number=answer;');
+      const native = join(consumer, "node_modules/typescript/bin/tsc");
+      node([native, "--ignoreConfig", "--module", "nodenext", "--strict", "--noEmit", check], work);
+    },
+  );
+
   // Check inline links against the installed package, not files from the checkout.
   // A synthetic base resolves relative URL paths without making network requests.
   const packageUrl = new URL("https://tarball.invalid/package/");

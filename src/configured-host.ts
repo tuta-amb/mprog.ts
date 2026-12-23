@@ -116,10 +116,10 @@ export function createConfiguredMacroRegistry(
   }
   const aliases = new Map<number, ts.FunctionDeclaration>();
   const imports = new Map<ts.StringLiteral, HostSource>();
-  for (const name of program.getSourceFileNames()) {
-    if (program.getSourceFileMetadata(name)?.isDefaultLibrary) {
-      continue;
-    }
+  // These aliases authorize host lowering only. Application calls are bound
+  // separately by the driver. Never enroll private type-side dependencies of
+  // an ordinary mapped package as executable code.
+  for (const name of implementations.keys()) {
     const f = requireSourceFile(program, name);
     for (const stmt of f.statements) {
       if (!ts.isImportDeclaration(stmt) || !isMarked(stmt)) {
