@@ -89,7 +89,7 @@ pasting the display string.
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).
 
-In a type position, completing a qualified macro name may show `$mprog$…` names from TypeScript’s editor view. These carry the two call signatures for the checker. They are not part of the macro API and cannot be used in application source.
+In a type position, TypeScript may suggest `$mprog$…` members on a macro name. Hovering a macro call can also show one alongside the signature for that stage. These are editor-only types, not runtime properties or public API. The stock editor may accept an explicit type reference, but `mprog check` and `mprog build` reject it.
 
 | Command | What it checks |
 | --- | --- |

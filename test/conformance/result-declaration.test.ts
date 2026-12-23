@@ -770,3 +770,87 @@ test("the native published declaration graph keeps destructured, default and hid
     [],
   );
 });
+
+test("native published fields and parameters keep their actual caller and subclass types", async () => {
+  const operations = (preserve: boolean) =>
+    `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${preserve ? "(~{v},0)" : "0"}};}`;
+  const state =
+    'let state:"idle"|"active"="idle"; drop(state="active"); const snap=state;\r\n/* 🌱 */';
+  const ref = "declare function drop(value:string):number;\n";
+  const build = (body: string, preserve: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: { "main.ts": marked("drop") + state + body, "ops.tmacro": operations(preserve) },
+    });
+  const cases = [
+    [
+      "static field",
+      "export class Store{static readonly snapshot=snap;}",
+      'import {Store} from "./main.js"; const v:"active"=Store.snapshot;',
+    ],
+    [
+      "instance field",
+      "export class Store{readonly snapshot=snap;}",
+      'import {Store} from "./main.js"; const v:"active"=new Store().snapshot;',
+    ],
+    [
+      "protected field",
+      "export class Store{protected readonly snapshot=snap;}",
+      'import {Store} from "./main.js"; class Child extends Store{read() {const v:"active"=this.snapshot; return v;}}',
+    ],
+    [
+      "computed field",
+      "export const slot=Symbol();export class Store{readonly [slot]=snap;}",
+      'import {Store,slot} from "./main.js"; const v:"active"=new Store()[slot];',
+    ],
+    [
+      "function parameter",
+      "export function f(arg=snap):number{return 42;}",
+      'import {f} from "./main.js"; f("active");',
+    ],
+    [
+      "method parameter",
+      "export class Store{read(arg=snap):number{return 42;}}",
+      'import {Store} from "./main.js"; new Store().read("active");',
+    ],
+    [
+      "constructor parameter",
+      "export class Store{constructor(private readonly scratch=snap){}}",
+      'import {Store} from "./main.js"; new Store("active");',
+    ],
+    [
+      "parameter property in a private constructor",
+      "export class Store{private constructor(public readonly snapshot=snap){}}",
+      'import type {Store} from "./main.js"; declare const s:Store; const v:"active"=s.snapshot;',
+    ],
+  ] as const;
+  for (const [label, body, client] of cases) {
+    assert.deepEqual(consume(declarations({ "main.ts": ref + state + body }), client), [], label);
+    assert.ok(
+      consume(
+        declarations({ "main.ts": state.replace('drop(state="active");', "0;") + body }),
+        client,
+      ).some((d) => [2322, 2345].includes(d.code)),
+      label,
+    );
+    await assert.rejects(
+      build(body, false),
+      /main\.ts:\d+:\d+:.*(?:public|published|exported|native)/iu,
+      label,
+    );
+    assert.deepEqual(consume(declarations((await build(body, true)).expanded), client), [], label);
+  }
+  // A definite field, explicit broad parameter, erased private state and
+  // hidden constructor input have the same observable native declarations.
+  const stable = `export class Store {
+    value!: "idle" | "active";
+    private readonly scratch=snap;
+    #alsoPrivate=snap;
+    private constructor(arg=snap){}
+    read(arg:"idle"|"active"=snap):number{return 42;}
+    static create(){return new Store();}
+  }`;
+  const client =
+    'import {Store} from "./main.js";const s=Store.create(); const v:"idle"|"active"=s.value; s.read("active"); s.read("idle");';
+  assert.deepEqual(consume(declarations((await build(stable, false)).expanded), client), []);
+});

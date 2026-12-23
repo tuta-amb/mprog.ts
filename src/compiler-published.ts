@@ -1,23 +1,27 @@
 import { SourceMap } from "node:module";
 import { dirname, resolve } from "node:path";
 import * as ast from "typescript/ast";
-import type { API, Checker, Program } from "typescript/sync";
+import type { API, Program } from "typescript/sync";
 
-/** Ask TypeScript which private declarations its consumers can see. A
- * published `typeof` may depend on an unexported value through any number of
- * named types or merged namespaces. Native declaration maps, not name lookup
- * or a second declaration-graph walker, join those bindings to the checker. */
-export function publishedValues(
+/** The name of a real declaration, not a property read or an arbitrary use. */
+export function namedTypeSite(n: ast.Node): n is ast.DeclarationName {
+  return ast.isDeclarationName(n) && "name" in n.parent && n.parent.name === n;
+}
+
+/** Ask TypeScript which declarations and inputs its consumers can see.
+ * A published type may depend on a private local, or expose one through a
+ * parameter, protected field or implicit constructor property. The emitter,
+ * not source visibility flags or an independent declaration graph, decides. */
+export function publishedTypes(
   source: ast.SourceFile,
-  checker: Checker,
   exported: ReadonlySet<number>,
   declarations: () => Program,
   api: API,
-): ReadonlySet<number> | undefined {
+): ReadonlySet<ast.DeclarationName> | undefined {
+  const names = new Set<ast.DeclarationName>();
   if (!exported.size) {
-    return exported;
+    return names;
   }
-  const symbols = new Set(exported);
   const program = declarations();
   const output = program.getDeclarationEmit([source.fileName]).outputFiles;
   for (const [file, result] of output) {
@@ -37,60 +41,64 @@ export function publishedValues(
       ast.isIdentifier(projectedDefault.expression)
         ? projectedDefault.expression.text
         : undefined;
-    let valid = true;
-    function visit(n: ast.Node) {
+    function original(name: ast.DeclarationName): ast.DeclarationName | undefined {
+      const at = emitted.getLineAndCharacterOfPosition(name.getStart());
+      const edge = map.findEntry(at.line, at.character);
       if (
-        ast.isIdentifier(n) &&
-        (ast.isVariableDeclaration(n.parent) || ast.isBindingElement(n.parent)) &&
-        n.parent.name === n
+        !("originalSource" in edge) ||
+        edge.generatedLine !== at.line ||
+        edge.generatedColumn !== at.character
       ) {
-        const at = emitted.getLineAndCharacterOfPosition(n.getStart());
-        const edge = map.findEntry(at.line, at.character);
-        // The emitter can invent a temporary for `export default expr`. Its
-        // name has no exact mapped segment; the actual ExportAssignment is
-        // observed separately by native symbol. Never borrow a nearby name.
+        return;
+      }
+      const origin = program.getSourceFile(
+        resolve(dirname(file), map.payload.sourceRoot ?? "", edge.originalSource),
+      );
+      if (origin?.path !== source.path) {
+        return;
+      }
+      const pos = source.getPositionOfLineAndCharacter(edge.originalLine, edge.originalColumn);
+      // A computed name or binding pattern begins at its opening token, not
+      // at the inner identifier. Only climb nodes starting at that exact edge.
+      for (
+        let n: ast.Node | undefined = ast.getTokenAtPosition(source, pos);
+        n && n.getStart() === pos;
+        n = n.parent
+      ) {
+        if (namedTypeSite(n) && (n.kind === name.kind || n.getText() === name.getText())) {
+          return n;
+        }
+      }
+    }
+    let valid = true;
+    function visit(n: ast.Node, withinType: boolean) {
+      // Private class state without an emitted type is not a consumer fact.
+      // A literal constant can be emitted as an initializer instead of : T.
+      if (namedTypeSite(n)) {
+        const decl = n.parent;
         if (
-          !("originalSource" in edge) ||
-          edge.generatedLine !== at.line ||
-          edge.generatedColumn !== at.character
+          ast.isVariableDeclaration(decl) ||
+          ("type" in decl && decl.type) ||
+          ("initializer" in decl && decl.initializer)
         ) {
-          if (n.text !== temporary) {
+          const target = original(n);
+          if (target) {
+            names.add(target);
+          } else if (
+            !withinType &&
+            !(ast.isIdentifier(n) && ast.isVariableDeclaration(decl) && n.text === temporary)
+          ) {
+            // Anonymous type serialization can synthesize unanchored labels
+            // inside a mapped public type. Its enclosing declaration owns the
+            // native type. A public declaration itself may not borrow a label.
             valid = false;
           }
-          return;
         }
-        const origin = program.getSourceFile(
-          resolve(dirname(file), map.payload.sourceRoot ?? "", edge.originalSource),
-        );
-        if (origin?.path !== source.path) {
-          valid = false;
-          return;
-        }
-        const position = source.getPositionOfLineAndCharacter(
-          edge.originalLine,
-          edge.originalColumn,
-        );
-        const id = ast.getTokenAtPosition(source, position);
-        if (
-          !ast.isIdentifier(id) ||
-          id.getStart() !== position ||
-          id.text !== n.text ||
-          !(ast.isVariableDeclaration(id.parent) || ast.isBindingElement(id.parent)) ||
-          id.parent.name !== id
-        ) {
-          valid = false;
-          return;
-        }
-        const symbol = checker.getSymbolAtLocation(id);
-        if (!symbol) {
-          valid = false;
-          return;
-        }
-        symbols.add(symbol.id);
       }
-      n.forEachChild(visit);
+      const nested = withinType || ast.isTypeNode(n);
+      n.forEachChild((child) => visit(child, nested));
     }
-    visit(emitted);
-    return valid ? symbols : undefined;
+    visit(emitted, false);
+    return valid ? names : undefined;
   }
 }

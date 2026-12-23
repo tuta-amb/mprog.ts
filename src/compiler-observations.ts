@@ -1,8 +1,15 @@
 import * as ast from "typescript/ast";
-import { type Checker, SignatureKind, type Snapshot, SymbolFlags } from "typescript/sync";
+import {
+  type Checker,
+  SignatureKind,
+  type Snapshot,
+  SymbolFlags,
+  type Type,
+} from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
+import { namedTypeSite } from "./compiler-published.ts";
 import type { PendingResult } from "./compiler-result-stack.ts";
 import { firstProject } from "./native-project.ts";
 
@@ -62,7 +69,8 @@ function publishedBinding(
   return binding(n) && symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1);
 }
 
-type Observed = Consumer | ast.FunctionLikeDeclaration | Binding | ast.ExportAssignment;
+type Observed =
+  Consumer | ast.FunctionLikeDeclaration | Binding | ast.ExportAssignment | ast.DeclarationName;
 interface Facts {
   readonly label: string;
   readonly atoms: Atom[];
@@ -70,6 +78,9 @@ interface Facts {
   readonly reified?: boolean;
 }
 function position(n: Observed) {
+  if (ast.isDeclarationName(n)) {
+    return n.getStart();
+  }
   if (binding(n)) {
     return n.name.getStart();
   }
@@ -402,6 +413,18 @@ export class NativeObservations {
         atoms: typeFacts(checker.getTypeOfSymbol(target), checker, anchor),
       };
     }
+    if (ast.isDeclarationName(n)) {
+      const symbol = checker.getSymbolAtLocation(n);
+      let type: Type;
+      if (!symbol) {
+        type = checker.getTypeAtLocation(n);
+      } else if (symbol.flags & SymbolFlags.Value) {
+        type = checker.getTypeOfSymbol(symbol);
+      } else {
+        type = checker.getDeclaredTypeOfSymbol(symbol);
+      }
+      return { label: "published declaration type", atoms: typeFacts(type, checker, anchor) };
+    }
     if (binding(n)) {
       return {
         label: "exported inferred type",
@@ -467,7 +490,7 @@ export class NativeObservations {
     published: (
       source: ast.SourceFile,
       exported: ReadonlySet<number>,
-    ) => ReadonlySet<number> | undefined,
+    ) => ReadonlySet<ast.DeclarationName> | undefined,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -484,18 +507,22 @@ export class NativeObservations {
           `${at.file}:${at.line}:${at.column}: Cannot verify this module's native published declarations.`,
         );
       }
+      for (const name of visible) {
+        const owner = name.parent;
+        if (binding(owner)) {
+          if (
+            !ast.isVariableDeclaration(owner) ||
+            !owner.initializer ||
+            !macroCalls.has(owner.initializer)
+          ) {
+            this.#observe(file, owner, checker, "record");
+          }
+        } else {
+          this.#observe(file, name, checker, "record");
+        }
+      }
       const visit = (node: ast.Node) => {
-        if (
-          isConsumer(node) ||
-          inferredFunction(node) ||
-          ast.isExportAssignment(node) ||
-          (publishedBinding(node, checker, visible) &&
-            !(
-              ast.isVariableDeclaration(node) &&
-              node.initializer &&
-              macroCalls.has(node.initializer)
-            ))
-        ) {
+        if (isConsumer(node) || inferredFunction(node) || ast.isExportAssignment(node)) {
           this.#observe(file, node, checker, "record");
         }
         node.forEachChild(visit);
@@ -531,7 +558,13 @@ export class NativeObservations {
     const visit = (n: ast.Node) => {
       // Prefer the exact changed overload to a secondary change in its export.
       n.forEachChild(visit);
-      if (isConsumer(n) || inferredFunction(n) || binding(n) || ast.isExportAssignment(n)) {
+      if (
+        isConsumer(n) ||
+        inferredFunction(n) ||
+        binding(n) ||
+        ast.isExportAssignment(n) ||
+        namedTypeSite(n)
+      ) {
         this.#observe(file, n, checker, "final");
       }
     };

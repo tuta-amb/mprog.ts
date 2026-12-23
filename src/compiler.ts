@@ -33,7 +33,7 @@ import {
   verifyBoundaries,
 } from "./compiler-proof.ts";
 import { publicTypeBoundary } from "./compiler-public-types.ts";
-import { publishedValues } from "./compiler-published.ts";
+import { publishedTypes } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
@@ -673,7 +673,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           plan.calls.keys(),
           checker,
           proof?.operand,
-          (source, exported) => publishedValues(source, checker, exported, publication, api),
+          (source, exported) => publishedTypes(source, exported, publication, api),
         );
       }
     } finally {
