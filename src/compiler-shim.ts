@@ -261,6 +261,7 @@ function surface(
   program?: Program,
   syntax?: readonly Diagnostic[],
   projection?: Projection,
+  implementationEnd = Infinity,
 ): MacroShim {
   checkFileLocal(file, checker);
   const bindings = new ContractBindings(file, checker, meta, program);
@@ -268,6 +269,9 @@ function surface(
   const parameters: Record<string, readonly MacroParameter[]> = Object.create(null);
   const declarations: ReturnType<typeof signature>[] = [];
   for (const stmt of file.statements) {
+    if (stmt.getStart() >= implementationEnd) {
+      break;
+    }
     if (ts.isExportDeclaration(stmt) || ts.isExportAssignment(stmt)) {
       if (
         ts.isExportDeclaration(stmt) &&
@@ -374,6 +378,7 @@ export function checkMacroContract(
   checker: Checker,
   metaFile: ts.SourceFile,
   program?: Program,
+  implementationEnd?: number,
 ): MacroShim {
-  return surface(file, checker, metaFile, program);
+  return surface(file, checker, metaFile, program, undefined, undefined, implementationEnd);
 }

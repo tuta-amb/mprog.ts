@@ -47,6 +47,9 @@ export function builderReference(project: HostProject, expr: ts.Expression) {
   if (!ts.isIdentifier(expr)) {
     return;
   }
+  if (project.configured) {
+    return exported(project, project.configured.declaration(expr));
+  }
   const c = project.checker;
   const symbol = c.getSymbolAtLocation(expr);
   const actual = symbol && (symbol.flags & SymbolFlags.Alias ? c.getAliasedSymbol(symbol) : symbol);
@@ -62,6 +65,11 @@ function callTarget(project: HostProject, call: ts.CallExpression) {
   let typeArguments = call.typeArguments;
   const seen = new Set<ts.VariableDeclaration>();
   while (true) {
+    const native = project.configured?.unwrap(value);
+    if (native) {
+      value = native;
+      continue;
+    }
     if (ts.isParenthesizedExpression(value) || ts.isNonNullExpression(value)) {
       value = value.expression;
       continue;
@@ -183,17 +191,18 @@ export function hostCalls(
   const edits: Rewrite[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
   function plan(n: ts.CallExpression) {
+    const span = n.expression;
+    const configured = project.configured?.range(span, map);
+    const from = configured?.from ?? map.fromGenerated(span.getStart());
+    const to = configured?.to ?? map.fromGenerated(span.end - 1);
+    if (from?.stage !== 0 || !to) {
+      return;
+    }
     const target = callTarget(project, n);
     if (!target) {
       return;
     }
     const { macro, typeArguments } = target;
-    const span = n.expression;
-    const from = map.fromGenerated(span.getStart());
-    const to = map.fromGenerated(span.end - 1);
-    if (from?.stage !== 0 || !to) {
-      return;
-    }
     const report = (message: string) =>
       diagnostics.push({
         file: unit.key,
@@ -204,7 +213,12 @@ export function hostCalls(
         related: [],
       });
     const sig = c.getResolvedSignature(n);
-    if (!sig || sig.declaration?.resolve() !== macro.declaration) {
+    if (
+      !sig ||
+      !(project.configured
+        ? project.configured.signature(macro.declaration, sig, "build")
+        : sig.declaration?.resolve() === macro.declaration)
+    ) {
       report(
         "This macro requires a direct call or a native-certified specialization of its actual declaration.",
       );
@@ -262,7 +276,7 @@ export function hostCalls(
     if (n.getStart() >= unit.projection.implementationEnd) {
       return;
     }
-    if (ts.isCallExpression(n) && map.fromGenerated(n.getStart())?.stage === 0) {
+    if (ts.isCallExpression(n)) {
       plan(n);
     }
     n.forEachChild(visit);

@@ -5,7 +5,7 @@ import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeHostDefinition } from "./definition.ts";
 import type { BuilderId } from "./host-calls.ts";
 import { type Builders, initialize } from "./host-module.ts";
-import { type HostSource, hostSources, openHostProject } from "./host-project.ts";
+import { type HostProject, type HostSource, hostSources, openHostProject } from "./host-project.ts";
 import { lowerMacro } from "./projection.ts";
 import { createRuntime, isExpressionQuote } from "./runtime.ts";
 
@@ -45,7 +45,10 @@ function describeFailure(reason: unknown) {
 
 /** No global active invocation, caches or module imports. This registry is
  * owned by one explicit build, including its sticky initialization failures. */
-export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
+export function createMacroRegistry(
+  definitions: ReadonlyMap<string, string>,
+  openConfigured?: (file: string) => HostProject,
+) {
   const lifetime = new DisposableStack();
   const records = new Map<string, Module>();
   let sources: ReturnType<typeof hostSources> | undefined;
@@ -240,9 +243,15 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
       throw new Error("Macro build has ended");
     }
     if (!records.has(file)) {
-      sources ??= hostSources(definitions);
       using checking = new DisposableStack();
-      const project = checking.use(openHostProject(sources, file));
+      function openProject() {
+        if (openConfigured) {
+          return openConfigured(file);
+        }
+        sources ??= hostSources(definitions);
+        return openHostProject(sources, file);
+      }
+      const project = checking.use(openProject());
       const additions: Module[] = [];
       for (const unit of project.reachable) {
         if (!records.has(unit.key)) {
