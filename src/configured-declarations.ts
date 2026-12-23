@@ -1,0 +1,258 @@
+/** A declaration consumer is a separate native, nonexecuting program, not the
+ * mapped authoring project. Check the actual prospective published bytes. */
+import { realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import * as ts from "typescript/ast";
+import { createFileSystemLayer } from "typescript/fs";
+import { toRootedFilePath } from "typescript/path";
+import {
+  API,
+  type EmitOutput,
+  formatDiagnostics,
+  type Program,
+  type Project,
+  type RawCompilerOptions,
+  sortAndDeduplicateDiagnostics,
+} from "typescript/sync";
+import { loadMetaDeclarations, META_SPECIFIER } from "./ambient.ts";
+import { unsuppressedText } from "./compiler-proof.ts";
+import { projectInputMask } from "./project-input-mask.ts";
+
+function declarationName(name: string) {
+  return [".d.ts", ".d.mts", ".d.cts"].some((extension) => name.endsWith(extension));
+}
+
+function mapperName(name: string) {
+  // Physical macro extension, not a package name such as "tmacro" or an
+  // ordinary declaration named "tool.tmacro.d.ts". Supplemental identity is
+  // established through native source metadata and the author graph below.
+  return name.toLowerCase().endsWith(".tmacro");
+}
+
+function mapperSource(sf: ts.SourceFile) {
+  return !!sf.contentMapper || !!sf.canonicalSourceFileName || mapperName(sf.fileName);
+}
+
+function consumerOptions(application: Project): RawCompilerOptions {
+  const o = application.program.getCompilerOptions();
+  return {
+    target: o.target,
+    module: o.module,
+    moduleResolution: o.moduleResolution,
+    moduleSuffixes: o.moduleSuffixes,
+    moduleDetection: o.moduleDetection,
+    customConditions: o.customConditions,
+    resolvePackageJsonExports: o.resolvePackageJsonExports,
+    resolvePackageJsonImports: o.resolvePackageJsonImports,
+    preserveSymlinks: o.preserveSymlinks,
+    jsx: o.jsx,
+    jsxImportSource: o.jsxImportSource,
+    jsxFactory: o.jsxFactory,
+    jsxFragmentFactory: o.jsxFragmentFactory,
+    lib: o.lib,
+    libReplacement: o.libReplacement,
+    noLib: o.noLib,
+    types: o.types,
+    resolveJsonModule: o.resolveJsonModule,
+    allowImportingTsExtensions: o.allowImportingTsExtensions,
+    // No paths, rootDirs, custom typeRoots, mapper or original config. These
+    // authoring conveniences must not lend an unshipped source to a consumer.
+    strict: true,
+    noEmit: true,
+    noCheck: false,
+    skipLibCheck: false,
+    skipDefaultLibCheck: false,
+    noUncheckedSideEffectImports: true,
+  };
+}
+
+function nativeKey(program: Program, name: string): string {
+  return program.getCanonicalFileName(isAbsolute(name) ? toRootedFilePath(name, undefined) : name);
+}
+
+function physicalKey(program: Program, name: string) {
+  if (!isAbsolute(name)) {
+    return nativeKey(program, name);
+  }
+  try {
+    return nativeKey(program, realpathSync.native(name));
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      return nativeKey(program, name);
+    }
+    throw error;
+  }
+}
+
+/** Prove emitted declaration closure only when a configured ordinary edge
+ * selected a mapped signature. The caller has already checked the actual JS
+ * loader edge and will publish the same native emit if this proof succeeds. */
+export function verifyStandaloneDeclarations(
+  application: Project,
+  emit: EmitOutput,
+  removedPaths: readonly string[],
+  at: string,
+): void {
+  function refuse(reason: string): never {
+    throw new Error(`${at}: standalone declaration proof: ${reason}`);
+  }
+  const author = application.program;
+  const options = author.getCompilerOptions();
+  const entries = new Map([...emit.outputFiles].map(([name, file]) => [name, file.text]));
+  const roots: string[] = [];
+  for (const [name, file] of emit.outputFiles) {
+    const owner = file.sourceFileName && author.getSourceFile(file.sourceFileName);
+    if (mapperName(name) || (owner && mapperSource(owner))) {
+      refuse(`native output ${name} belongs to a compiler-owned macro source`);
+    }
+    if (declarationName(name)) {
+      if (!owner || owner.isDeclarationFile) {
+        refuse(`native declaration ${name} has no ordinary emitting source`);
+      }
+      roots.push(name);
+    }
+  }
+  if (!roots.length) {
+    const expected =
+      !options.noEmit &&
+      (options.declaration || options.emitDeclarationOnly) &&
+      author.getRootFileNames().some((name) => {
+        const sf = author.getSourceFile(name);
+        return (
+          sf && !sf.isDeclarationFile && !mapperSource(sf) && sf.scriptKind !== ts.ScriptKind.JSON
+        );
+      });
+    if (expected) {
+      refuse("native emission did not supply the expected application declarations");
+    }
+    return;
+  }
+  if (emit.emitSkipped || emit.diagnostics.length) {
+    refuse("native declaration emission was not a complete checked result");
+  }
+
+  const emitted = new Set([...entries.keys()].map((name) => nativeKey(author, name)));
+  const originalRoots = new Set(author.getRootFileNames().map((name) => nativeKey(author, name)));
+  const authorSources = new Set<string>();
+  for (const name of author.getSourceFileNames()) {
+    const sf = author.getSourceFile(name);
+    const metadata = author.getSourceFileMetadata(name);
+    if (
+      sf &&
+      !metadata?.isDefaultLibrary &&
+      (originalRoots.has(nativeKey(author, name)) ||
+        !metadata?.isFromExternalLibrary ||
+        mapperSource(sf))
+    ) {
+      authorSources.add(physicalKey(author, sf.fileName));
+    }
+  }
+  const meta = loadMetaDeclarations();
+  const mask = projectInputMask(removedPaths);
+  const retired = mask.forRoots(roots).filter((name) => !emitted.has(nativeKey(author, name)));
+  using api = new API({ cwd: application.currentDirectory, runExternalCode: false, fs: mask.fs });
+  const compilerOptions = consumerOptions(application);
+  function open(overlays: ReadonlyMap<string, string> = new Map()) {
+    const files = new Map<string, string>(entries);
+    for (const [name, text] of overlays) {
+      files.set(name, text);
+    }
+    return api.createSnapshot({
+      createPrograms: [{ rootFiles: roots, compilerOptions }],
+      fileSystem: createFileSystemLayer([...files], { removedPaths: retired }),
+    });
+  }
+  function inspect(program: Program) {
+    const unsuppressed = new Map<string, string>();
+    for (const name of roots) {
+      const sf = program.getSourceFile(name);
+      if (!sf?.isDeclarationFile || nativeKey(program, sf.fileName) !== nativeKey(program, name)) {
+        refuse(`the emitted declaration ${name} was not loaded at its native output path`);
+      }
+    }
+    for (const name of program.getSourceFileNames()) {
+      const metadata = program.getSourceFileMetadata(name);
+      if (metadata?.isDefaultLibrary) {
+        continue;
+      }
+      const sf = program.getSourceFile(name);
+      if (!sf) {
+        refuse(`native consumer did not load ${name}`);
+      }
+      if (mapperSource(sf) || sf.originalText === meta) {
+        refuse(`the public declaration graph depends on compiler-owned ${sf.fileName}`);
+      }
+      if (emitted.has(nativeKey(author, sf.fileName))) {
+        if (!sf.isDeclarationFile && sf.scriptKind !== ts.ScriptKind.JSON) {
+          refuse(`the public declaration graph substitutes non-declaration output ${sf.fileName}`);
+        }
+      } else if (
+        !metadata?.isFromExternalLibrary ||
+        authorSources.has(physicalKey(author, sf.fileName))
+      ) {
+        refuse(`the public declaration graph borrows unshipped application source ${sf.fileName}`);
+      }
+      for (const spec of sf.imports) {
+        if (!ts.isStringLiteral(spec) && !ts.isNoSubstitutionTemplateLiteral(spec)) {
+          continue;
+        }
+        const resolved = program.getResolvedModuleFromModuleSpecifier(spec);
+        if (
+          mapperName(spec.text) ||
+          (resolved?.packageId?.name === "mprog.ts" &&
+            (spec.text === META_SPECIFIER ||
+              resolved.packageId.subModuleName === "types/meta.d.ts"))
+        ) {
+          refuse(
+            `${sf.fileName}: the public declaration graph references compile-only ${spec.text}`,
+          );
+        }
+      }
+      for (const ref of sf.referencedFiles) {
+        if (mapperName(ref.fileName)) {
+          refuse(
+            `${sf.fileName}: the public declaration graph references compile-only ${ref.fileName}`,
+          );
+        }
+      }
+      for (const ref of sf.typeReferenceDirectives) {
+        const resolved = program.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
+          ref,
+          sf.fileName,
+        );
+        if (
+          resolved?.packageId?.name === "mprog.ts" &&
+          (ref.fileName === META_SPECIFIER ||
+            resolved.packageId.subModuleName === "types/meta.d.ts")
+        ) {
+          refuse(
+            `${sf.fileName}: the public declaration graph references compile-only ${ref.fileName}`,
+          );
+        }
+      }
+      const checked = unsuppressedText(sf);
+      if (checked !== undefined) {
+        unsuppressed.set(sf.fileName, checked);
+      }
+    }
+    const diagnostics = [
+      ...program.getConfigFileParsingDiagnostics(),
+      ...program.getProgramDiagnostics(),
+      ...program.getGlobalDiagnostics(),
+      ...program.getSyntacticDiagnostics(),
+      ...program.getSemanticDiagnostics(),
+    ];
+    if (diagnostics.length) {
+      refuse(formatDiagnostics(sortAndDeduplicateDiagnostics(diagnostics), program).trim());
+    }
+    return unsuppressed;
+  }
+  using initial = open();
+  const directives = inspect(initial.operation.createdPrograms[0]);
+  if (directives.size) {
+    // Do not let a directive in a declaration (including a transitive ordinary
+    // dependency) certify an invalid public API. Only this proof view changes.
+    using proof = open(directives);
+    inspect(proof.operation.createdPrograms[0]);
+  }
+}
