@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as ts from "typescript/ast";
+import { reflect } from "../../src/compiler-reflect.ts";
 import { createConfiguredMacroRegistry } from "../../src/configured-host.ts";
 import {
   type ConfiguredSession,
@@ -121,4 +122,77 @@ test("configured host preflights actual bad mapped body without any initializati
     registry.prepare(key);
   }, /2322/u);
   assert.equal(Object.hasOwn(globalThis, flag), false);
+});
+
+test("configured nested generic host calls use real slots and retain residual local and packed calls", (t) => {
+  const f = diskProject(t);
+  install(
+    f,
+    meta + "export function named<T>():Quote<string>{return quote{~{getTypeArg<T>().name}}}",
+  );
+  f.write(
+    "src/outer.tmacro",
+    meta +
+      `import {named as child} from "fixture-host-macro/first" ${marked};
+    export function local<T>():Quote<string>{return quote{~{getTypeArg<T>().name}}}
+    export function outer<U>():Quote<string>{
+     const a=child<U>();const alias=child<U>;const b=alias();const c=local<U>();
+     return quote{~{a}+~{b}+~{c}+child<number>()+local<string>()};
+    }`,
+  );
+  const main = f.write(
+    "src/main.ts",
+    `import {outer} from "./outer.tmacro" ${marked};export const v=outer<boolean>();`,
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  using registry = createConfiguredMacroRegistry(session, definitions);
+  const key = edge(session, main).key;
+  const module = registry.prepare(key);
+  const { program, checker } = session.base;
+  const file = program.getSourceFile(main);
+  assert.ok(file);
+  const statement = file.statements.find(ts.isVariableStatement);
+  const call = statement?.declarationList.declarations[0].initializer;
+  assert.ok(call && ts.isCallExpression(call));
+  const slot = checker.getTypeArgumentsForResolvedSignature(checker.getResolvedSignature(call))[0];
+  assert.ok(slot);
+  assert.ok(module.invokeAnnotated);
+  const rendered = module.invokeAnnotated(
+    "outer",
+    [],
+    { U: reflect(checker, slot, call) },
+    { file: main, offset: 0, reservedNames: new Set() },
+  );
+  assert.equal((rendered.text.match(/"boolean"/gu) ?? []).length, 3);
+  assert.equal(rendered.callees?.length, 2);
+  assert.equal(rendered.callees?.[1].target.file, key);
+  assert.equal(rendered.callees?.[0].target.name, "named");
+  assert.ok(rendered.callees?.[0].target.file.endsWith("/fixture-host-macro/definition.tmacro"));
+  assert.equal(rendered.callees?.[1].target.name, "local");
+});
+
+test("authored mapper companion names cannot be used as build types even with a suppression", (t) => {
+  const f = diskProject(t);
+  f.write("src/child.tmacro", meta + "export function child():Quote<number>{return quote{1}}");
+  f.write(
+    "src/outer.tmacro",
+    meta +
+      `import {child as selected} from "./child.tmacro" ${marked};
+  // @ts-ignore
+  type Forged=selected.$mprog$host;
+  export function outer():Quote<number>{return selected();}`,
+  );
+  const main = f.write(
+    "src/main.ts",
+    `import {outer} from "./outer.tmacro" ${marked};export const n=outer();`,
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  assert.throws(() => {
+    using registry = createConfiguredMacroRegistry(session, definitions);
+    registry.prepare(edge(session, main).key);
+  }, /private.*editor|editor.*signature/iu);
 });

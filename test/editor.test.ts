@@ -671,3 +671,29 @@ test("same-module builder calls and residual quotes use native opposite signatur
   );
   assert.equal(didExecute(), false);
 });
+
+test("a marked alias qualified as a type retains native namespace syntax and diagnostics", {
+  timeout: 30000,
+}, async (t) => {
+  const child =
+    'import type {Quote} from "mprog.ts/meta";export function named():Quote<number>{return quote{1}}';
+  const outer = [
+    'import {named as selected} from "./child.tmacro" with {type:"macro"};',
+    'import type {Quote} from "mprog.ts/meta";',
+    "type Missing=selected.DoesNotExist;",
+    "export function outer():Quote<number>{const proof:Missing|undefined=undefined;void proof;return selected();}",
+  ].join("\r\n");
+  const caller =
+    'import {outer} from "./definition.tmacro" with{type:"macro"};export const n: number=outer();';
+  const { editor, uri, didExecute } = await project(t, outer, caller, { "child.tmacro": child });
+  await editor.open(uri, outer, "tmacro");
+  const diagnostics = await editor.diagnostics(uri);
+  const at = outer.indexOf("DoesNotExist");
+  assert.equal(diagnostics.length, 1, JSON.stringify(diagnostics));
+  assert.match(diagnostics[0].message, /DoesNotExist/u);
+  assert.deepEqual(diagnostics[0].range, {
+    start: pos(outer, at),
+    end: pos(outer, at + "DoesNotExist".length),
+  });
+  assert.equal(didExecute(), false);
+});
