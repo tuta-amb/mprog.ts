@@ -124,7 +124,10 @@ export function outer(): Quote<number> { return fail(); }`,
     () => module.invoke("outer", [], {}),
     (error) => {
       assert.ok(error instanceof Error);
-      assert.match(error.message, /reason\.tmacro:3:\d+: /u);
+      assert.match(
+        error.message,
+        /Unprintable thrown value \(last observed failing builder call: reason\.tmacro:3:\d+\)/u,
+      );
       assert.ok(error.cause && Object.getPrototypeOf(error.cause) === null);
       return true;
     },

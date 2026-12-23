@@ -153,6 +153,23 @@ export class CaptureLedger {
       : JSON.stringify([path, node.kind, position]);
   }
 
+  /** Provenance of an actual native occurrence in the current snapshot.
+   * Synthetic erasure witnesses and copied syntax are distinct from original
+   * authored declarations, even if their source positions agree. */
+  declarationOrigin(node: ts.Node, position = node.getStart()) {
+    const file = this.#names.get(node.getSourceFile().fileName);
+    const point = file && at(this.#file(file).spans, position);
+    if (!point) {
+      return;
+    }
+    return {
+      file: point.span.file,
+      offset: point.span.original + (point.span.exact ? point.within : 0),
+      synthesized: !point.span.exact,
+      generation: point.span.generation,
+    };
+  }
+
   capture(file: string, expression: ts.Node, checker: Checker, query = false): CapturedExpression {
     const start = expression.getStart();
     const token = Object.freeze({ text: expression.getText() });

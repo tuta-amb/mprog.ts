@@ -230,7 +230,13 @@ export function hostCalls(
         }
         slots.push({ outer: outer.id, index });
       } else {
-        const source = typeArguments?.[i];
+        // A declared default is a candidate, not evidence that TS chose it:
+        // inference or substitution can produce a different slot. Compare
+        // bound native types before using the default as a closed recipe.
+        const fallback = params[i].defaultType;
+        const source =
+          typeArguments?.[i] ??
+          (fallback && c.getTypeFromTypeNode(fallback).id === t.id ? fallback : undefined);
         if (!literalOrIntrinsic(t) && !(source && explicitlyClosed(c, source))) {
           report(
             "This builder type argument needs an unsupported generic substitution. Forward a parameter directly, supply an independently closed type, or pass a Type witness to an ordinary helper.",

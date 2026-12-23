@@ -524,3 +524,157 @@ test("native downstream declarations preserve literal widening and anonymous met
   });
   assert.deepEqual(consume(declarations(built.expanded), client), []);
 });
+
+test("a dropped statement cannot change a later native overload with the same or a different return", async () => {
+  const target = (same: boolean) => `
+    function pick(_: number, arg: "b"): ${same ? "number" : "2"};
+    function pick(_: number, arg: "a"): ${same ? "number" : "1"};
+    function pick(_: number, arg: "a" | "b"): 1 | 2 { return arg === "b" ? 2 : 1; }`;
+  const body = (statement: string) => `
+    let x: "a" | "b" = "a";
+    ${statement};
+    export const later = pick(0, x);`;
+  const consumer = 'import { later } from "./main.js"; const n: 2 = later;';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body('x = "b"') }), consumer),
+    [],
+  );
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body("0") }), consumer).map((d) => d.code),
+    [2322],
+  );
+  const operations = (keep: boolean) => `${meta}
+    export function drop(x: Quote<string>): Quote<number> {return quote { ${keep ? "(~{x},0)" : "0"} };}`;
+  for (const same of [false, true]) {
+    await assert.rejects(
+      compileProject({
+        entry: "main.ts",
+        files: {
+          "ops.tmacro": operations(false),
+          "main.ts": marked("drop") + target(same) + body('drop(x="b")'),
+        },
+      }),
+      /main\.ts:\d+:\d+:.*(?:native overload|instantiation)/iu,
+    );
+  }
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": operations(true),
+      "main.ts": marked("drop") + target(false) + body('drop(x="b")'),
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(app.later, 2);
+});
+
+test("an inferred anonymous structural result survives the checked erased seal", async () => {
+  const source = "export function get(){return same({x:1});}";
+  const consumer = 'import { get } from "./main.js"; const value: number = get().x;';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": "function same<T>(x:T):T{return x;}" + source }), consumer),
+    [],
+  );
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("same") + source,
+      "ops.tmacro": `${meta} export function same<T>(x:Quote<T>):Quote<T>{return x;}`,
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.deepEqual(app.get(), { x: 1 });
+});
+
+test("a later inferred export through an export list cannot silently change its native type", async () => {
+  const app = `let state: "a" | "b" = "a"; drop(state="b"); const result = state; export {result as observed};`;
+  const ops = (keep: boolean) => `${meta}
+    export function drop(x:Quote<string>):Quote<number>{return quote{${keep ? "(~{x},0)" : "0"}}}`;
+  const run = (keep: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: { "main.ts": marked("drop") + app, "ops.tmacro": ops(keep) },
+    });
+  const consumer = 'import { observed } from "./main.js"; const n: "b" = observed;';
+  const built = await run(true);
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  await assert.rejects(run(false), /main\.ts:\d+:\d+:.*exported inferred type/iu);
+});
+
+test("structural result reification does not authorize switching two real anonymous method declarations", async () => {
+  const body = (statement: string) => `
+    const left={left:true,read(n:number):number{return n+1;}};
+    const right={right:true,read(n:number):number{return n+2;}};
+    let current:typeof left|typeof right=left;
+    ${statement};
+    export const observed=current.read(10);`;
+  function selected({ program, checker }: Project) {
+    let found: string | undefined;
+    function visit(node: ast.Node): void {
+      if (
+        ast.isCallExpression(node) &&
+        ast.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "read"
+      ) {
+        const method = checker.getResolvedSignature(node).declaration?.resolve();
+        assert.ok(
+          method && ast.isMethodDeclaration(method) && ast.isObjectLiteralExpression(method.parent),
+        );
+        found = method.parent.properties[0].getText();
+      }
+      node.forEachChild(visit);
+    }
+    visit(requireSourceFile(program, absolute("main.ts")));
+    return found;
+  }
+  assert.equal(withNative({ "main.ts": body("current=right") }, "main.ts", selected), "right:true");
+  assert.equal(withNative({ "main.ts": body("0") }, "main.ts", selected), "left:true");
+  const run = (keep: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "main.ts": marked("drop") + body("drop(current=right)"),
+        "ops.tmacro": `${meta} export function drop(x:Quote<unknown>):Quote<number>{return quote{${keep ? "(~{x},0)" : "0"}}}`,
+      },
+    });
+  await assert.rejects(run(false), /main\.ts:\d+:\d+:.*(?:native overload|instantiation)/iu);
+  const built = await run(true);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(app.observed, 12);
+});
+
+test("a surviving ordinary call through a proven erased macro callable keeps its native selection", async () => {
+  const source = `type Callable=typeof same;
+    const ordinary:Callable=<T>(x:T)=>x;
+    export const observed=ordinary(42);
+    export const total=observed+zero();`;
+  const consumer =
+    'import { observed,total } from "./main.js"; const a:42=observed; const b:number=total;';
+  const baseline = declarations({
+    "main.ts": `function same<T>(x:T):T{return x;} function zero():number{return 0;}${source}`,
+  });
+  assert.deepEqual(consume(baseline, consumer), []);
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("same, zero") + source,
+      "ops.tmacro": `${meta} export function same<T>(x:Quote<T>):Quote<T>{return x;}
+      export function zero():Quote<number>{return quote{0}}`,
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  assert.doesNotMatch(built.js["main.js"], /\.tmacro|mprog\.ts\/meta/u);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(app.observed, 42);
+  assert.equal(app.total, 42);
+});

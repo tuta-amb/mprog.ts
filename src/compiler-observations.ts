@@ -1,7 +1,8 @@
 import * as ast from "typescript/ast";
-import type { Checker } from "typescript/sync";
+import { type Checker, SymbolFlags } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
-import { inspectCapture, typeFacts } from "./capture-evidence.ts";
+import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
+import type { CallableUse } from "./compiler-callable.ts";
 
 type Consumer = ast.CallExpression | ast.NewExpression | ast.TaggedTemplateExpression;
 const isConsumer = (n: ast.Node): n is Consumer =>
@@ -10,7 +11,26 @@ const isConsumer = (n: ast.Node): n is Consumer =>
 function inferredFunction(n: ast.Node): n is ast.FunctionLikeDeclaration {
   return ast.isFunctionLikeDeclaration(n) && !!n.body && !("type" in n && n.type);
 }
-function exportedVariable(n: ast.Node): n is ast.VariableDeclaration {
+// Export lists and renamed re-exports are native bindings, not just a
+// modifier on the original declaration.
+function exportedSymbols(source: ast.SourceFile, checker: Checker): ReadonlySet<number> {
+  const module = checker.getSymbolAtLocation(source);
+  return new Set(
+    module
+      ? checker
+          .getExportsOfModule(module)
+          .map((symbol) =>
+            symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol).id : symbol.id,
+          )
+      : [],
+  );
+}
+
+function exportedVariable(
+  n: ast.Node,
+  checker: Checker,
+  symbols: ReadonlySet<number>,
+): n is ast.VariableDeclaration {
   return (
     ast.isVariableDeclaration(n) &&
     !n.type &&
@@ -18,11 +38,18 @@ function exportedVariable(n: ast.Node): n is ast.VariableDeclaration {
     ast.isIdentifier(n.name) &&
     ast.isVariableDeclarationList(n.parent) &&
     ast.isVariableStatement(n.parent.parent) &&
-    !!n.parent.parent.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword)
+    (!!n.parent.parent.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword) ||
+      symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1))
   );
 }
 
 type Observed = Consumer | ast.FunctionLikeDeclaration | ast.VariableDeclaration;
+interface Facts {
+  readonly label: string;
+  readonly atoms: Atom[];
+  readonly selection?: string;
+  readonly reified?: boolean;
+}
 function position(n: Observed) {
   if (ast.isVariableDeclaration(n)) {
     return n.name.getStart();
@@ -37,26 +64,121 @@ function position(n: Observed) {
   return ast.isNewExpression(n) ? n.getStart() : n.end - 1;
 }
 
-/** Remembers only native contexts directly enclosing an actual macro, not a
- * serialization of program types. Their surviving tokens identify the same
- * application, declaration or function after editing. Removed syntax creates
- * no obligation. The native checker decides overloads, instantiations and CFA. */
+/** The native checker supplies the observations. Before the first macro in a
+ * source file, remember its original consumers and inferred public types:
+ * discarding syntax can change later control flow, not just an enclosing call.
+ * Surviving tokens identify the same contexts after edits. Removed syntax
+ * creates no obligation; new nested macro contexts are observed on demand. */
 export class NativeObservations {
-  readonly #seen = new Map<string, { readonly label: string; readonly atoms: string }>();
+  readonly #seen = new Map<
+    string,
+    { readonly label: string; readonly atoms: string; readonly selection?: string }
+  >();
+  readonly #baselines = new Set<string>();
+  readonly #erased = new Map<string, string>();
   readonly #ledger: CaptureLedger;
   constructor(ledger: CaptureLedger) {
     this.#ledger = ledger;
   }
-  #facts(n: Observed, checker: Checker) {
+  /** Only the successful native callable proof may carry a canonical
+   * signature's identity to its synthetic, erased declaration. */
+  preserveErasedCallable(use: CallableUse, declaration: ast.Node): void {
+    const origin = this.#ledger.declarationOrigin(use.local, use.importStart);
+    if (!origin) {
+      throw new Error("Missing original import provenance for an erased callable");
+    }
+    this.#erased.set(
+      JSON.stringify([origin.file, origin.offset, use.local.text]),
+      this.#ledger.declarationId(declaration),
+    );
+  }
+  #erasedAnchor(declaration: ast.Node): string | undefined {
+    if (
+      !ast.isFunctionTypeNode(declaration) ||
+      !ast.isVariableDeclaration(declaration.parent) ||
+      declaration.parent.type !== declaration ||
+      !ast.isIdentifier(declaration.parent.name) ||
+      declaration.parent.initializer
+    ) {
+      return;
+    }
+    const origin = this.#ledger.declarationOrigin(declaration);
+    if (origin?.synthesized) {
+      return this.#erased.get(
+        JSON.stringify([origin.file, origin.offset, declaration.parent.name.text]),
+      );
+    }
+  }
+  #facts(n: Observed, checker: Checker): Facts | undefined {
     // Native anonymous type syntax can be reified by the proven result seal.
     // It has no declaration of its own to preserve. Named original overloads,
     // aliases and their type arguments still require their bound declarations.
-    const anchor = (d: ast.Node) =>
-      ast.isTypeLiteralNode(d) || ast.isFunctionTypeNode(d) || ast.isConstructorTypeNode(d)
-        ? `structural:${d.kind}`
-        : this.#ledger.declarationId(d);
+    const anchor = (d: ast.Node): string => {
+      const erased = this.#erasedAnchor(d);
+      if (erased) {
+        return erased;
+      }
+      if (ast.isObjectLiteralExpression(d) || ast.isTypeLiteralNode(d)) {
+        // Native TS can serialize an inferred object as a type literal when
+        // sealing a result. Neither spelling names a declaration family.
+        return "structural:record";
+      }
+      if (ast.isFunctionTypeNode(d) || ast.isArrowFunction(d) || ast.isFunctionExpression(d)) {
+        return "structural:callable";
+      }
+      if (ast.isConstructorTypeNode(d)) {
+        return "structural:constructor";
+      }
+      if (
+        (ast.isMethodDeclaration(d) && ast.isObjectLiteralExpression(d.parent)) ||
+        (ast.isMethodSignatureDeclaration(d) && ast.isTypeLiteralNode(d.parent))
+      ) {
+        // Only an anonymous object's own method can acquire a signature
+        // declaration during a checked result seal. Preserve the *selected*
+        // member of an overload family, not just its name or return type.
+        const symbol = checker.getSymbolAtLocation(d.name);
+        const ordinal = symbol?.declarations.findIndex((h) => h.resolve() === d) ?? -1;
+        if (symbol && ordinal >= 0) {
+          return `structural:method:${symbol.name}:${ordinal}`;
+        }
+      }
+      return this.#ledger.declarationId(d);
+    };
     if (isConsumer(n)) {
-      return inspectCapture(n, checker, anchor);
+      const facts = inspectCapture(n, checker, anchor);
+      if (!facts) {
+        return;
+      }
+      const signature = checker.getResolvedSignature(n);
+      const declaration = signature.declaration?.resolve();
+      const structural = declaration && anchor(declaration).startsWith("structural:");
+      if (structural) {
+        // A structural declaration anchor is not proof of the selected
+        // callable shape. Read its actual instantiated native signature too.
+        const types = signature
+          .getParameters()
+          .map((_, i) => checker.getParameterType(signature, i));
+        facts.atoms.push(
+          "structural return",
+          ...typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor),
+        );
+        for (const type of types) {
+          facts.atoms.push("structural parameter", ...typeFacts(type, checker, anchor));
+        }
+      }
+      return {
+        ...facts,
+        selection:
+          declaration &&
+          (this.#erasedAnchor(declaration) ?? this.#ledger.declarationId(declaration)),
+        // The comparison may ignore a changed structural *anchor* only when
+        // native TS selected an actual expansion declaration. Switching two
+        // unchanged authored methods with equal signatures is not reification.
+        reified:
+          declaration &&
+          structural &&
+          (this.#ledger.declarationOrigin(declaration)?.generation ?? 0) > 0,
+      };
     }
     if (ast.isVariableDeclaration(n)) {
       return {
@@ -87,8 +209,11 @@ export class NativeObservations {
     }
     const atoms = JSON.stringify(facts.atoms);
     if (!expected) {
-      this.#seen.set(key, { label: facts.label, atoms });
-    } else if (atoms !== expected.atoms) {
+      this.#seen.set(key, { label: facts.label, atoms, selection: facts.selection });
+    } else if (
+      atoms !== expected.atoms ||
+      (expected.selection !== facts.selection && !facts.reified)
+    ) {
       const at = this.#ledger.origin(file, node.getStart());
       throw new Error(
         `${at.file}:${at.line}:${at.column}: Macro expansion changed this ${expected.label}; its public TypeScript behavior must survive expansion.`,
@@ -101,7 +226,29 @@ export class NativeObservations {
     checker: Checker,
     scope?: { readonly start: number; readonly end: number },
   ) {
-    for (const call of calls) {
+    const originals = [...calls];
+    if (!originals.length) {
+      return;
+    }
+    const exports = exportedSymbols(originals[0].getSourceFile(), checker);
+    if (!scope && !this.#baselines.has(file)) {
+      this.#baselines.add(file);
+      const macroCalls = new Set<ast.Node>(originals);
+      const visit = (node: ast.Node) => {
+        if (
+          isConsumer(node) ||
+          inferredFunction(node) ||
+          (exportedVariable(node, checker, exports) &&
+            node.initializer &&
+            !macroCalls.has(node.initializer))
+        ) {
+          this.#observe(file, node, checker, "record");
+        }
+        node.forEachChild(visit);
+      };
+      visit(originals[0].getSourceFile());
+    }
+    for (const call of originals) {
       // A previous, separately expanded call may change this still-original
       // application's inference. Catch that before invoking its builder.
       this.#observe(file, call, checker, "repeat");
@@ -117,7 +264,7 @@ export class NativeObservations {
             this.#observe(file, n, checker, "record");
           }
           owner = true;
-        } else if (!owner && exportedVariable(n) && n.initializer !== call) {
+        } else if (!owner && exportedVariable(n, checker, exports) && n.initializer !== call) {
           this.#observe(file, n, checker, "record");
         }
       }
@@ -127,10 +274,11 @@ export class NativeObservations {
     if (!this.#seen.size) {
       return;
     }
+    const exports = exportedSymbols(source, checker);
     const visit = (n: ast.Node) => {
       // Prefer the exact changed overload to a secondary change in its export.
       n.forEachChild(visit);
-      if (isConsumer(n) || inferredFunction(n) || exportedVariable(n)) {
+      if (isConsumer(n) || inferredFunction(n) || exportedVariable(n, checker, exports)) {
         this.#observe(file, n, checker, "final");
       }
     };

@@ -27,6 +27,7 @@ export interface CallableUse {
 
 interface Witness {
   readonly use: CallableUse;
+  readonly declaration: ts.Node;
   readonly probe: string;
   readonly type: string;
 }
@@ -47,7 +48,8 @@ function callableWitnesses(
     const type = checker.getTypeAtLocation(use.local);
     const signatures = checker.getSignaturesOfType(type, SignatureKind.Call);
     const sig = signatures[0];
-    if (signatures.length !== 1 || checker.isUnknownSignature(sig)) {
+    const declaration = sig?.declaration?.resolve();
+    if (signatures.length !== 1 || checker.isUnknownSignature(sig) || !declaration) {
       throw new Error("Cannot preserve the marked function's public callable signature");
     }
     const node = checker.signatureToSignatureDeclaration(
@@ -70,7 +72,7 @@ function callableWitnesses(
         use.local,
       )
     );
-    probes.push({ use, probe, type: api.printer.printNode(node) });
+    probes.push({ use, declaration, probe, type: api.printer.printNode(node) });
   }
   return probes;
 }
@@ -110,6 +112,7 @@ export function erasedCallableDeclarations(
   open: (overlays: ReadonlyMap<string, string>) => Snapshot,
   checkedText: (source: ts.SourceFile) => string | undefined,
   at: (source: ts.Node, message: string) => Error,
+  certified: (use: CallableUse, declaration: ts.Node) => void,
 ) {
   const result = new Map<string, Map<number, string>>();
   const overlays = new Map<string, string>();
@@ -156,6 +159,7 @@ export function erasedCallableDeclarations(
             (issue ? `: TS${issue.code}: ${issue.text}` : ""),
         );
       }
+      certified(w.use, w.declaration);
       edits.set(
         w.use.importStart,
         (edits.get(w.use.importStart) ?? "") +

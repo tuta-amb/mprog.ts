@@ -851,6 +851,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         checkedOverlay,
         unsuppressedText,
         at,
+        (use, declaration) => observations.preserveErasedCallable(use, declaration),
       );
       for (const p of plans) {
         if (p.imports.length) {
