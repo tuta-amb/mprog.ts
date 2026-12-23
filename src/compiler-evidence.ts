@@ -69,7 +69,11 @@ export function checkDependencies(
    * A default-constructed, method-only class is equally transparent: no
    * initializer, decorator or user constructor can manufacture its receiver.
    * Opaque producers, spreads and computed layouts keep the whole-value path. */
-  function projected(receiver: ast.Expression, names: readonly string[]): boolean {
+  function projected(
+    receiver: ast.Expression,
+    names: readonly string[],
+    dataSiblings: readonly string[] = [],
+  ): boolean {
     let value = receiver;
     const aliases = new Set<ast.VariableDeclaration>();
     while (ast.isParenthesizedExpression(value) || ast.isIdentifier(value)) {
@@ -136,13 +140,41 @@ export function checkDependencies(
       return false;
     }
     const supplied = checker.getTypeAtLocation(value);
-    const members: TSSymbol[] = [];
-    for (const name of names) {
+    function ownMember(name: string) {
       const member = checker.getPropertyOfType(supplied, name);
       if (
-        !member?.declarations.length ||
-        !member.declarations.every((ref) => paths.has(ref.path) && ref.resolve()?.parent === owner)
+        member?.declarations.length &&
+        member.declarations.every((ref) => paths.has(ref.path) && ref.resolve()?.parent === owner)
       ) {
+        return member;
+      }
+    }
+    // A destructuring read can execute another getter, including one after
+    // the selected read that mutates the captured object. Only skip sibling
+    // reads of proven own data properties; don't infer purity from their type.
+    for (const name of dataSiblings) {
+      const member = ownMember(name);
+      if (
+        !ast.isObjectLiteralExpression(owner) ||
+        name === "__proto__" ||
+        !member ||
+        !member.declarations.every((ref) => {
+          const d = ref.resolve();
+          return (
+            d &&
+            (ast.isPropertyAssignment(d) ||
+              ast.isShorthandPropertyAssignment(d) ||
+              ast.isMethodDeclaration(d))
+          );
+        })
+      ) {
+        return false;
+      }
+    }
+    const members: TSSymbol[] = [];
+    for (const name of names) {
+      const member = ownMember(name);
+      if (!member) {
         return false;
       }
       members.push(member);
@@ -159,6 +191,58 @@ export function checkDependencies(
     check(value, true);
     check(owner, true);
     members.forEach(binding);
+    return true;
+  }
+
+  /** A flat, inferred const binding reads the same native property as receiver.x.
+   * Defaults, rest, computed keys, annotations and opaque producers keep the
+   * whole-declaration check; their evidence need not come from one property. */
+  function projectedBinding(element: ast.BindingElement): boolean {
+    const pattern = element.parent;
+    const declaration = pattern.parent;
+    const key = element.propertyName ?? element.name;
+    if (
+      !ast.isObjectBindingPattern(pattern) ||
+      !element.name ||
+      !key ||
+      !ast.isPropertyNameLiteral(key) ||
+      !ast.isVariableDeclaration(declaration) ||
+      declaration.type ||
+      !declaration.initializer ||
+      !ast.isVariableDeclarationList(declaration.parent) ||
+      (declaration.parent.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const
+    ) {
+      return false;
+    }
+    const siblings: string[] = [];
+    for (const part of pattern.elements) {
+      const name = part.propertyName ?? part.name;
+      if (
+        part.dotDotDotToken ||
+        part.initializer ||
+        !part.name ||
+        !ast.isIdentifier(part.name) ||
+        !name ||
+        !ast.isPropertyNameLiteral(name)
+      ) {
+        return false;
+      }
+      if (part !== element) {
+        siblings.push(name.text);
+      }
+    }
+    // Check the exposed member (possibly an annotation on the receiver), as
+    // well as the actual property supplying it. Neither proves the whole object.
+    const receiver = declaration.initializer;
+    const member = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), key.text);
+    if (!member || !projected(receiver, [key.text], siblings)) {
+      return false;
+    }
+    check(declaration, true);
+    check(pattern, true);
+    check(element.name, true);
+    check(key, true);
+    binding(member);
     return true;
   }
 
@@ -228,6 +312,9 @@ export function checkDependencies(
           : checker.getSymbolAtLocation(node),
       );
     } else if (ast.isBindingElement(node)) {
+      if (projectedBinding(node)) {
+        return;
+      }
       visit(node.parent.parent);
     }
     node.forEachChild(visit);
