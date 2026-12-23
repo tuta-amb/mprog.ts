@@ -421,3 +421,110 @@ test("the native output keys of an instantiated value-filtering mapped type can 
   );
   assert.deepEqual(await observed(input), ["age", "age", "uncertified"]);
 });
+
+// These fixtures put the native controls at file scope and one type alias
+// inside each expansion. Compare identities in a single fresh checker.
+function checkTypeHoles(expanded: string, count: number) {
+  using api = new API();
+  using snapshot = nativeProgram(api, "/main.ts", [["/main.ts", expanded]]);
+  const { checker, program } = snapshot.getProjects()[0];
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const source = program.getSourceFile("/main.ts");
+  assert.ok(source);
+  const expected: number[] = [];
+  const actual: number[] = [];
+  function visit(node: ast.Node) {
+    if (ast.isTypeAliasDeclaration(node)) {
+      const ids = ast.isSourceFile(node.parent) ? expected : actual;
+      ids.push(checker.getTypeFromTypeNode(node.type).id);
+    }
+    node.forEachChild(visit);
+  }
+  visit(source);
+  assert.equal(expected.length, count);
+  assert.deepEqual(actual, expected);
+}
+
+const sharedBox = `
+  interface Box<T> {value:T}
+  interface Root {choice:Box<"first"> | Box<"second">; direct:Box<"first">}
+`;
+
+test("inspecting union members cannot change a direct field's type recipe", (t) => {
+  const input = project(
+    "check",
+    `
+      export function check<T>(inspectFirst:boolean):Quote<number> {
+        const root=getTypeArg<T>();
+        const choice=root.fields.find(f=>f.name==="choice");
+        const direct=root.fields.find(f=>f.name==="direct");
+        if (!choice || !direct) throw new Error("missing field");
+        if (inspectFirst) void choice.type.members.length;
+        const selected=direct.type;
+        if (!inspectFirst) void choice.type.members.length;
+        if (selected!==direct.type) throw new Error("unstable field");
+        return quote { (()=>{type Selected=~{selected}; return 7;})() };
+      }`,
+    `${sharedBox}
+      type Before=Root["direct"];
+      type After=Root["direct"];
+      console.log(check<Root>(false),check<Root>(true));`,
+  );
+  const app = buildFixture(t, input.files);
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "7 7");
+  const expanded = app.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  checkTypeHoles(expanded.stdout, 2);
+});
+
+test("a union member cannot borrow a previously inspected direct field's recipe", (t) => {
+  const input = project(
+    "check",
+    `
+      export function check<T>():Quote<number> {
+        const root=getTypeArg<T>();
+        void root.fields.find(f=>f.name==="direct")?.type;
+        const choice=root.fields.find(f=>f.name==="choice")?.type;
+        const selected=choice?.members.find(m=>m.fields.some(f=>f.type.value==="first"));
+        if (!selected) throw new Error("missing member");
+        return quote { (()=>{type Selected=~{selected}; return 7;})() };
+      }`,
+    `${sharedBox}console.log(check<Root>());`,
+  );
+  const app = buildFixture(t, input.files);
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /main\.ts:\d+:\d+/u);
+  assert.match(built.stderr, /ops\.tmacro:\d+:\d+/u);
+  assert.match(built.stderr, /reify this type splice/u);
+});
+
+test("overflowing and finite numeric union members keep their native literal identities", (t) => {
+  const input = project(
+    "select",
+    `
+    export function select<T>():Quote<string> {
+      const n=getTypeArg<T>().members.find(m=>typeof m.value==="number");
+      if (!n) throw new Error("missing numeric literal");
+      return quote { (()=>{type Selected=~{n}; return ~{String(n.value)};})() };
+    }`,
+    `
+    type Positive=1e309;
+    type Negative=-1e309;
+    type Finite=1e308;
+    console.log(select<1e309|"other">(), select<-1e309|"other">(), select<1e308|"other">());`,
+  );
+  const app = buildFixture(t, input.files);
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "Infinity -Infinity 1e+308");
+  const expanded = app.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  checkTypeHoles(expanded.stdout, 3);
+});
