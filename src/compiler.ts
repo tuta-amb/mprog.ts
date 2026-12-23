@@ -582,10 +582,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         );
       }
       evidence?.dependencies.visit(checked.operand);
-      observations.verifyReceiver(proof, source, checked.operand, checkedOverlay);
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
-        { start: proof.operand.end, end, text: proof.suffix },
+        {
+          start: proof.operand.end,
+          end,
+          text: proof.suffix,
+          receiverMethods: observations.selections.receiver(checked.operand),
+        },
       ];
       let operand = checked.operand;
       while (ast.isParenthesizedExpression(operand)) {
@@ -657,6 +661,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       diagnostics(program.getSemanticDiagnostics());
     }
     const verifyAlias = attest(plans, active)?.check;
+    if (p) {
+      observations.selections.rememberProject(() => live.map(({ parsed }) => parsed), checker);
+    }
     // Only an original module baseline needs declaration maps; normal checks
     // and emission retain their options. Share the exact native snapshot for
     // all baselines first observed together, then release it before builders.
@@ -667,7 +674,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     };
     try {
       for (const plan of plans) {
-        observations.recordReceivers(plan.calls.keys(), checker);
+        observations.selections.recordArguments(plan.calls.keys(), checker);
         observations.record(
           plan.file,
           plan.calls.keys(),
@@ -800,7 +807,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         // incoming narrowing in the generated operand. Nothing here executes.
         const prefix = "((function(): boolean { return true; })() ? ";
         const original = { start: start + prefix.length, end: node.end + prefix.length };
-        const left = prefix + node.getText() + " : (";
+        const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
         const operandEnd = start + before.length + result.text.length;
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
@@ -817,7 +824,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           operand: { start: start + before.length, end: operandEnd },
           prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
-          suffix: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
+          suffix: `${needsValueBoundary(node) ? "))" : ")"} as (${contract}))`,
         };
         residualBatch = linkResiduals(
           p.file,
@@ -899,6 +906,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     for (const { file, parsed } of live) {
       observations.verify(file, parsed, checker);
+      observations.selections.verify(file, parsed, checker, checkedOverlay);
     }
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);

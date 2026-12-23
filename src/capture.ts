@@ -13,6 +13,7 @@ export interface CaptureEdit {
   readonly text: string;
   readonly occurrences?: readonly CaptureOccurrence[];
   readonly generation?: number;
+  readonly receiverMethods?: ReadonlySet<string>;
 }
 
 interface Span {
@@ -24,6 +25,7 @@ interface Span {
   /** Generated text points at a call; copied source keeps exact UTF-16 offsets. */
   readonly exact: boolean;
   readonly generation: number;
+  readonly receiverMethods?: ReadonlySet<string>;
 }
 
 interface Site {
@@ -170,6 +172,13 @@ export class CaptureLedger {
     };
   }
 
+  /** Only the compiler writes this certificate onto the native result type.
+   * Ordinary authored casts never receive it. A genuine capture copies it. */
+  sealedReceiver(node: ts.Node, position = node.getStart()) {
+    const file = this.#names.get(node.getSourceFile().fileName);
+    return file ? at(this.#file(file).spans, position)?.span.receiverMethods : undefined;
+  }
+
   capture(file: string, expression: ts.Node, checker: Checker, query = false): CapturedExpression {
     const start = expression.getStart();
     const token = Object.freeze({ text: expression.getText() });
@@ -235,6 +244,7 @@ export class CaptureLedger {
             birth,
             byte,
             generation,
+            receiverMethods: edit.receiverMethods,
           });
         }
         byte = end;
