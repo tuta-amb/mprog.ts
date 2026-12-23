@@ -89,6 +89,8 @@ pasting the display string.
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).
 
+In a type position, completing a qualified macro name may show `$mprog$…` names from TypeScript’s editor view. These carry the two call signatures for the checker. They are not part of the macro API and cannot be used in application source.
+
 | Command | What it checks |
 | --- | --- |
 | `npm run lint` | Read-only Biome gate: formatting, lint rules and import order. Warnings fail CI. |
