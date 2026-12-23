@@ -132,6 +132,17 @@ function checkTypeBindings(
     if (a.id === b.id) {
       return true;
     }
+    // A type position denotes the regular literal. Native inference may retain
+    // its fresh counterpart at the root; the result seal handles widening.
+    if (
+      a === wanted &&
+      b === printed &&
+      a.isLiteralType() &&
+      b.isLiteralType() &&
+      a.getRegularType()?.id === b.id
+    ) {
+      return true;
+    }
     if (
       --remaining < 0 ||
       a.flags !== b.flags ||

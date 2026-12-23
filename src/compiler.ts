@@ -518,8 +518,8 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           .filter((d) => start <= d.pos && d.pos < end),
       );
       attest([], { file: proof.file, ranges: [{ start, end }] });
-      let operand = source && checkedResultOperand(source, proof.boundary, checker);
-      if (!operand) {
+      const checked = source && checkedResultOperand(source, proof.boundary, checker);
+      if (!checked) {
         const location = ledger.origin(proof.file, start);
         throw new Error(
           `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
@@ -529,10 +529,31 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         { start, end: proof.operand.start, text: proof.prefix },
         { start: proof.operand.end, end, text: proof.suffix },
       ];
-      if (proof.directNever) {
-        while (ast.isParenthesizedExpression(operand)) {
-          operand = operand.expression;
-        }
+      let operand = checked.operand;
+      while (ast.isParenthesizedExpression(operand)) {
+        operand = operand.expression;
+      }
+      if (checked.widening !== undefined) {
+        // A type assertion would freeze a native widening literal, silently
+        // changing a later mutable copy's type. Keep an actual literal as
+        // written. For other expressions, TypeScript obtains the fresh type
+        // from the dead arm; only the independently checked operand executes.
+        const literal =
+          ast.isStringLiteral(operand) ||
+          ast.isNumericLiteral(operand) ||
+          ast.isBigIntLiteral(operand) ||
+          ast.isNoSubstitutionTemplateLiteral(operand) ||
+          operand.kind === ast.SyntaxKind.TrueKeyword ||
+          operand.kind === ast.SyntaxKind.FalseKeyword;
+        seal = [
+          {
+            start,
+            end: proof.operand.start,
+            text: literal ? "(" : `(false ? ${checked.widening} : (`,
+          },
+          { start: proof.operand.end, end, text: literal ? ")" : ") as never)" },
+        ];
+      } else if (proof.directNever) {
         if (ast.isCallExpression(operand)) {
           const signature = checker.getResolvedSignature(operand);
           if (

@@ -104,7 +104,7 @@ export function checkedResultOperand(
   source: ast.SourceFile,
   boundary: ResultBoundary,
   checker: Checker,
-): ast.Expression | undefined {
+): { operand: ast.Expression; widening?: string } | undefined {
   const node = callAt(source, boundary.witness);
   const original = callAt(source, boundary.original);
   if (!original || !node || node.arguments.length !== 1 || !ast.isAsExpression(node.parent)) {
@@ -146,6 +146,19 @@ export function checkedResultOperand(
     checker.isTypeAssignableTo(operand, inferred) &&
     checker.isTypeAssignableTo(inferred, authentic)
   ) {
-    return node.arguments[0];
+    const regular = authentic.isLiteralType() && authentic.getRegularType();
+    if (regular && regular.id !== authentic.id) {
+      // The checked type syntax and widening expression share identical spelling
+      // only for a native literal. Never invent an expression for a type name.
+      let type = bind.typeArguments[0];
+      while (ast.isParenthesizedTypeNode(type)) {
+        type = type.type;
+      }
+      if (!ast.isLiteralTypeNode(type)) {
+        return;
+      }
+      return { operand: node.arguments[0], widening: type.literal.getText() };
+    }
+    return { operand: node.arguments[0] };
   }
 }
