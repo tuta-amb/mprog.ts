@@ -83,7 +83,9 @@ reports the unverified link rather than using an old build. Unmarked re-exports,
 imports and type-only uses of a mapped signature are not yet supported. Ordinary
 TypeScript imports from regular packages are unaffected. A runtime dependency carried
 by a quote is checked under the same Node conditions as the build; use that profile
-when launching the emitted application. Discarded quoted imports do not impose a
+when launching the emitted application. This includes a local function whose inferred
+return type depends on a package edition: a stable relative output path alone does
+not prove that type. Discarded quoted imports do not impose a
 runtime dependency. Node can enable built-in conditions such as `node-addons` or
 `module-sync` that TypeScript hasn't selected. If they choose a different
 declaration for a value you use, set the matching TypeScript `customConditions`

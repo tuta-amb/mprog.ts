@@ -115,8 +115,10 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
     required = true,
     names?: readonly string[],
   ): void {
-    // A relative file edge is independent of conditional package dispatch.
-    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+    // The path to a local output is unconditional; a selected declaration
+    // within its native source can still depend on a conditional package.
+    const relative = specifier.startsWith("./") || specifier.startsWith("../");
+    if (relative && !required) {
       return;
     }
     function fail(reason: string): never {
@@ -167,7 +169,10 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
     // Import vs require is the native mode of each individual specifier,
     // not a custom global label to impose on a declaration's require edges.
     const conditions = [
-      ...new Set([...configured, ...observed.filter((name) => name !== "import")]),
+      ...new Set([
+        ...(relative ? [] : configured),
+        ...observed.filter((name) => name !== "import"),
+      ]),
     ].sort();
     const key = JSON.stringify(conditions);
     let profile = profiles.get(key);

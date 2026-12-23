@@ -9,7 +9,11 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { type API, type EmitOutput, ModuleKind, type Project, SymbolFlags } from "typescript/sync";
-import { verifyConditionalResolution, verifyImportConditions } from "./configured-conditions.ts";
+import {
+  observeImportConditions,
+  verifyConditionalResolution,
+  verifyImportConditions,
+} from "./configured-conditions.ts";
 import { type ConfiguredSession, isMacroSource, sameFile } from "./configured-native.ts";
 
 export interface RuntimeReference {
@@ -340,6 +344,24 @@ function packageProfile(
   return findPackageJSON(specifier, pathToFileURL(importer));
 }
 
+/** A relative URL proves where to find a local product, not what its selected
+ * export means under Node's conditions. Compare the physical producer's
+ * native declaration family; an unrelated package edge imposes no condition. */
+function verifyLocalProfile(
+  session: ConfiguredSession,
+  proof: Omit<RuntimeProof, "observations" | "conditional" | "local">,
+) {
+  const actual = observeImportConditions(proof.specifier, proof.importer, proof.url, proof.at);
+  session.verifyImportProfile(
+    proof.originalSpecifier,
+    proof.origin,
+    actual.conditions,
+    proof.at,
+    true,
+    [proof.exportName],
+  );
+}
+
 export function verifyRuntimeImports(
   session: ConfiguredSession,
   p: Project,
@@ -464,10 +486,20 @@ export function verifyRuntimeImports(
       }
     }
     const url = resolveESM(specifier, importer, ref.at);
+    const identity = {
+      at: ref.at,
+      exportName: ref.exportName,
+      importer,
+      origin: ref.origin,
+      originalSpecifier: ref.specifier,
+      specifier,
+      url,
+    };
     if (target) {
       if (url !== pathToFileURL(target).href) {
         return fail(ref.at, "Node selected a different native output target");
       }
+      verifyLocalProfile(session, identity);
     } else {
       if (resolveESM(ref.specifier, ref.origin, ref.at) !== url) {
         return fail(
@@ -506,13 +538,7 @@ export function verifyRuntimeImports(
     }
     directExport(api, executable, bytes, ref.exportName, ref.at);
     return {
-      at: ref.at,
-      exportName: ref.exportName,
-      importer,
-      origin: ref.origin,
-      originalSpecifier: ref.specifier,
-      specifier,
-      url,
+      ...identity,
       local: ref.local,
       ...(!ref.local && {
         conditional: {
@@ -539,7 +565,9 @@ export function verifyRuntimeProof(proof: RuntimeProof, session: ConfiguredSessi
   ) {
     fail(proof.at, "runtime executable identity changed; retry the build");
   }
-  if (proof.conditional) {
+  if (proof.local) {
+    verifyLocalProfile(session, proof);
+  } else if (proof.conditional) {
     const configured = [
       ...new Set(session.base.parsedCommandLine.options.customConditions ?? []),
     ].sort();

@@ -7,21 +7,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const nativeImportConditions = new Set(["node", "import", "module-sync", "node-addons"]);
 
-/** Compare the native runtime condition profile with the selected config's
- * customConditions. Require an exact custom set, not a guessed interpretation
- * of NODE_OPTIONS or another resolution under altered hook conditions.
- *
+/** Observe the conditions on the actual ESM resolution from this importer,
+ * without guessing flags from NODE_OPTIONS or changing loader conditions.
  * Node caches a resolution by specifier and importer: overriding conditions in
  * a scoped hook can poison later native resolution even after deregistration.
  * This hook is purely observational and forwards the untouched context. */
-export function verifyImportConditions(
+export function observeImportConditions(
   specifier: string,
   importer: string,
   expectedUrl: string,
-  customConditions: readonly string[],
   at: string,
-  verifyOwner?: (conditions: readonly string[]) => void,
-): string | null | undefined {
+) {
   function fail(reason: string): never {
     throw new Error(`${at}: native ESM import: ${reason}`);
   }
@@ -56,22 +52,37 @@ export function verifyImportConditions(
       "Node did not resolve the supplied parent URL under the observable native import profile",
     );
   }
+  if (url !== expectedUrl) {
+    return fail("Node selected a different executable identity");
+  }
+  if (!observed.conditions.includes("node") || !observed.conditions.includes("import")) {
+    return fail("Node did not use its native ESM import conditions");
+  }
+  return observed;
+}
+
+/** A transported bare package requires exact custom-label agreement in
+ * addition to the declaration ownership check under Node's intrinsic labels. */
+export function verifyImportConditions(
+  specifier: string,
+  importer: string,
+  expectedUrl: string,
+  customConditions: readonly string[],
+  at: string,
+  verifyOwner?: (conditions: readonly string[]) => void,
+): string | null | undefined {
+  const observed = observeImportConditions(specifier, importer, expectedUrl, at);
   const actual = new Set(observed.conditions);
   const configured = new Set(customConditions);
   if (
-    !actual.has("node") ||
-    !actual.has("import") ||
     customConditions.some((condition) => !actual.has(condition)) ||
     observed.conditions.some(
       (condition) => !nativeImportConditions.has(condition) && !configured.has(condition),
     )
   ) {
-    return fail(
-      `native Node runtime conditions do not match the configured custom condition profile (Node: ${[...actual].sort().join(", ")}; config: ${[...configured].sort().join(", ")})`,
+    throw new Error(
+      `${at}: native ESM import: native Node runtime conditions do not match the configured custom condition profile (Node: ${[...actual].sort().join(", ")}; config: ${[...configured].sort().join(", ")})`,
     );
-  }
-  if (url !== expectedUrl) {
-    return fail("Node selected a different executable identity");
   }
   verifyOwner?.(observed.conditions);
   return observed.format;
