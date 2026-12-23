@@ -7,6 +7,14 @@ import type { CheckedCallee, Projection } from "./projection.ts";
 
 export const HOST_VIEW = "$mprog$host";
 export const CALLER_VIEW = "$mprog$caller";
+export function isEditorCompanion(name: string): boolean {
+  return (
+    name === HOST_VIEW ||
+    name === CALLER_VIEW ||
+    name === `${HOST_VIEW}$at` ||
+    name === `${CALLER_VIEW}$at`
+  );
+}
 
 export function editorSites(
   file: ast.SourceFile,

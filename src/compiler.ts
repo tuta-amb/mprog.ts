@@ -45,6 +45,7 @@ import type {
 } from "./compiler-types.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
+import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
@@ -206,6 +207,22 @@ function inspect(
       const sym = ast.isShorthandPropertyAssignment(parent)
         ? c.getShorthandAssignmentValueSymbol(parent)
         : c.getSymbolAtLocation(n);
+      if (
+        ast.isQualifiedName(parent) &&
+        parent.left === n &&
+        isEditorCompanion(parent.right.text)
+      ) {
+        // The editor companion is intentionally absent from the execution
+        // shim. Native recovery can return an error symbol here under a
+        // suppression directive. Resolve the actual scoped alias by the
+        // native qualification's meaning, not by its spelling: an ordinary
+        // local namespace/value shadow must keep its own properties.
+        const meaning = owningTypeQuery(n) ? SymbolFlags.Value : SymbolFlags.Namespace;
+        const scoped = c.resolveName(n.text, meaning | SymbolFlags.Alias, n);
+        if (scoped && bindings.has(scoped.id)) {
+          throw at(parent.right, "The mapper's private editor signature is not application syntax");
+        }
+      }
       const imported = sym && bindings.get(sym.id);
       if (imported && !(ast.isCallExpression(parent) && parent.expression === n)) {
         const query = owningTypeQuery(n);
