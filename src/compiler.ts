@@ -44,7 +44,7 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
-import { ConfiguredImports } from "./configured-links.ts";
+import { ConfiguredImports, unusedMarkedImports } from "./configured-links.ts";
 import {
   type ConfiguredSession,
   location as configuredLocation,
@@ -509,11 +509,39 @@ export async function compileProject(
     }
     if (runtimeImports) {
       runtimeImports.verify(project, ledger);
-      const dropped = runtimeImports.prune(project, ledger);
-      if (dropped.size) {
-        for (const [file, edits] of dropped) {
-          apply(file, edits);
+      // C's temporary call witnesses may still mention a runtime reference
+      // that a residual will drop. They are not published syntax or provenance.
+      if (!pending.length) {
+        const dropped = runtimeImports.prune(project, ledger);
+        if (dropped.size) {
+          for (const [file, edits] of dropped) {
+            apply(file, edits);
+          }
+          continue;
         }
+      }
+    }
+    // Only after the native authored view (including genuine unused imports)
+    // has passed can we erase bindings consumed by earlier macro expansion.
+    if (
+      native &&
+      authoredDeclarationsChecked &&
+      !pending.length &&
+      !erased &&
+      compilerOptions.noUnusedLocals
+    ) {
+      let changed = false;
+      for (const { file, parsed } of live) {
+        if (!native.graph.applications.has(file)) {
+          continue;
+        }
+        const edits = unusedMarkedImports(project, parsed);
+        if (edits.length) {
+          apply(file, edits);
+          changed = true;
+        }
+      }
+      if (changed) {
         continue;
       }
     }
@@ -953,6 +981,10 @@ export async function compileProject(
     }
     for (const { file, parsed } of live) {
       observations.verify(file, parsed, checker);
+    }
+    if (native && !erased && native.session.ordinaryRoots.length) {
+      erased = true;
+      continue;
     }
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);

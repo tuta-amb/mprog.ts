@@ -2,6 +2,7 @@ import * as ts from "typescript/ast";
 import type { Checker, Project } from "typescript/sync";
 import type { CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RuntimeOccurrence } from "./capture-types.ts";
+import { isMarked } from "./configured-native.ts";
 import { type RuntimeEdge, runtimeImport, runtimeReference } from "./configured-runtime.ts";
 import { requireSourceFile } from "./native-project.ts";
 
@@ -158,4 +159,64 @@ export class ConfiguredImports {
     }
     return removed;
   }
+}
+
+/** A previously used marked binding can become genuinely dead between two
+ * applications. Retain live native aliases (including erased callable queries)
+ * without introducing dead imports into a subsequent noUnusedLocals check. */
+export function unusedMarkedImports(project: Project, source: ts.SourceFile): CaptureEdit[] {
+  const imports = source.statements.filter(ts.isImportDeclaration).filter(isMarked);
+  if (!imports.length) {
+    return [];
+  }
+  const ids = new Set<number>();
+  function visit(n: ts.Node) {
+    if (ts.isImportDeclaration(n)) {
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      const s = binding(project.checker, n);
+      if (s) {
+        ids.add(s.id);
+      }
+    }
+    n.forEachChild(visit);
+  }
+  visit(source);
+  const edits: CaptureEdit[] = [];
+  for (const stmt of imports) {
+    const list = stmt.importClause?.namedBindings;
+    if (!list || !ts.isNamedImports(list)) {
+      continue;
+    }
+    const live = list.elements.map((i) => {
+      const s = project.checker.getSymbolAtLocation(i.name);
+      return !s || ids.has(s.id);
+    });
+    if (live.every(Boolean)) {
+      continue;
+    }
+    if (!live.some(Boolean)) {
+      edits.push({ start: stmt.getStart(), end: stmt.end, text: "export {};" });
+      continue;
+    }
+    for (let i = 0; i < live.length; ) {
+      if (live[i]) {
+        i++;
+        continue;
+      }
+      const first = i;
+      while (i < live.length && !live[i]) {
+        i++;
+      }
+      // Element.pos follows its preceding comma, keeping the untouched live
+      // element's trivia and native declaration identity in the capture ledger.
+      edits.push(
+        i < live.length
+          ? { start: list.elements[first].getStart(), end: list.elements[i].pos, text: "" }
+          : { start: list.elements[first - 1].end, end: list.elements[i - 1].end, text: "" },
+      );
+    }
+  }
+  return edits;
 }

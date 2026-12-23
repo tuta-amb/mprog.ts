@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { Project } from "typescript/sync";
@@ -14,6 +14,7 @@ import {
   sameFile,
   sourceLocation,
 } from "./configured-native.ts";
+import type { RuntimeProof } from "./configured-runtime.ts";
 
 interface Request {
   readonly config: string;
@@ -22,7 +23,7 @@ interface Request {
   readonly removedPaths: readonly string[];
   readonly verifyOutputRoot?: (root: string, inputs: Iterable<string>) => void;
 }
-interface Plan {
+export interface ConfiguredPlan {
   readonly kind: "ready";
   readonly files: ReadonlyMap<string, string>;
   readonly inputs: ReadonlySet<string>;
@@ -320,7 +321,7 @@ export function observeConfiguredProject(p: Project) {
   }
   for (const n of p.program.getSourceFileNames()) {
     const sf = source(p, n);
-    if (!sf.canonicalSourceFileName) {
+    if (!sf.canonicalSourceFileName && isAbsolute(n)) {
       inputs.add(n);
     }
     add([
@@ -366,15 +367,20 @@ export function checkedWorkerGraph(session: ConfiguredSession, expectedRevision:
 export interface ConfiguredCandidate {
   readonly revision: string;
   readonly expanded: readonly (readonly [file: string, text: string])[];
+  readonly runtimeProofs?: readonly RuntimeProof[];
 }
-interface ExpansionNeeded {
+export interface ExpansionNeeded {
+  readonly inputs: ReadonlySet<string>;
+  readonly outDir: string | undefined;
+  readonly declarationOnly: boolean;
+  readonly noEmit: boolean;
   readonly kind: "expansion";
   readonly revision: string;
 }
 export function planConfigured(
   r: Request,
   candidate?: ConfiguredCandidate,
-): Plan | ExpansionNeeded {
+): ConfiguredPlan | ExpansionNeeded {
   using session = openConfiguredProject(r.config, r.removedPaths);
   const p = session.base;
   const cfg = p.parsedCommandLine;
@@ -435,29 +441,36 @@ export function planConfigured(
       hasMarked(sf)
     );
   });
-  const graph = potential && discoverApplication(session);
+  // Explicit macro libraries are checked at their declared stage even if no
+  // application invokes them. Preparing a builder is never an initializer.
+  const libraries = ordinary.length !== roots.length;
+  const graph = (potential || libraries) && discoverApplication(session);
   const active = graph && [...graph.applications].some((n) => hasMarked(source(p, n)));
+  const needsWorker = graph && (active || libraries);
   checkTypes(p, active && graph ? graph.applications : undefined);
   const observation =
-    active || (r.build && !noEmit)
+    needsWorker || (r.build && !noEmit)
       ? observeConfiguredProject(p)
       : { inputs: new Set<string>(), revision: "" };
   if (candidate && candidate.revision !== observation.revision) {
     throw new Error("The original project revision changed during this expansion; retry.");
   }
-  if (active && graph) {
+  if (needsWorker && graph) {
     if (r.entry !== undefined && ![...graph.applications].some((n) => sameFile(n, r.entry ?? ""))) {
       throw new Error(
         `The selected project ${r.config} does not own ${r.entry} as an application source.`,
       );
     }
-    if (cfg.options.sourceMap || cfg.options.inlineSourceMap || cfg.options.declarationMap) {
+    if (
+      active &&
+      (cfg.options.sourceMap || cfg.options.inlineSourceMap || cfg.options.declarationMap)
+    ) {
       throw new Error(
         `${r.config}: source maps for transformed macro sources are not supported yet; no files were published.`,
       );
     }
     if (!candidate) {
-      return { kind: "expansion", revision: observation.revision };
+      return { kind: "expansion", ...observation, outDir, declarationOnly, noEmit };
     }
     const rows = new Map(candidate.expanded);
     if (
@@ -469,17 +482,21 @@ export function planConfigured(
         "The checked expansion does not cover exactly the selected application sources.",
       );
     }
-    const overlays = [...rows].filter(([n, text]) => text !== graph.sources.get(n));
-    using final = session.open(overlays, "application");
-    const app = session.select(final);
-    checkProject(app);
-    if (ordinary.length !== roots.length) {
-      // Both views carry exactly the same expanded application bytes. Their
-      // sole difference is native removal of the explicit build-only roots.
-      using all = session.open(overlays);
-      verifyCuts(session.select(all), app);
+    // A library-only project still verifies every macro; it has no application
+    // emit. Do not invent an empty tsconfig, which TypeScript reports as TS18002.
+    if (ordinary.length) {
+      const overlays = [...rows].filter(([n, text]) => text !== graph.sources.get(n));
+      using final = session.open(overlays, "application");
+      const app = session.select(final);
+      checkProject(app);
+      if (libraries) {
+        // Both views carry exactly the same expanded application bytes. Their
+        // sole difference is native removal of the explicit build-only roots.
+        using all = session.open(overlays);
+        verifyCuts(session.select(all), app);
+      }
+      planFrom(app);
     }
-    planFrom(app);
   } else if (candidate) {
     throw new Error("The original project no longer requires this expansion; retry.");
   } else if (ordinary.length === roots.length) {
