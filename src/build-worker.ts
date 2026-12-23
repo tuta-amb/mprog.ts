@@ -460,10 +460,6 @@ async function execute(message: unknown) {
           verifyRuntimeProof(proof);
         }
       }
-      if (message.candidate?.hostExecutable) {
-        const { verifyHostObservations } = await import("./configured-host-loader.ts");
-        verifyHostObservations(message.candidate.hostExecutable);
-      }
       reply = {
         v: 1,
         kind: "configured-plan",

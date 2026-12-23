@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import * as ts from "typescript/ast";
 import { type API, ModuleKind, type Project } from "typescript/sync";
+import { verifyImportConditions } from "./configured-conditions.ts";
 import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
 import { isMarked, sameFile } from "./configured-native.ts";
 
@@ -76,7 +77,10 @@ function nodeResolve(specifier: string, importer: string, at: string): string {
   }
   return parsed.href;
 }
-export function verifyHostObservations(evidence: HostExecutableEvidence): void {
+export function verifyHostObservations(
+  evidence: HostExecutableEvidence,
+  customConditions: readonly string[],
+): void {
   for (const entry of evidence.files) {
     if (revision(entry.path) !== entry.revision) {
       throw new Error(`${entry.path}: an ordinary executable build dependency changed; retry.`);
@@ -85,6 +89,15 @@ export function verifyHostObservations(evidence: HostExecutableEvidence): void {
   for (const entry of evidence.resolutions) {
     if (nodeResolve(entry.specifier, entry.importer, entry.importer) !== entry.url) {
       throw new Error(`${entry.importer}: ordinary executable module resolution changed; retry.`);
+    }
+    if (!isBuiltin(entry.url)) {
+      verifyImportConditions(
+        entry.specifier,
+        entry.importer,
+        entry.url,
+        customConditions,
+        entry.importer,
+      );
     }
   }
 }
@@ -245,6 +258,18 @@ export class ConfiguredHostLoader implements Disposable {
   }
   #resolve(specifier: string, importer: string, at: string) {
     const url = nodeResolve(specifier, importer, at);
+    if (!isBuiltin(url)) {
+      // One physical package may contain distinct, individually well-typed
+      // editions. Its parent directory or a matching URL is not a condition
+      // witness for the declaration admitted by the configured checker.
+      verifyImportConditions(
+        specifier,
+        importer,
+        url,
+        this.#project.parsedCommandLine.options.customConditions ?? [],
+        at,
+      );
+    }
     const key = JSON.stringify([specifier, importer]);
     const prior = this.#resolutions.get(key);
     if (prior && prior.url !== url) {
@@ -493,7 +518,10 @@ export class ConfiguredHostLoader implements Disposable {
         if (!planned) {
           return reject(at, "ordinary dependency was not certified before initialization");
         }
-        verifyHostObservations(this.observations());
+        verifyHostObservations(
+          this.observations(),
+          this.#project.parsedCommandLine.options.customConditions ?? [],
+        );
         if (!this.#hooks) {
           this.#hooks = registerHooks({
             resolve: (specifier, context, next) => {

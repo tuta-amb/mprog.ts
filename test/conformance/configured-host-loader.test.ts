@@ -39,7 +39,7 @@ function runHost(
       if(mutate){
         const evidence=registry.observations();
         writeFileSync(mutate,"{}");
-        verifyHostObservations(evidence);
+        verifyHostObservations(evidence,session.base.parsedCommandLine.options.customConditions ?? []);
       }
       console.log(JSON.stringify({value,events:globalThis.${flag}??[]}));
     }catch(e){

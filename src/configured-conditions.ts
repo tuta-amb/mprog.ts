@@ -14,24 +14,30 @@ const nativeImportConditions = new Set(["node", "import", "module-sync", "node-a
  * Node caches a resolution by specifier and importer: overriding conditions in
  * a scoped hook can poison later native resolution even after deregistration.
  * This hook is purely observational and forwards the untouched context. */
-export function verifyConditionalResolution(
+export function verifyImportConditions(
   specifier: string,
   importer: string,
   expectedUrl: string,
-  declaration: string,
   customConditions: readonly string[],
   at: string,
-): string {
+): string | null | undefined {
   function fail(reason: string): never {
-    throw new Error(`${at}: ordinary conditional package: ${reason}`);
+    throw new Error(`${at}: native ESM import: ${reason}`);
   }
   const parent = pathToFileURL(importer);
   let observed: { conditions: readonly string[]; format: string | null | undefined } | undefined;
   const hooks = registerHooks({
     resolve(spec, context, nextResolve) {
+      const selected = spec === specifier && String(context.parentURL) === parent.href;
+      if (selected) {
+        // Node can return the URL of a not-yet-existing output by recovering
+        // its native ERR_MODULE_NOT_FOUND. The resolver's incoming conditions
+        // still apply. That URL alone is never proof of bytes or format.
+        observed = { conditions: [...context.conditions], format: undefined };
+      }
       const result = nextResolve(spec, context);
-      if (spec === specifier && String(context.parentURL) === parent.href) {
-        observed = { conditions: [...context.conditions], format: result.format };
+      if (selected && observed) {
+        observed.format = result.format;
       }
       return result;
     },
@@ -66,13 +72,30 @@ export function verifyConditionalResolution(
   if (url !== expectedUrl) {
     return fail("Node selected a different executable identity");
   }
-  const parsed = new URL(url);
+  return observed.format;
+}
+
+/** A mapped signature admits an ordinary value only with an existing ESM
+ * implementation in the exact named package. Transported ordinary declarations
+ * and prospective local products use the condition witness independently. */
+export function verifyConditionalResolution(
+  specifier: string,
+  importer: string,
+  expectedUrl: string,
+  declaration: string,
+  customConditions: readonly string[],
+  at: string,
+): string {
+  function fail(reason: string): never {
+    throw new Error(`${at}: ordinary conditional package: ${reason}`);
+  }
+  const format = verifyImportConditions(specifier, importer, expectedUrl, customConditions, at);
+  const parsed = new URL(expectedUrl);
   if (
     parsed.protocol !== "file:" ||
     parsed.search ||
     parsed.hash ||
-    !/\.m?js$/u.test(parsed.pathname) ||
-    observed.format !== "module"
+    !/\.m?js$/u.test(parsed.pathname)
   ) {
     return fail("the native executable is not an ordinary ESM JavaScript file");
   }
@@ -80,10 +103,13 @@ export function verifyConditionalResolution(
   if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
     return fail("the native executable is missing or not a regular file");
   }
+  if (format !== "module") {
+    return fail("the native executable is not an ordinary ESM JavaScript file");
+  }
   // Node identifies the named package and the actual physical declaration and
   // executable scopes. A path alias or a distinct installed copy is not the
   // same package. The first profile requires both files in one package scope.
-  const named = findPackageJSON(specifier, parent);
+  const named = findPackageJSON(specifier, pathToFileURL(importer));
   const typed = findPackageJSON(pathToFileURL(realpathSync.native(declaration)));
   const executable = findPackageJSON(pathToFileURL(realpathSync.native(file)));
   if (
