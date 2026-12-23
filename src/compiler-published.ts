@@ -1,26 +1,96 @@
 import { SourceMap } from "node:module";
 import { dirname, resolve } from "node:path";
 import * as ast from "typescript/ast";
-import type { API, Program } from "typescript/sync";
+import { createFileSystem } from "typescript/fs";
+import {
+  type API,
+  type Checker,
+  type Symbol as NativeSymbol,
+  type Program,
+  SymbolFlags,
+} from "typescript/sync";
+import type { CaptureLedger } from "./capture.ts";
+import { firstProject } from "./native-project.ts";
 
-/** The name of a real declaration, not a property read or an arbitrary use. */
 export function namedTypeSite(n: ast.Node): n is ast.DeclarationName {
   return ast.isDeclarationName(n) && "name" in n.parent && n.parent.name === n;
 }
+function nameOf(node: ast.Node) {
+  if ("name" in node && node.name) {
+    return node.forEachChild((child) =>
+      child === node.name && ast.isDeclarationName(child) ? child : undefined,
+    );
+  }
+}
+function unalias(checker: Checker, s: NativeSymbol) {
+  return s.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
+}
+interface PublishedSyntax {
+  readonly api: API;
+  readonly file: string;
+  readonly source: string;
+  readonly kind: ast.SyntaxKind;
+  readonly start: number;
+  readonly end: number;
+}
+interface Fragment {
+  readonly owner: ast.Node;
+  readonly syntax: PublishedSyntax;
+  guarded: boolean;
+}
+type Shape = [ast.SyntaxKind, string | Shape[]];
+function nativeShape(fragment: PublishedSyntax) {
+  using lease = fragment.api.createSourceFile(fragment.file, fragment.source);
+  const file = lease.sourceFile;
+  for (
+    let n: ast.Node | undefined = ast.getTokenAtPosition(file, fragment.start);
+    n;
+    n = n.parent
+  ) {
+    if (n.kind === fragment.kind && n.getStart() === fragment.start && n.end === fragment.end) {
+      const shape = (node: ast.Node): Shape => {
+        // Ignore only the grammar's transparent type wrapper, not parentheses
+        // in text: (A|B)[] and A|B[] have different enclosing native nodes.
+        if (ast.isParenthesizedTypeNode(node)) {
+          return shape(node.type);
+        }
+        const children = node.getChildren();
+        return [node.kind, children.length ? children.map(shape) : node.getText()];
+      };
+      return JSON.stringify(shape(n));
+    }
+  }
+}
+function unchanged(a: PublishedSyntax, b: PublishedSyntax) {
+  if (a.source.slice(a.start, a.end) === b.source.slice(b.start, b.end)) {
+    return true;
+  }
+  const old = nativeShape(a);
+  return old !== undefined && old === nativeShape(b);
+}
+interface PublishedView {
+  readonly names: ReadonlySet<ast.DeclarationName>;
+  readonly fragments: readonly Fragment[];
+}
 
-/** Ask TypeScript which declarations and inputs its consumers can see.
- * A published type may depend on a private local, or expose one through a
- * parameter, protected field or implicit constructor property. The emitter,
- * not source visibility flags or an independent declaration graph, decides. */
+export type ReadPublication = (
+  source: ast.SourceFile,
+  exported: ReadonlySet<number>,
+) => PublishedView | undefined;
+
+/** TypeScript decides everything consumers can see, including private locals
+ * behind type queries and public parameters on otherwise private fields. */
 export function publishedTypes(
   source: ast.SourceFile,
+  checker: Checker,
   exported: ReadonlySet<number>,
   declarations: () => Program,
   api: API,
-): ReadonlySet<ast.DeclarationName> | undefined {
+): PublishedView | undefined {
   const names = new Set<ast.DeclarationName>();
+  const fragments: Fragment[] = [];
   if (!exported.size) {
-    return names;
+    return { names, fragments };
   }
   const program = declarations();
   const output = program.getDeclarationEmit([source.fileName]).outputFiles;
@@ -30,19 +100,33 @@ export function publishedTypes(
       continue;
     }
     const map = new SourceMap(JSON.parse(encoded.text));
-    using lease = api.createSourceFile(file, result.text);
-    const emitted = lease.sourceFile;
-    const authoredDefault = source.statements.find(ast.isExportAssignment);
+    // The binder, not a name table, identifies merged/synthetic declaration
+    // owners. No libraries, dependency resolution, type checking or emit is
+    // needed in this declaration-only view.
+    using view = api.createSnapshot({
+      fileSystem: createFileSystem([[file, result.text]]),
+      createPrograms: [
+        { rootFiles: [file], compilerOptions: { noLib: true, noResolve: true, types: [] } },
+      ],
+    });
+    const facade = firstProject(view);
+    const emitted = facade.program.getSourceFile(file);
+    if (!emitted) {
+      return;
+    }
+    const sourceFile = emitted;
+    const originalDefault = source.statements.find(ast.isExportAssignment);
     const projectedDefault = emitted.statements.find(ast.isExportAssignment);
     const temporary =
-      authoredDefault &&
-      !ast.isIdentifier(authoredDefault.expression) &&
+      originalDefault &&
+      !ast.isIdentifier(originalDefault.expression) &&
       projectedDefault &&
       ast.isIdentifier(projectedDefault.expression)
         ? projectedDefault.expression.text
         : undefined;
-    function original(name: ast.DeclarationName): ast.DeclarationName | undefined {
-      const at = emitted.getLineAndCharacterOfPosition(name.getStart());
+
+    function exact(name: ast.Node): ast.Node | undefined {
+      const at = sourceFile.getLineAndCharacterOfPosition(name.getStart());
       const edge = map.findEntry(at.line, at.character);
       if (
         !("originalSource" in edge) ||
@@ -58,47 +142,188 @@ export function publishedTypes(
         return;
       }
       const pos = source.getPositionOfLineAndCharacter(edge.originalLine, edge.originalColumn);
-      // A computed name or binding pattern begins at its opening token, not
-      // at the inner identifier. Only climb nodes starting at that exact edge.
+      // For a computed name the exact edge is the opening bracket. Never
+      // accept the preceding source-map segment or a same-named local.
       for (
-        let n: ast.Node | undefined = ast.getTokenAtPosition(source, pos);
-        n && n.getStart() === pos;
-        n = n.parent
+        let id: ast.Node | undefined = ast.getTokenAtPosition(source, pos);
+        id && id.getStart() === pos;
+        id = id.parent
       ) {
-        if (namedTypeSite(n) && (n.kind === name.kind || n.getText() === name.getText())) {
-          return n;
+        if (id.kind !== name.kind) {
+          continue;
+        }
+        // A binding pattern is a collection of names, not a single symbol.
+        // TypeScript may reformat it and omit defaults in a declaration. The
+        // exact opening token locates the pattern; each published binding is
+        // also checked at its own exact native source-map edge.
+        if (ast.isBindingPattern(id) || id.getText() === name.getText()) {
+          return id;
         }
       }
     }
+
+    // Some callable objects have no source-map entry even for the synthesized
+    // function/namespace. An actual export or mapped type query can bind the
+    // two module symbols; the spelling of a private declaration is not proof.
+    const owners = new Map<number, { id: number; name: ast.DeclarationName } | null>();
+    let indexed = false;
+    const pair = (out: NativeSymbol | undefined, original: NativeSymbol | undefined) => {
+      if (!out || !original) {
+        return;
+      }
+      const target = unalias(checker, original);
+      const d = target.valueDeclaration?.resolve() ?? target.declarations[0]?.resolve();
+      const name = d && d.getSourceFile() === source && nameOf(d);
+      const destination = unalias(facade.checker, out);
+      if (name && destination.declarations.length) {
+        const earlier = owners.get(destination.id);
+        // An unresolved alias or two contradictory original symbols cannot
+        // certify a synthesized declaration, even when their names coincide.
+        if (earlier === undefined) {
+          owners.set(destination.id, { id: target.id, name });
+        } else if (earlier !== null && earlier.id !== target.id) {
+          owners.set(destination.id, null);
+        }
+      }
+    };
+    function bound(name: ast.DeclarationName) {
+      if (!indexed) {
+        indexed = true;
+        const out = facade.checker.getSymbolAtLocation(sourceFile);
+        const original = checker.getSymbolAtLocation(source);
+        if (out && original) {
+          const byExport = new Map(checker.getExportsOfModule(original).map((s) => [s.name, s]));
+          for (const s of facade.checker.getExportsOfModule(out)) {
+            pair(s, byExport.get(s.name));
+          }
+        }
+        const scan = (n: ast.Node) => {
+          if (ast.isIdentifier(n)) {
+            const at = exact(n);
+            if (at && ast.isIdentifier(at)) {
+              pair(facade.checker.getSymbolAtLocation(n), checker.getSymbolAtLocation(at));
+            }
+          }
+          n.forEachChild(scan);
+        };
+        scan(sourceFile);
+      }
+      const symbol = facade.checker.getSymbolAtLocation(name);
+      return symbol && owners.get(unalias(facade.checker, symbol).id)?.name;
+    }
+
     let valid = true;
-    function visit(n: ast.Node, withinType: boolean) {
-      // Private class state without an emitted type is not a consumer fact.
-      // A literal constant can be emitted as an initializer instead of : T.
-      if (namedTypeSite(n)) {
-        const decl = n.parent;
-        if (
-          ast.isVariableDeclaration(decl) ||
-          ("type" in decl && decl.type) ||
-          ("initializer" in decl && decl.initializer)
-        ) {
-          const target = original(n);
-          if (target) {
-            names.add(target);
-          } else if (
-            !withinType &&
-            !(ast.isIdentifier(n) && ast.isVariableDeclaration(decl) && n.text === temporary)
-          ) {
-            // Anonymous type serialization can synthesize unanchored labels
-            // inside a mapped public type. Its enclosing declaration owns the
-            // native type. A public declaration itself may not borrow a label.
+    function visit(n: ast.Node, parent?: Fragment) {
+      const name = nameOf(n);
+      // Private class state emitted with no type is not observable. A literal
+      // may be published as an initializer rather than a type annotation.
+      const typed =
+        ast.isVariableDeclaration(n) ||
+        ast.isBindingElement(n) ||
+        ("type" in n && !!n.type) ||
+        ("initializer" in n && !!n.initializer);
+      let scope = parent;
+      if (name) {
+        const at = exact(name);
+        const mapped = at && namedTypeSite(at) ? at : undefined;
+        const def =
+          ast.isVariableDeclaration(n) && ast.isIdentifier(name) && name.text === temporary
+            ? originalDefault
+            : undefined;
+        const owner =
+          mapped ??
+          def ??
+          (!parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
+        if (owner) {
+          scope = {
+            owner,
+            syntax: {
+              api,
+              file,
+              source: result.text,
+              kind: n.kind,
+              start: n.getStart(),
+              end: n.end,
+            },
+            guarded: typed && !mapped && !def,
+          };
+          fragments.push(scope);
+          if (typed && mapped) {
+            names.add(mapped);
+          }
+        } else if (typed) {
+          if (scope) {
+            scope.guarded = true;
+          } else {
             valid = false;
           }
         }
       }
-      const nested = withinType || ast.isTypeNode(n);
-      n.forEachChild((child) => visit(child, nested));
+      n.forEachChild((child) => visit(child, scope));
     }
-    visit(emitted, false);
-    return valid ? names : undefined;
+    visit(sourceFile);
+    return valid ? { names, fragments } : undefined;
+  }
+}
+
+/** A serializer can synthesize a consumer-visible member with no source
+ * token (for example an anonymous class's public field). Retain the native
+ * emitted declaration under its authenticated owner, including overload
+ * order, and check it once against the final native consumer interface. */
+export class PublishedFragments {
+  readonly #ledger: CaptureLedger;
+  readonly #before = new Map<
+    string,
+    Map<string, { parts: PublishedSyntax[]; at: ReturnType<CaptureLedger["origin"]> }>
+  >();
+  constructor(ledger: CaptureLedger) {
+    this.#ledger = ledger;
+  }
+  #key(f: Fragment) {
+    return `${this.#ledger.declarationId(f.owner)}/${f.syntax.kind}`;
+  }
+  #groups(file: string, view: PublishedView, required: { has(key: string): boolean }) {
+    const groups = new Map<
+      string,
+      { parts: PublishedSyntax[]; at: ReturnType<CaptureLedger["origin"]> }
+    >();
+    for (const f of view.fragments) {
+      const key = this.#key(f);
+      if (!required.has(key)) {
+        continue;
+      }
+      const g = groups.get(key) ?? { parts: [], at: this.#ledger.origin(file, f.owner.getStart()) };
+      g.parts.push(f.syntax);
+      groups.set(key, g);
+    }
+    return groups;
+  }
+  remember(file: string, view: PublishedView) {
+    const keys = new Set(view.fragments.filter((f) => f.guarded).map((f) => this.#key(f)));
+    if (keys.size) {
+      this.#before.set(file, this.#groups(file, view, keys));
+    }
+  }
+  verify(file: string, current: () => PublishedView | undefined) {
+    const previous = this.#before.get(file);
+    if (!previous) {
+      return;
+    }
+    const view = current();
+    const now = view && this.#groups(file, view, previous);
+    for (const [key, old] of previous) {
+      const actual = now?.get(key);
+      if (
+        actual &&
+        actual.parts.length === old.parts.length &&
+        actual.parts.every((row, i) => unchanged(old.parts[i], row))
+      ) {
+        continue;
+      }
+      const at = actual?.at ?? old.at;
+      throw new Error(
+        `${at.file}:${at.line}:${at.column}: Macro expansion changed a native published declaration containing generated type syntax.`,
+      );
+    }
   }
 }

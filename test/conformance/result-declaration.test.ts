@@ -804,6 +804,16 @@ test("native published fields and parameters keep their actual caller and subcla
       'import {Store,slot} from "./main.js"; const v:"active"=new Store()[slot];',
     ],
     [
+      "getter result",
+      "export class Store{get snapshot(){return snap;}}",
+      'import {Store} from "./main.js"; const v:"active"=new Store().snapshot;',
+    ],
+    [
+      "method result",
+      "export class Store{read(){return snap;}}",
+      'import {Store} from "./main.js"; const v:"active"=new Store().read();',
+    ],
+    [
       "function parameter",
       "export function f(arg=snap):number{return 42;}",
       'import {f} from "./main.js"; f("active");',
@@ -853,4 +863,120 @@ test("native published fields and parameters keep their actual caller and subcla
   const client =
     'import {Store} from "./main.js";const s=Store.create(); const v:"idle"|"active"=s.value; s.read("active"); s.read("idle");';
   assert.deepEqual(consume(declarations((await build(stable, false)).expanded), client), []);
+});
+
+test("unmapped anonymous class members remain part of their native published declaration", async () => {
+  const ref = "declare function drop(v:string):number;\n";
+  const prefix = 'let mode:"a"|"b"="a";drop(mode="b");const snap=mode;';
+  const make = (keep: boolean) =>
+    `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${keep ? "(~{v},0)" : "0"}};}`;
+  for (const [api, client] of [
+    [
+      "export const Store=class{ readonly field=snap; static readonly stat=snap; };",
+      'import {Store} from "./main.js";const x:"b"=new Store().field,y:"b"=Store.stat;',
+    ],
+    [
+      "export function make(){return new class{readonly field=snap;};}",
+      'import {make} from "./main.js";const x:"b"=make().field;',
+    ],
+  ] as const) {
+    assert.deepEqual(consume(declarations({ "main.ts": ref + prefix + api }), client), []);
+    assert.ok(
+      consume(
+        declarations({ "main.ts": prefix.replace('drop(mode="b");', "0;") + api }),
+        client,
+      ).some((d) => d.code === 2322),
+    );
+    const build = (keep: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: { "main.ts": marked("drop") + prefix + api, "ops.tmacro": make(keep) },
+      });
+    await assert.rejects(build(false), /main\.ts:\d+:\d+:.*(?:published|native)/iu);
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+  // Deleting parentheses in strings would conflate these declarations.
+  // The native parse keeps array-of-union apart from union-with-array.
+  const selected =
+    "const choices={a:[] as (1|2)[], b:1 as 1|2[]}; const group=choices[mode]; export function make(){return new class{readonly field=group;};}";
+  const accept = 'import {make} from "./main.js"; const v:1|2[]=make().field;';
+  assert.deepEqual(consume(declarations({ "main.ts": ref + prefix + selected }), accept), []);
+  assert.ok(
+    consume(
+      declarations({ "main.ts": prefix.replace('drop(mode="b");', "0;") + selected }),
+      accept,
+    ).some((d) => d.code === 2322),
+  );
+  const shapeBuild = (keep: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: { "main.ts": marked("drop") + prefix + selected, "ops.tmacro": make(keep) },
+    });
+  await assert.rejects(shapeBuild(false), /published|native/iu);
+  assert.deepEqual(consume(declarations((await shapeBuild(true)).expanded), accept), []);
+  const wide = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts":
+        marked("drop") + prefix + 'export const Store=class{readonly field:"a"|"b"=snap;};',
+      "ops.tmacro": make(false),
+    },
+  });
+  assert.deepEqual(
+    consume(
+      declarations(wide.expanded),
+      'import {Store} from "./main.js"; const v:"a"|"b"=new Store().field;',
+    ),
+    [],
+  );
+});
+
+test("native callable-object publications keep behavior and inferred assignment properties", async (t) => {
+  const state = 'let mode:"a"|"b"="a";drop(mode="b");';
+  const ref = "declare function drop(v:string):number;\n";
+  const op = (preserve: boolean) =>
+    `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${preserve ? "(~{v},0)" : "0"}};}`;
+  for (const [body, client] of [
+    [
+      'export function config(){return "ok";}config.version=mode as typeof mode;',
+      'import {config} from "./main.js";const v:"b"=config.version;config();',
+    ],
+    [
+      'export const config=()=>"ok";config.version=mode as typeof mode;',
+      'import {config} from "./main.js";const v:"b"=config.version;config();',
+    ],
+    [
+      'const config=()=>"ok";config.version=mode as typeof mode;export {config as feature};',
+      'import {feature} from "./main.js";const v:"b"=feature.version;feature();',
+    ],
+    [
+      'const config=()=>"ok";config.version=mode as typeof mode;export type Shape=typeof config;',
+      'import type {Shape} from "./main.js";declare const c:Shape;const v:"b"=c.version;c();',
+    ],
+  ] as const) {
+    assert.deepEqual(consume(declarations({ "main.ts": ref + state + body }), client), []);
+    assert.ok(
+      consume(
+        declarations({ "main.ts": state.replace('drop(mode="b");', "0;") + body }),
+        client,
+      ).some((d) => d.code === 2322),
+    );
+    const build = (preserve: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: { "main.ts": marked("drop") + state + body, "ops.tmacro": op(preserve) },
+      });
+    await assert.rejects(build(false), /main\.ts:\d+:\d+:.*(?:published|native)/iu);
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+  const stable = buildFixture(t, {
+    "ops.tmacro": op(false),
+    "main.ts":
+      marked("drop") +
+      state +
+      'export const config=()=>"ok";config.version=3;console.log(config(),config.version);',
+  });
+  const built = stable.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(stable.app().stdout.trim(), "ok 3");
 });

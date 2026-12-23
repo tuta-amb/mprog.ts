@@ -33,7 +33,7 @@ import {
   verifyBoundaries,
 } from "./compiler-proof.ts";
 import { publicTypeBoundary } from "./compiler-public-types.ts";
-import { publishedTypes } from "./compiler-published.ts";
+import { publishedTypes, type ReadPublication } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
@@ -657,28 +657,26 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       diagnostics(program.getSemanticDiagnostics());
     }
     const verifyAlias = attest(plans, active)?.check;
-    // Only an original module baseline needs declaration maps; normal checks
-    // and emission retain their options. Share the exact native snapshot for
-    // all baselines first observed together, then release it before builders.
-    let declarationView: ReturnType<typeof open> | undefined;
-    const publication = () => {
-      declarationView ??= open(entries, true);
-      return firstProject(declarationView).program;
+    // Baselines share one lazy proof-only emit snapshot. Only an originally
+    // unanchored public type needs a second emission at the final boundary.
+    const withPublication = (run: (read: ReadPublication) => void) => {
+      let view: ReturnType<typeof open> | undefined;
+      const publication = () => {
+        view ??= open(entries, true);
+        return firstProject(view).program;
+      };
+      try {
+        run((source, exported) => publishedTypes(source, checker, exported, publication, api));
+      } finally {
+        view?.[Symbol.dispose]();
+      }
     };
-    try {
+    withPublication((read) => {
       for (const plan of plans) {
         observations.recordReceivers(plan.calls.keys(), checker);
-        observations.record(
-          plan.file,
-          plan.calls.keys(),
-          checker,
-          proof?.operand,
-          (source, exported) => publishedTypes(source, exported, publication, api),
-        );
+        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read);
       }
-    } finally {
-      declarationView?.[Symbol.dispose]();
-    }
+    });
     if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
         program,
@@ -897,9 +895,11 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       erased = true;
       continue;
     }
-    for (const { file, parsed } of live) {
-      observations.verify(file, parsed, checker);
-    }
+    withPublication((read) => {
+      for (const { file, parsed } of live) {
+        observations.verify(file, parsed, checker, read);
+      }
+    });
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
     for (const p of plans) {

@@ -9,7 +9,7 @@ import {
 import type { CaptureLedger } from "./capture.ts";
 import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
-import { namedTypeSite } from "./compiler-published.ts";
+import { namedTypeSite, PublishedFragments, type ReadPublication } from "./compiler-published.ts";
 import type { PendingResult } from "./compiler-result-stack.ts";
 import { firstProject } from "./native-project.ts";
 
@@ -112,7 +112,9 @@ export class NativeObservations {
   readonly #receivers = new Map<string, ReadonlySet<string>>();
   readonly #deferredMethods = new Map<string, string>();
   readonly #ledger: CaptureLedger;
+  readonly #fragments: PublishedFragments;
   constructor(ledger: CaptureLedger) {
+    this.#fragments = new PublishedFragments(ledger);
     this.#ledger = ledger;
   }
   /** Only the successful native callable proof may carry a canonical
@@ -487,10 +489,7 @@ export class NativeObservations {
     calls: Iterable<ast.CallExpression>,
     checker: Checker,
     scope: { readonly start: number; readonly end: number } | undefined,
-    published: (
-      source: ast.SourceFile,
-      exported: ReadonlySet<number>,
-    ) => ReadonlySet<ast.DeclarationName> | undefined,
+    published: ReadPublication,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -507,7 +506,8 @@ export class NativeObservations {
           `${at.file}:${at.line}:${at.column}: Cannot verify this module's native published declarations.`,
         );
       }
-      for (const name of visible) {
+      this.#fragments.remember(file, visible);
+      for (const name of visible.names) {
         const owner = name.parent;
         if (binding(owner)) {
           if (
@@ -551,7 +551,7 @@ export class NativeObservations {
       }
     }
   }
-  verify(file: string, source: ast.SourceFile, checker: Checker) {
+  verify(file: string, source: ast.SourceFile, checker: Checker, published: ReadPublication) {
     if (!this.#seen.size) {
       return;
     }
@@ -569,5 +569,6 @@ export class NativeObservations {
       }
     };
     visit(source);
+    this.#fragments.verify(file, () => published(source, exportedSymbols(source, checker)));
   }
 }
