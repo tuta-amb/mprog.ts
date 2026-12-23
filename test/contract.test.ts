@@ -467,10 +467,11 @@ for (const [label, declaration, arg, target, callerGuard] of [
   ],
   [
     "module augmentation",
-    'declare module "mprog.ts/meta" { interface Type<T> { inventedField:string } }',
+    // Type is a discriminated alias. Exercise a genuine native interface merge.
+    'declare module "mprog.ts/meta" { interface Identifier { inventedField:string } }',
     "number",
     '"mprog.ts/meta"',
-    '// @ts-expect-error the canonical reflection API has no such field\ntype Leaked = import("mprog.ts/meta").Type<number>["inventedField"];',
+    '// @ts-expect-error the canonical reflection API has no such field\ntype Leaked = import("mprog.ts/meta").Identifier["inventedField"];',
   ],
 ] as const) {
   test(`a ${label} cannot change the caller's type environment through either macro view`, () => {
