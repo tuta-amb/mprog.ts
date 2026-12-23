@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import * as ts from "typescript/ast";
 import { type API, ModuleKind, type Project } from "typescript/sync";
+import { namedValues } from "./configured-ambient-profile.ts";
 import { verifyImportConditions } from "./configured-conditions.ts";
 import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
 import { type ConfiguredSession, isMarked, sameFile } from "./configured-native.ts";
@@ -24,6 +25,7 @@ export interface HostObservation {
   readonly revision: string | null;
 }
 export interface HostResolution {
+  readonly names?: readonly string[];
   readonly specifier: string;
   readonly importer: string;
   readonly url: string;
@@ -103,7 +105,8 @@ export function verifyHostObservations(
             entry.importer,
             actual,
             entry.importer,
-            false,
+            entry.names !== undefined,
+            entry.names,
           ),
       );
     }
@@ -124,9 +127,12 @@ function relativeSpecifier(text: string) {
   return text.startsWith("./") || text.startsWith("../");
 }
 
+function unionNames(a: readonly string[] | undefined, b: readonly string[] | undefined) {
+  return a && b ? [...new Set([...a, ...b])].sort() : undefined;
+}
 function staticEdges(api: API, path: string, text: string, at: string) {
   using parsed = api.createSourceFile(path, text);
-  const edges: string[] = [];
+  const edges = new Map<string, readonly string[] | undefined>();
   const exports = new Set<string>();
   function visit(n: ts.Node, inFunction = false) {
     // Native require(ESM) has a different return value for the special
@@ -190,7 +196,9 @@ function staticEdges(api: API, path: string, text: string, at: string) {
       if (n.attributes || !ts.isStringLiteral(n.moduleSpecifier)) {
         reject(at, "unsupported ordinary ESM import attributes or module specifier");
       }
-      edges.push(n.moduleSpecifier.text);
+      const name = n.moduleSpecifier.text;
+      const linked = namedValues(n);
+      edges.set(name, edges.has(name) ? unionNames(edges.get(name), linked) : linked);
     }
     n.forEachChild((child) =>
       visit(child, inFunction || (ts.isFunctionLike(n) && !ts.isComputedPropertyName(child))),
@@ -266,7 +274,13 @@ export class ConfiguredHostLoader implements Disposable {
       throw new Error(`${path}: native package scope is not the verified physical scope`);
     }
   }
-  #resolve(specifier: string, importer: string, at: string, typed = false) {
+  #resolve(
+    specifier: string,
+    importer: string,
+    at: string,
+    typed = false,
+    names?: readonly string[],
+  ) {
     const url = nodeResolve(specifier, importer, at);
     if (!isBuiltin(url)) {
       // One physical package may contain distinct, individually well-typed
@@ -278,7 +292,8 @@ export class ConfiguredHostLoader implements Disposable {
         url,
         this.#project.parsedCommandLine.options.customConditions ?? [],
         at,
-        (actual) => this.#session.verifyImportProfile(specifier, importer, actual, at, typed),
+        (actual) =>
+          this.#session.verifyImportProfile(specifier, importer, actual, at, typed, names),
       );
     }
     const key = JSON.stringify([specifier, importer]);
@@ -286,7 +301,8 @@ export class ConfiguredHostLoader implements Disposable {
     if (prior && prior.url !== url) {
       reject(at, "native Node executable resolution changed");
     }
-    this.#resolutions.set(key, { specifier, importer, url });
+    const selected = prior ? unionNames(prior.names, names) : names;
+    this.#resolutions.set(key, { specifier, importer, url, ...(selected && { names: selected }) });
     return url;
   }
   #remember(url: string, text: string, exports: Set<string>, at: string) {
@@ -316,7 +332,7 @@ export class ConfiguredHostLoader implements Disposable {
     const text = this.#read(file);
     const checked = staticEdges(this.#api, file, text, at);
     const module = this.#remember(url, text, checked.exports, at);
-    for (const specifier of checked.edges) {
+    for (const specifier of checked.edges.keys()) {
       const target = this.#resolve(specifier, file, at);
       module.edges.set(specifier, this.#external(target, at));
     }
@@ -340,7 +356,12 @@ export class ConfiguredHostLoader implements Disposable {
     }
     return direct;
   }
-  #link(spec: ts.StringLiteralLikeNode, origin: string, at: string): Link {
+  #link(
+    spec: ts.StringLiteralLikeNode,
+    origin: string,
+    at: string,
+    names?: readonly string[],
+  ): Link {
     const { program } = this.#project;
     if (isBuiltin(spec.text)) {
       const builtin = this.#resolve(spec.text, origin, at);
@@ -355,7 +376,7 @@ export class ConfiguredHostLoader implements Disposable {
       }
       return this.#local(target, at);
     }
-    const url = this.#resolve(spec.text, origin, at, true);
+    const url = this.#resolve(spec.text, origin, at, true, names);
     if (!url.startsWith("file:")) {
       return reject(at, "direct ordinary package binding needs a file-backed ESM namespace");
     }
@@ -408,7 +429,7 @@ export class ConfiguredHostLoader implements Disposable {
     // Native output decides which imports remain. A supported emitted edge
     // must have an actual matching checked source import, never a guessed
     // sibling output or a TS path-only alias.
-    for (const specifier of checked.edges) {
+    for (const [specifier, names] of checked.edges) {
       const candidates = source.imports.filter(
         (n): n is ts.StringLiteralLikeNode => ts.isStringLiteralLikeNode(n) && n.text === specifier,
       );
@@ -417,7 +438,7 @@ export class ConfiguredHostLoader implements Disposable {
       }
       let link: Link | undefined;
       for (const candidate of candidates) {
-        const current = this.#link(candidate, source.fileName, at);
+        const current = this.#link(candidate, source.fileName, at, names);
         if (link && (link.url !== current.url || link.local !== current.local)) {
           return reject(at, "ambiguous native ordinary edge");
         }
@@ -492,7 +513,7 @@ export class ConfiguredHostLoader implements Disposable {
         const priorBytes = this.#bytes;
         let link: Link;
         try {
-          link = this.#link(spec, origin, at);
+          link = this.#link(spec, origin, at, [...new Set(required)].sort());
           const exported = this.#modules.get(link.url)?.exports;
           if (required.some((name) => name !== "*" && !exported?.has(name))) {
             return reject(at, "ordinary helper has no directly verified named ESM export");

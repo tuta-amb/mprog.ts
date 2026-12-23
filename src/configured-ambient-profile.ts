@@ -25,34 +25,59 @@ export function ambientContributors(
   });
 }
 
+/** The syntax tells us which actual value names an import or re-export links;
+ * a namespace or star deliberately covers the whole module. */
+function bindings(stmt: ts.Node): [string, ts.Node][] | undefined {
+  const entries: [string, ts.Node][] = [];
+  let list: ts.NamedImportBindings | ts.NamedExportBindings | undefined;
+  if (ts.isImportDeclaration(stmt)) {
+    const clause = stmt.importClause;
+    if (!clause || ts.isTypeOnlyImportDeclaration(clause)) {
+      return entries;
+    }
+    if (clause.name) {
+      entries.push(["default", clause.name]);
+    }
+    list = clause.namedBindings;
+    if (!list) {
+      return entries;
+    }
+  } else if (ts.isExportDeclaration(stmt)) {
+    if (stmt.isTypeOnly) {
+      return entries;
+    }
+    list = stmt.exportClause;
+  }
+  if (!list || !(ts.isNamedImports(list) || ts.isNamedExports(list))) {
+    return;
+  }
+  for (const item of list.elements) {
+    if (!item.isTypeOnly) {
+      entries.push([(item.propertyName ?? item.name).text, item.name]);
+    }
+  }
+  return entries;
+}
+export function namedValues(stmt: ts.Node): readonly string[] | undefined {
+  return bindings(stmt)?.map(([name]) => name);
+}
 function selected(
   p: Project,
   spec: ts.StringLiteralLikeNode,
+  wanted: ReadonlySet<string> | undefined,
 ): readonly (NativeSymbol | undefined)[] {
-  const parent = spec.parent;
-  let bindings: ts.NamedImportBindings | ts.NamedExportBindings | undefined;
-  if (ts.isImportDeclaration(parent)) {
-    bindings = parent.importClause?.namedBindings;
-  } else if (ts.isExportDeclaration(parent)) {
-    bindings = parent.exportClause;
-  }
-  if (bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings))) {
-    const names = bindings.elements.filter((item) => !item.isTypeOnly).map((item) => item.name);
-    if (ts.isImportDeclaration(parent) && parent.importClause?.name) {
-      names.push(parent.importClause.name);
-    }
-    return p.checker.getSymbolAtLocation(names);
-  }
-  if (ts.isImportDeclaration(parent) && parent.importClause?.name && !bindings) {
-    return [p.checker.getSymbolAtLocation(parent.importClause.name)];
-  }
-  if (ts.isImportDeclaration(parent) && !bindings) {
-    return [];
+  const names = bindings(spec.parent);
+  if (names) {
+    return p.checker.getSymbolAtLocation(
+      names.filter(([name]) => !wanted || wanted.has(name)).map(([, node]) => node),
+    );
   }
   const target = p.program.getResolvedModuleFromModuleSpecifier(spec);
   const file = target && p.program.getSourceFile(target.resolvedFileName);
   const module = file && p.checker.getSymbolAtLocation(file);
-  return module ? p.checker.getExportsOfModule(module) : [];
+  return module
+    ? p.checker.getExportsOfModule(module).filter((s) => !wanted || wanted.has(s.name))
+    : [];
 }
 
 function uses(p: Project, declaration: ts.Node) {
@@ -87,6 +112,7 @@ export function verifySelectedDeclarations(
   right: ts.StringLiteralLikeNode,
   checked: Set<string>,
   fail: (reason: string) => never,
+  wanted?: ReadonlySet<string>,
 ): void {
   const pending: [NodeHandle, NodeHandle][] = [];
   const seen = new Set<string>();
@@ -130,7 +156,7 @@ export function verifySelectedDeclarations(
       }
     }
   }
-  compare(selected(base, left), selected(next, right));
+  compare(selected(base, left, wanted), selected(next, right, wanted));
   while (pending.length) {
     const handles = pending.pop();
     if (!handles) {

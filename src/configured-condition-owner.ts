@@ -4,7 +4,11 @@ import { dirname } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import { ModuleKind, type Project } from "typescript/sync";
-import { ambientContributors, verifySelectedDeclarations } from "./configured-ambient-profile.ts";
+import {
+  ambientContributors,
+  namedValues,
+  verifySelectedDeclarations,
+} from "./configured-ambient-profile.ts";
 
 function moduleName(n: ts.Node): n is ts.StringLiteralLikeNode {
   return ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
@@ -109,6 +113,7 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
     observed: readonly string[],
     at: string,
     required = true,
+    names?: readonly string[],
   ): void {
     // A relative file edge is independent of conditional package dispatch.
     if (specifier.startsWith("./") || specifier.startsWith("../")) {
@@ -143,12 +148,21 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
             p.program.getModeForUsageLocation(file.fileName, spec) !== ModuleKind.CommonJS,
         );
     }
+    const wanted = names && !names.includes("*") ? new Set(names) : undefined;
     const authored = imports(base, sf);
     if (!authored.length) {
       if (required) {
         fail(`no checked ESM import of ${specifier} from ${importer}`);
       }
       return;
+    }
+    if (wanted?.size) {
+      const clauses = authored.map((spec) => namedValues(spec.parent));
+      for (const name of wanted) {
+        if (!clauses.some((clause) => !clause || clause.includes(name))) {
+          fail(`no checked import of ${name} from ${specifier} in ${importer}`);
+        }
+      }
     }
     // Import vs require is the native mode of each individual specifier,
     // not a custom global label to impose on a declaration's require edges.
@@ -193,7 +207,15 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
         );
       }
       if (profile.ambient || graphChanged(base, next, [file.fileName], profile.checked)) {
-        verifySelectedDeclarations(base, next, spec, alternate[i], profile.declarations, fail);
+        verifySelectedDeclarations(
+          base,
+          next,
+          spec,
+          alternate[i],
+          profile.declarations,
+          fail,
+          wanted,
+        );
       }
     }
   };

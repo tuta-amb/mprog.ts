@@ -227,10 +227,15 @@ function observation(v: unknown): v is RuntimeProof["observations"][number] {
   );
 }
 
+function exportName(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0 && !v.includes("\0");
+}
+
 function runtimeProof(v: unknown): v is RuntimeProof {
   return (
     record(v) &&
     typeof v.at === "string" &&
+    exportName(v.exportName) &&
     absolutePath(v.importer) &&
     absolutePath(v.origin) &&
     typeof v.originalSpecifier === "string" &&
@@ -249,6 +254,7 @@ function runtimeProof(v: unknown): v is RuntimeProof {
     new Set(v.observations.map((item) => item.path)).size === v.observations.length &&
     only(v, [
       "at",
+      "exportName",
       "importer",
       "origin",
       "originalSpecifier",
@@ -270,7 +276,12 @@ function hostResolution(v: unknown): v is HostResolution {
     !v.specifier.includes("\0") &&
     typeof v.url === "string" &&
     (executableURL(v.url) || (v.url.startsWith("node:") && isBuiltin(v.url))) &&
-    only(v, ["specifier", "importer", "url"])
+    (v.names === undefined ||
+      (Array.isArray(v.names) &&
+        v.names.every(exportName) &&
+        new Set(v.names).size === v.names.length &&
+        !isBuiltin(v.url))) &&
+    only(v, ["specifier", "importer", "url", "names"])
   );
 }
 

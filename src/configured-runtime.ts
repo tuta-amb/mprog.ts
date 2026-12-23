@@ -34,6 +34,7 @@ interface Observation {
 }
 export interface RuntimeProof {
   readonly at: string;
+  readonly exportName: string;
   readonly importer: string;
   readonly origin: string;
   readonly originalSpecifier: string;
@@ -292,7 +293,10 @@ export function admitConditionalImports(
       ref.target,
       p.parsedCommandLine.options.customConditions ?? [],
       ref.at,
-      (actual) => session.verifyImportProfile(ref.specifier, ref.origin, actual, ref.at),
+      (actual) =>
+        session.verifyImportProfile(ref.specifier, ref.origin, actual, ref.at, true, [
+          ref.exportName,
+        ]),
     );
     const path = fileURLToPath(url);
     let text = checked.get(path);
@@ -311,6 +315,7 @@ export function admitConditionalImports(
 function packageProfile(
   session: ConfiguredSession,
   typedOrigin: string,
+  exportName: string,
   specifier: string,
   importer: string,
   url: string,
@@ -319,7 +324,7 @@ function packageProfile(
   declaration?: string,
 ) {
   const verify = (actual: readonly string[]) =>
-    session.verifyImportProfile(specifier, typedOrigin, actual, at);
+    session.verifyImportProfile(specifier, typedOrigin, actual, at, true, [exportName]);
   if (declaration !== undefined) {
     return verifyConditionalResolution(
       specifier,
@@ -474,6 +479,7 @@ export function verifyRuntimeImports(
         const metadata = packageProfile(
           session,
           ref.origin,
+          ref.exportName,
           specifier,
           parent,
           url,
@@ -501,6 +507,7 @@ export function verifyRuntimeImports(
     directExport(api, executable, bytes, ref.exportName, ref.at);
     return {
       at: ref.at,
+      exportName: ref.exportName,
       importer,
       origin: ref.origin,
       originalSpecifier: ref.specifier,
@@ -549,6 +556,7 @@ export function verifyRuntimeProof(proof: RuntimeProof, session: ConfiguredSessi
       packageProfile(
         session,
         proof.origin,
+        proof.exportName,
         specifier,
         importer,
         proof.url,

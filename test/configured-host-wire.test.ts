@@ -16,7 +16,7 @@ const evidence: HostExecutableEvidence = {
     { path: join(tmpdir(), "host proof", "package.json"), revision: null },
   ],
   resolutions: [
-    { importer, specifier: "./helper.mjs", url: pathToFileURL(file).href },
+    { importer, specifier: "./helper.mjs", url: pathToFileURL(file).href, names: ["read"] },
     { importer: file, specifier: "node:fs", url: "node:fs" },
   ],
 };
@@ -44,6 +44,9 @@ test("ordinary host executable observations are the same typed evidence on resul
     { ...evidence, files: [{ path: "relative.mjs", revision: null }] },
     { ...evidence, files: [{ path: file, revision }] },
     { ...evidence, files: [evidence.files[0], evidence.files[0]] },
+    { ...evidence, resolutions: [{ ...evidence.resolutions[0], names: ["read", "read"] }] },
+    { ...evidence, resolutions: [{ ...evidence.resolutions[0], names: [42] }] },
+    { ...evidence, resolutions: [{ ...evidence.resolutions[1], names: ["read"] }] },
     { ...evidence, resolutions: [{ importer: "relative.tmacro", specifier: "x", url: "node:fs" }] },
     { ...evidence, resolutions: [{ importer, specifier: "", url: "node:fs" }] },
     { ...evidence, resolutions: [{ importer, specifier: "x", url: "node:unknown-builtin" }] },

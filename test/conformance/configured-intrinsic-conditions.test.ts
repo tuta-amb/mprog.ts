@@ -163,7 +163,7 @@ test("an ordinary mapped declaration cannot certify the Node intrinsic edition o
   assert.deepEqual(tree(f.path("out")), previous);
 });
 
-test("only the selected public declaration pays for a changed global type supplier", (t) => {
+function globalFacade(t: TestContext) {
   const { f, output, marks, build } = project(t, "node-addons");
   f.write("tsconfig.json", config(["src/app.mts", "src/globals.mts"]));
   f.write("src/globals.mts", 'import type {} from "edition";export {};');
@@ -194,6 +194,10 @@ test("only the selected public declaration pays for a changed global type suppli
     "node_modules/facade/index.mjs",
     'import {branch as selected} from "edition";export function branch(){return selected()} export function stable(){return 13}',
   );
+  return { f, marks, build, output };
+}
+test("only the selected public declaration pays for a changed global type supplier", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
   const use = (name: string) =>
     f.write(
       "src/make.tmacro",
@@ -259,3 +263,30 @@ test("fresh planning rechecks intrinsic TS ownership even when the executable UR
   assert.equal(marks(), "");
   assert.deepEqual(tree(f.path("out")), {});
 });
+
+for (const stage of ["quote", "host"] as const) {
+  test(`a discarded quote sharing an import cannot veto the ${stage}'s different surviving named export`, (t) => {
+    const { f, marks, build, output } = globalFacade(t);
+    const use = (bad: boolean) => {
+      const kept = bad ? "changing" : "fixed";
+      const dropped = bad ? "fixed" : "changing";
+      const result =
+        stage === "host" ? `const n:13=${kept}();return quote{~{n}};` : `return quote{${kept}()};`;
+      f.write(
+        "src/make.tmacro",
+        `import type {Quote} from "mprog.ts/meta";import {branch as changing, stable as fixed} from "facade";export function choose():Quote<13>{const discarded=quote{${dropped}()};void discarded;${result}}`,
+      );
+    };
+    use(false);
+    ok(f.native("--noEmit"));
+    ok(build());
+    assert.equal(output(), "13");
+    const previous = tree(f.path("out"));
+    const before = marks();
+    use(true);
+    ok(f.native("--noEmit"));
+    rejected(build(), /condition.*(?:owner|declaration|depend)/iu);
+    assert.equal(marks(), before);
+    assert.deepEqual(tree(f.path("out")), previous);
+  });
+}

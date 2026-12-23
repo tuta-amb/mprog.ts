@@ -63,6 +63,7 @@ test("configured terminal data contains only revision, physical expanded sources
 test("runtime observations in a configured terminal have a fixed native-proof schema", () => {
   const proof = {
     at: "main.ts:1:1",
+    exportName: "value",
     importer: app,
     origin: config,
     originalSpecifier: "./helper.js",
@@ -84,6 +85,8 @@ test("runtime observations in a configured terminal have a fixed native-proof sc
     true,
   );
   for (const malformed of [
+    { ...proof, exportName: "" },
+    { ...proof, exportName: 17 },
     { ...proof, conditional },
     { ...proof, local: false },
     { ...proof, local: false, conditional: { ...conditional, declaration: "relative.tmacro" } },
