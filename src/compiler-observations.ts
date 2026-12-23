@@ -1,5 +1,5 @@
 import * as ast from "typescript/ast";
-import { type Checker, SymbolFlags, type Type } from "typescript/sync";
+import { type Checker, type Program, SymbolFlags, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
@@ -9,6 +9,28 @@ import { type Consumer, isConsumer, NativeSelections } from "./compiler-selectio
 function inferredFunction(n: ast.Node): n is ast.FunctionLikeDeclaration {
   return ast.isFunctionLikeDeclaration(n) && !!n.body && !("type" in n && n.type);
 }
+/** The native unused diagnostic must name the value that owns this function,
+ * not a function expression's private self-name or an enclosing unused class. */
+function functionBinding(n: ast.FunctionLikeDeclaration) {
+  if (
+    ast.isFunctionDeclaration(n) ||
+    ast.isMethodDeclaration(n) ||
+    ast.isGetAccessorDeclaration(n)
+  ) {
+    return n.name;
+  }
+  if (ast.isArrowFunction(n) || ast.isFunctionExpression(n)) {
+    let value: ast.Expression = n;
+    while (ast.isParenthesizedExpression(value.parent)) {
+      value = value.parent;
+    }
+    const p = value.parent;
+    if ((ast.isVariableDeclaration(p) || ast.isPropertyDeclaration(p)) && p.initializer === value) {
+      return p.name;
+    }
+  }
+}
+
 // Export lists and renamed re-exports are native bindings, not just a
 // modifier on the original declaration.
 function exportedSymbols(source: ast.SourceFile, checker: Checker): ReadonlySet<number> {
@@ -79,6 +101,7 @@ export class NativeObservations {
     { readonly label: string; readonly atoms: string; readonly selection?: string }
   >();
   readonly #baselines = new Set<string>();
+  readonly #unreadReturns = new Set<string>();
   readonly #erased = new Map<string, string>();
   readonly selections: NativeSelections;
   readonly #ledger: CaptureLedger;
@@ -228,7 +251,11 @@ export class NativeObservations {
   #observe(file: string, node: Observed, checker: Checker, mode: "record" | "repeat" | "final") {
     const key = this.#ledger.declarationId(node, position(node));
     const expected = this.#seen.get(key);
-    if ((mode === "record" && expected) || (mode === "final" && !expected)) {
+    if (
+      this.#unreadReturns.has(key) ||
+      (mode === "record" && expected) ||
+      (mode === "final" && !expected)
+    ) {
       return;
     }
     const facts = this.#facts(node, checker);
@@ -254,6 +281,7 @@ export class NativeObservations {
     checker: Checker,
     scope: { readonly start: number; readonly end: number } | undefined,
     published: ReadPublication,
+    program: Program,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -285,13 +313,42 @@ export class NativeObservations {
           this.#observe(file, name, checker, "record");
         }
       }
+      // The checker already knows which local values have no references.
+      // Its suggestion is evidence, not an error or a compiler option. Only
+      // omit the inferred return at that exact unpublished declaration; calls
+      // and all other native facts in its body are still visited normally.
+      let unread: ReadonlyMap<number, number> | undefined;
+      const source = originals[0].getSourceFile();
       const visit = (node: ast.Node) => {
-        if (isConsumer(node) || inferredFunction(node) || ast.isExportAssignment(node)) {
+        if (inferredFunction(node)) {
+          const name = functionBinding(node);
+          if (
+            name &&
+            (ast.isIdentifier(name) || ast.isPrivateIdentifier(name)) &&
+            !visible.names.has(name)
+          ) {
+            unread ??= new Map(
+              program
+                .getSuggestionDiagnostics(source.fileName)
+                .filter((d) => d.code === 6133 && d.fileName === source.fileName)
+                .map((d) => [d.pos, d.end]),
+            );
+            if (
+              unread.get(name.getStart()) === name.end &&
+              checker
+                .getSymbolAtLocation(name)
+                ?.declarations.some((d) => d.resolve() === name.parent)
+            ) {
+              this.#unreadReturns.add(this.#ledger.declarationId(node, position(node)));
+            }
+          }
+          this.#observe(file, node, checker, "record");
+        } else if (isConsumer(node) || ast.isExportAssignment(node)) {
           this.#observe(file, node, checker, "record");
         }
         node.forEachChild(visit);
       };
-      visit(originals[0].getSourceFile());
+      visit(source);
     }
     for (const call of originals) {
       // A previous, separately expanded call may change this still-original

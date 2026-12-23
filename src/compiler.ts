@@ -681,7 +681,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     withPublication((read) => {
       for (const plan of plans) {
         observations.selections.recordArguments(plan.calls.keys(), checker);
-        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read);
+        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read, program);
       }
     });
     if (p || plans.some((plan) => plan.typeQueries.length)) {

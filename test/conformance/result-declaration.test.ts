@@ -1098,3 +1098,80 @@ test("an anonymous default factory cannot disguise a changed synthetic native re
   await assert.rejects(build(false), /main\.ts:\d+:\d+:.*changed.*published/iu);
   assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
 });
+
+const unreadState = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;';
+// Match the empty module marker that replaces a marked import.
+const unreadRef = "export {};declare function drop(v:string):number;";
+const unreadMacro = (keep: boolean) =>
+  `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${keep ? "(~{v},0)" : "0"}};}`;
+const unreadBuild = (body: string, keep: boolean) =>
+  compileProject({
+    entry: "main.ts",
+    files: { "main.ts": marked("drop") + body, "ops.tmacro": unreadMacro(keep) },
+  });
+
+test("native-unread private helpers do not make their hidden inferred return public", async () => {
+  for (const [name, body] of [
+    ["unused", unreadState + "function unused(){return snap;}"],
+    ["unused", unreadState + "const unused=()=>snap;"],
+    ["unused", unreadState + "export class C{private unused(){return snap;}}"],
+    ["#unused", unreadState + "export class C{#unused(){return snap;}}"],
+    ["unused", `function unused(){${unreadState}return snap;}`],
+  ] as const) {
+    const source = body + "export const answer=42;";
+    const ordinary = declarations({ "main.ts": unreadRef + source }, ({ program }) => {
+      const file = requireSourceFile(program, absolute("main.ts"));
+      assert.ok(
+        program
+          .getSuggestionDiagnostics(file.fileName)
+          .some((d) => d.code === 6133 && file.text.slice(d.pos, d.end) === name),
+        name,
+      );
+    });
+    const bare = declarations({
+      "main.ts": `export {};${source.replace('drop(mode="active");', "0;")}`,
+    });
+    assert.deepEqual(bare, ordinary);
+    const built = await unreadBuild(source, false);
+    assert.deepEqual(declarations(built.expanded), ordinary);
+    assert.deepEqual(consume(ordinary, 'import {answer} from "./main.js";const n:42=answer;'), []);
+  }
+});
+
+test("used private helpers still preserve their published, captured or ordinary native consumer", async () => {
+  for (const [expose, client] of [
+    [
+      "function read(){return snap;}export type View=ReturnType<typeof read>;",
+      'import type {View} from "./main.js";declare const x:View;const v:"active"=x;',
+    ],
+    [
+      "const read=()=>snap;export function get(){return read;}",
+      'import {get} from "./main.js";const v:"active"=get()();',
+    ],
+    [
+      "export class C{private static read(){return snap;}static get(){return ()=>this.read();}}",
+      'import {C} from "./main.js";const v:"active"=C.get()();',
+    ],
+  ] as const) {
+    const body = unreadState + expose;
+    assert.deepEqual(consume(declarations({ "main.ts": unreadRef + body }), client), []);
+    assert.ok(
+      consume(declarations({ "main.ts": body.replace('drop(mode="active");', "0;") }), client).some(
+        (d) => d.code === 2322,
+      ),
+    );
+    await assert.rejects(unreadBuild(body, false), /changed.*(?:public|return|type)/iu);
+    assert.deepEqual(consume(declarations((await unreadBuild(body, true)).expanded), client), []);
+  }
+  const selection =
+    unreadState +
+    'function read(){return snap;}declare function take(s:"active"):number;declare function take(s:"idle"):number;take(read());export const answer=42;';
+  await assert.rejects(unreadBuild(selection, false), /changed.*(?:public|return|type)|overload/iu);
+  assert.deepEqual(
+    consume(
+      declarations((await unreadBuild(selection, true)).expanded),
+      'import {answer} from "./main.js";const v:42=answer;',
+    ),
+    [],
+  );
+});
