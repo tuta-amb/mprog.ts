@@ -8,6 +8,7 @@ import {
   type Checker,
   ModuleKind,
   ModuleResolutionKind,
+  type Symbol as NativeSymbol,
   type Program,
   type Signature,
 } from "typescript/sync";
@@ -18,6 +19,7 @@ import { planResidualViews } from "./host-residual.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { type Projection, projectMacro } from "./projection.ts";
+import type { RuntimeBinding } from "./runtime.ts";
 import type { SourceMap } from "./staging.ts";
 
 const ROOT = "/__macro/source";
@@ -43,6 +45,11 @@ export function hostSources(definitions: ReadonlyMap<string, string>) {
 /** Additional evidence from native configured mapped source; closed projects
  * continue to use their own checked builder and caller declarations. */
 export interface ConfiguredHostEvidence {
+  runtimeImport(
+    identifier: ts.Identifier,
+    symbol: NativeSymbol,
+    at: string,
+  ): RuntimeBinding | undefined;
   declaration(identifier: ts.Identifier): ts.FunctionDeclaration | undefined;
   unwrap(expression: ts.Expression): ts.Identifier | undefined;
   range(

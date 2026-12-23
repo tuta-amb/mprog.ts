@@ -77,21 +77,27 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   const dependencies = new Set<string>();
   const bindings: string[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
+  const loaderBlockers: DefinitionDiagnostic[] = [];
   // A marked import used exclusively as generated application syntax is not
   // a build-time dependency: discarded syntax cannot initialize that module.
   const buildUses = new Set<number>();
+  const quoteUses = new Set<number>();
   function read(n: ast.Node) {
     if (ast.isImportDeclaration(n) || n.getStart() >= projection.implementationEnd) {
       return;
     }
     if (
       ast.isIdentifier(n) &&
-      map.fromGenerated(n.getStart())?.stage === 0 &&
-      !ast.isPartOfTypeNode(n)
+      !ast.isPartOfTypeNode(n) &&
+      !ast.isQualifiedName(n.parent) &&
+      !ast.isTypeQueryNode(n.parent)
     ) {
-      const symbol = checker.getSymbolAtLocation(n);
-      if (symbol) {
-        buildUses.add(symbol.id);
+      const span = map.fromGenerated(n.getStart());
+      const symbol = ast.isShorthandPropertyAssignment(n.parent)
+        ? checker.getShorthandAssignmentValueSymbol(n.parent)
+        : checker.getSymbolAtLocation(n);
+      if (span && symbol) {
+        (span.stage === 0 ? buildUses : quoteUses).add(symbol.id);
       }
     }
     n.forEachChild(read);
@@ -188,11 +194,52 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     } else if (
       project.configured &&
       ast.isImportDeclaration(stmt) &&
-      stmt.importClause &&
-      ast.isTypeOnlyImportDeclaration(stmt.importClause)
+      !stmt.attributes?.attributes.some(
+        (a) => a.name.text === "type" && ast.isStringLiteral(a.value) && a.value.text === "macro",
+      )
     ) {
-      // Native configured checking already resolved the actual ordinary type
-      // dependency. Explicit import type has no runtime loader or side effect.
+      const clause = stmt.importClause;
+      const values: ast.Identifier[] = [];
+      if (clause && !ast.isTypeOnlyImportDeclaration(clause)) {
+        if (clause.name) {
+          values.push(clause.name);
+        }
+        const list = clause.namedBindings;
+        if (list) {
+          if (ast.isNamespaceImport(list)) {
+            values.push(list.name);
+          } else {
+            for (const item of list.elements) {
+              if (!item.isTypeOnly) {
+                values.push(item.name);
+              }
+            }
+          }
+        }
+      }
+      const isTypeOnly = clause && ast.isTypeOnlyImportDeclaration(clause);
+      const quoteOnly =
+        values.length > 0 &&
+        values.every((name) => {
+          const s = checker.getSymbolAtLocation(name);
+          return !!s && quoteUses.has(s.id) && !buildUses.has(s.id);
+        });
+      // These ordinary named bindings are either type-erased or carried as
+      // native value references by surviving quote pieces. Other ordinary
+      // module execution is a demand-time loader limitation, not a reason to
+      // invalidate an unused, natively checked definition. Never evaluate or
+      // silently discard its side effects when that definition is demanded.
+      if (!isTypeOnly && !quoteOnly) {
+        loaderBlockers.push({
+          ...authored(
+            stmt.getStart(),
+            stmt.end,
+            "The configured ordinary build import needs a native executable loader; this profile carries only quote-stage named value imports.",
+          ),
+          code: "MP_IMPORT",
+          related: [],
+        });
+      }
       imports.push({
         start: map.closestSource(stmt.getStart()),
         end: map.closestSource(stmt.end),
@@ -224,6 +271,7 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     projection,
     source,
     (n, start) => verifyResidual(project, unit, n, start),
+    project.configured?.runtimeImport,
   );
   const host = hostCalls(project, unit, file, map, runtimeName);
   diagnostics.push(...semantics.diagnostics, ...host.diagnostics);
@@ -281,6 +329,7 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     bindings,
     locations,
     dependencies: [...dependencies],
+    loaderBlockers,
     calls: host.calls,
   };
 }

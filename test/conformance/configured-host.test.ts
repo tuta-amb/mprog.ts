@@ -196,3 +196,82 @@ test("authored mapper companion names cannot be used as build types even with a 
     registry.prepare(edge(session, main).key);
   }, /private.*editor|editor.*signature/iu);
 });
+
+test("a quoted ordinary imported helper carries actual native identity only through surviving copies", (t) => {
+  const f = diskProject(t);
+  const helper = f.write("src/finish.ts", "export function finish(n:number){return n+1;}");
+  f.write("src/impl/finish.ts", "export function finish(n:number){return -n;}");
+  const definition = f.write(
+    "src/outer.tmacro",
+    meta +
+      'import {finish} from "./finish.js";export function outer():Quote<number[]>{const fragment=quote{finish(41)};void quote{finish(99)};return quote{[~{fragment},~{fragment}]}}',
+  );
+  const main = f.write(
+    "src/impl/main.ts",
+    `import {outer} from "../outer.tmacro" ${marked};export const result=outer();`,
+  );
+  f.write("tsconfig.json", config(["src/impl/main.ts"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  using registry = createConfiguredMacroRegistry(session, definitions);
+  const module = registry.prepare(edge(session, main).key);
+  assert.ok(module.invokeAnnotated);
+  const result = module.invokeAnnotated(
+    "outer",
+    [],
+    {},
+    { file: main, offset: 0, reservedNames: new Set(["$mprog$runtime1"]) },
+  );
+  const refs = result.runtimeImports;
+  assert.ok(refs);
+  assert.equal(refs.length, 2);
+  assert.deepEqual(
+    refs.map((r) => r.ref.target),
+    [helper, helper],
+  );
+  assert.deepEqual(
+    refs.map((r) => r.ref.origin),
+    [definition, definition],
+  );
+  assert.deepEqual(
+    refs.map((r) => r.ref.exportName),
+    ["finish", "finish"],
+  );
+  assert.deepEqual(
+    refs.map((r) => result.text.slice(r.start, r.end)),
+    ["$mprog$runtime2", "$mprog$runtime3"],
+  );
+  assert.doesNotMatch(result.text, /99/u);
+});
+
+test("an undemanded native-checked ordinary build import does not initialize or poison another builder", (t) => {
+  const f = diskProject(t);
+  const flag = "mprogConfiguredOrdinaryHostNeverRan";
+  f.write("src/seed.ts", "export const seed=3;");
+  const unused = f.write(
+    "src/unused.tmacro",
+    meta +
+      `import {seed} from "./seed.js";Object.defineProperty(globalThis,"${flag}",{value:true,configurable:true});export function unused():Quote<number>{return quote{~{seed}}}`,
+  );
+  f.write("src/good.tmacro", meta + "export function good():Quote<number>{return quote{42}}");
+  const main = f.write(
+    "src/main.ts",
+    `import {good} from "./good.tmacro" ${marked};export const v=good();`,
+  );
+  f.write("tsconfig.json", config(["src/main.ts", "src/unused.tmacro"]));
+  using session = openConfiguredProject(f.cfg, []);
+  const { definitions } = discoverApplication(session);
+  using registry = createConfiguredMacroRegistry(session, definitions);
+  const blocked = registry.prepare(unused);
+  const site = { file: main, offset: 0, reservedNames: new Set<string>() };
+  assert.equal(
+    numberResult(registry.prepare(edge(session, main).key).invoke("good", [], {}, site)),
+    42,
+  );
+  assert.equal(Object.hasOwn(globalThis, flag), false);
+  assert.throws(
+    () => blocked.invoke("unused", [], {}, site),
+    /ordinary.*build.*(import|loader)|loader.*ordinary/iu,
+  );
+  assert.equal(Object.hasOwn(globalThis, flag), false);
+});

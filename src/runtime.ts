@@ -10,7 +10,9 @@ import type {
   CaptureOccurrence,
   RenderedExpression,
   ResidualCallee,
+  RuntimeOccurrence,
 } from "./capture-types.ts";
+import type { RuntimeReference } from "./configured-runtime.ts";
 import type { QuoteOwners } from "./generated-owners.ts";
 import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
 import {
@@ -27,6 +29,9 @@ export type Quote<T = unknown> = Expression<T>;
 export type SpliceCategory = "expr" | "stmt" | "type" | "ident";
 export type QuoteKind = "expr" | "stmt";
 
+/** A native value dependency follows the surviving fragment, not the builder.
+ * Unsupported loader transports are diagnosed only if their syntax survives. */
+export type RuntimeBinding = { readonly ref: RuntimeReference } | { readonly failure: string };
 export interface BindingEdit {
   /** UTF-16 range relative to this unmodified chunk. */
   readonly start: number;
@@ -37,7 +42,8 @@ export interface BindingEdit {
   readonly meaning?: GlobalMeaning;
   /** TS parameter properties are simultaneously local bindings and observable keys. */
   readonly fixedKey?: boolean;
-  readonly role: "declare" | "ref" | "global" | "macro";
+  readonly role: "declare" | "ref" | "global" | "macro" | "runtime";
+  readonly runtime?: RuntimeBinding;
   readonly callee?: ResidualCallee;
   /** A shorthand key belongs to this syntax occurrence, not to its symbol. */
   readonly key?: "object" | "binding";
@@ -71,6 +77,7 @@ type Piece =
   | { global: string; meaning: GlobalMeaning }
   | { capture: CapturedExpression }
   | { callee: ResidualCallee }
+  | { runtime: RuntimeBinding }
   | { type: Type; at: string };
 interface Tree {
   kind: QuoteKind;
@@ -383,6 +390,12 @@ export function createRuntime(options: RuntimeOptions = {}) {
         parts.push(s.slice(pos, edit.start));
         if (edit.role === "macro" && edit.callee) {
           parts.push({ callee: edit.callee });
+        } else if (edit.role === "runtime" && edit.runtime) {
+          if (edit.key === "object") {
+            const key = edit.name === "__proto__" ? '["__proto__"]' : s.slice(edit.start, edit.end);
+            parts.push(key, ": ");
+          }
+          parts.push({ runtime: edit.runtime });
         } else if (edit.role === "global") {
           parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
@@ -559,6 +572,8 @@ export function createRuntime(options: RuntimeOptions = {}) {
     const types: TypeOccurrence[] = [];
     const callees: ResidualCallee[] = [];
     let residualIndex = 0;
+    const runtimeImports: RuntimeOccurrence[] = [];
+    let runtimeIndex = 0;
 
     let text = tree.kind === "expr" ? "(" : "";
     for (const piece of tree.parts) {
@@ -573,6 +588,18 @@ export function createRuntime(options: RuntimeOptions = {}) {
         const start = text.length;
         text += alias;
         callees.push({ ...piece.callee, start, end: text.length });
+      } else if ("runtime" in piece) {
+        if ("failure" in piece.runtime) {
+          throw new Error(piece.runtime.failure);
+        }
+        let alias: string;
+        do {
+          alias = `$mprog$runtime${++runtimeIndex}`;
+        } while (used.has(alias));
+        used.add(alias);
+        const start = text.length;
+        text += alias;
+        runtimeImports.push({ start, end: text.length, ref: piece.runtime.ref });
       } else if ("capture" in piece) {
         const start = text.length;
         text += piece.capture.text;
@@ -598,7 +625,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
     if (tree.kind === "expr") {
       text += ")";
     }
-    return { text, occurrences, types, ...(callees.length ? { callees } : {}) };
+    return {
+      text,
+      occurrences,
+      types,
+      ...(callees.length ? { callees } : {}),
+      ...(runtimeImports.length ? { runtimeImports } : {}),
+    };
   }
   function render(value: unknown, reservedNames?: Iterable<string>): string {
     return renderAnnotated(value, reservedNames).text;

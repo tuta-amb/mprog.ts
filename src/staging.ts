@@ -9,7 +9,7 @@ import { generatedOwners } from "./generated-owners.ts";
 import type { GlobalMeaning } from "./global-binding.ts";
 import { receiverOwner } from "./lexical-owner.ts";
 import type { Projection } from "./projection.ts";
-import type { BindingEdit } from "./runtime.ts";
+import type { BindingEdit, RuntimeBinding } from "./runtime.ts";
 import { witnessScopes } from "./witness-scope.ts";
 
 export interface MappedSpan {
@@ -218,6 +218,7 @@ export function analyzeStaging(
   projection: Projection,
   source: string,
   residual?: (n: ast.Identifier, start: number) => ResidualCallee | undefined,
+  runtimeImport?: (n: ast.Identifier, symbol: TsSymbol, at: string) => RuntimeBinding | undefined,
 ) {
   const witness = witnessScopes(file, c, map, projection.relocated);
   const owners = generatedOwners(filename, source, file, c, map, projection);
@@ -448,6 +449,32 @@ export function analyzeStaging(
       const shorthand = ast.isShorthandPropertyAssignment(p) && p.name === n;
       const projected = lexicalSymbol(n);
       const symbol = witness.resolve(n, mapped.start, projected);
+      if (
+        mapped.stage > 0 &&
+        runtimeImport &&
+        symbol &&
+        projected?.id === symbol.id &&
+        meaningOfUse(n) === SymbolFlags.Value &&
+        !ast.isPartOfTypeNode(n) &&
+        !ast.isQualifiedName(n.parent) &&
+        !ast.isTypeQueryNode(n.parent)
+      ) {
+        const lines = source.slice(0, mapped.start).split(/\r\n|[\r\n\u2028\u2029]/u);
+        const at = `${filename}:${lines.length}:${lines[lines.length - 1].length + 1}`;
+        const dependency = runtimeImport(n, symbol, at);
+        if (dependency) {
+          annotations.push({
+            start: mapped.start,
+            end: mapped.start + n.getWidth(),
+            name: n.text,
+            id: "",
+            role: "runtime",
+            runtime: dependency,
+            key: shorthand ? "object" : undefined,
+          });
+          return;
+        }
+      }
       const decl = symbol?.declarations[0]?.resolve();
       const name = decl && nameOf(decl);
       const local = decl?.getSourceFile().fileName === file.fileName;
