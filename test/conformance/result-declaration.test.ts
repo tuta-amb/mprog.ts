@@ -461,3 +461,35 @@ test("a surviving inferred export and a later marked call cannot pick up a diffe
     /main\.ts:\d+:\d+:.*instantiation/iu,
   );
 });
+
+test("native assignability can hide a recovered member behind a sound-looking root", () => {
+  function inspect(declaration: string) {
+    const source = `declare function row(v: {x: number}): void;
+      ${declaration}
+      declare const val: Bad;
+      row(val);`;
+    return withNative({ "main.ts": source }, "main.ts", ({ program, checker }) => {
+      const call = requireSourceFile(program, absolute("main.ts")).statements.at(-1);
+      assert.ok(call && ast.isExpressionStatement(call) && ast.isCallExpression(call.expression));
+      const operand = checker.getTypeAtLocation(call.expression.arguments[0]);
+      const target = checker.getParameterType(checker.getResolvedSignature(call.expression), 0);
+      assert.equal(operand.isErrorType(), false);
+      return {
+        codes: program.getSemanticDiagnostics().map((d) => d.code),
+        assignable: checker.isTypeAssignableTo(operand, target),
+        recovered: checker.getTypeOfPropertyOfType(operand, "x")?.isErrorType(),
+      };
+    });
+  }
+  const clean = { codes: [], assignable: true, recovered: false };
+  assert.deepEqual(inspect("type Bad = {x: number};"), clean);
+  assert.deepEqual(inspect("type Bad = {x: any};"), clean);
+  assert.deepEqual(inspect("type Bad = {x: string};"), {
+    ...clean,
+    codes: [2345],
+    assignable: false,
+  });
+  const recovered = { ...clean, recovered: true };
+  assert.deepEqual(inspect("// @ts-ignore\ntype Bad = {x: Missing};"), recovered);
+  assert.deepEqual(inspect("type Bad = {x: Missing};"), { ...recovered, codes: [2304] });
+});

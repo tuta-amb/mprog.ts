@@ -410,3 +410,45 @@ test("only verbatim text is editable, including the raw spelling of a navigable 
     "escaped export should navigate to the actual source token",
   );
 });
+
+test("stock LSP requires an explicit assertion annotation and keeps independent errors", {
+  timeout: 30000,
+}, async (t) => {
+  const source = [
+    'import type { Quote } from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function validator<T>(): Quote<(v: unknown) => asserts v is T> {",
+    '  throw new Error("builder invoked during editing");',
+    "}",
+  ].join("\r\n");
+  const caller = [
+    'import { validator } from "./definition.tmacro" with {type:"macro"};',
+    "type Assert<T> = (v: unknown) => asserts v is T;",
+    "declare let input: unknown;",
+    "const check = validator<string>();",
+    "check(input);",
+    "input.toUpperCase();",
+    'export const unrelated: number = "oops";',
+  ].join("\r\n");
+  const { editor, callerUri, file, didExecute } = await project(t, source, caller);
+  const before = await editor.diagnostics(callerUri);
+  const diagnostic = before.find((d) => d.code === 2775);
+  assert.ok(diagnostic);
+  assert.deepEqual(diagnostic.range.start, pos(caller, caller.indexOf("check(input)")));
+  assert.ok(
+    before.some((d) => d.code === 18046),
+    "input is still unknown",
+  );
+  const unrelated = before.find((d) => d.code === 2322);
+  assert.ok(unrelated);
+  assert.deepEqual(unrelated.range.start, pos(caller, caller.indexOf("unrelated")));
+  await editor.change(
+    callerUri,
+    caller.replace("const check =", "const check: Assert<string> ="),
+    2,
+  );
+  assert.deepEqual(await editor.diagnostics(callerUri), [unrelated]);
+  assert.deepEqual(await readFile(fileURLToPath(callerUri)), Buffer.from(caller));
+  assert.deepEqual(await readFile(file), Buffer.from(source));
+  assert.equal(didExecute(), false);
+});
