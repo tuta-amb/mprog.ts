@@ -15,6 +15,21 @@ test("the CLI deadline includes native planning for ordinary files, and a timed-
   assert.notDeepEqual(tree(f.path("out")), before);
 });
 
+test("a timeout after native project selection reports the whole CLI budget, not just the remaining worker budget", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/app.ts"]));
+  const app = f.write(
+    "src/app.ts",
+    'import {wait} from "./wait.tmacro" with {type:"macro"}; export const value=wait();',
+  );
+  f.write(
+    "src/wait.tmacro",
+    'import type {Quote} from "mprog.ts/meta"; export function wait():Quote<number>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);return quote{1};}',
+  );
+  // Selection and planning share this deadline with the expansion worker.
+  rejected(f.mprog("expand", app, "--timeout-ms", "6000"), /timed out after 6000 ms/iu);
+});
+
 test("a deadline reached during the last synchronous integrity check keeps the entire previous generation", async (t) => {
   const { publishProjectOutputs, readProjectOwnership } = await import(
     "../../src/project-publication.ts"

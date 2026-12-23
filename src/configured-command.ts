@@ -42,6 +42,7 @@ export async function runConfigured(
     }
     return ms;
   }
+  const controls = () => ({ signal, timeoutMs: remaining(), totalTimeoutMs: budget });
   remaining();
   const entry = request.entry && resolve(request.entry);
   function selectExplicit(path: string) {
@@ -51,18 +52,17 @@ export async function runConfigured(
   const selected =
     request.project !== undefined
       ? selectExplicit(request.project)
-      : await discoverConfiguredProject(resolve(request.entry), { signal, timeoutMs: remaining() });
+      : await discoverConfiguredProject(resolve(request.entry), controls());
   const owner = readProjectOwnership(selected);
   const admission = {
     config: owner.config,
     entry,
     build: request.command === "build",
     removedPaths: owner.removedPaths,
-    signal,
   };
   type Candidate = Awaited<ReturnType<typeof runConfiguredBuild>>;
   function plan(candidate?: Candidate) {
-    return runConfiguredPlan({ ...admission, candidate, timeoutMs: remaining() });
+    return runConfiguredPlan({ ...admission, ...controls(), candidate });
   }
   const initial = await plan();
   if (admission.build && !initial.noEmit) {
@@ -81,8 +81,7 @@ export async function runConfigured(
             removedPaths: owner.removedPaths,
             expectedRevision: initial.revision,
             maxRounds: request.maxRounds,
-            timeoutMs: remaining(),
-            signal,
+            ...controls(),
           },
           request.command === "expand",
         )

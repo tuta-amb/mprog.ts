@@ -101,15 +101,18 @@ async function terminateTree(child: ChildProcess) {
   }
 }
 
-type WorkerControls = Pick<CompilerOptions, "timeoutMs" | "signal">;
+type WorkerControls = Pick<CompilerOptions, "timeoutMs" | "signal"> & {
+  /** Display only: multiple configured workers consume one command deadline. */
+  readonly totalTimeoutMs?: number;
+};
 
 export async function runBuild(
-  { entry, files, maxRounds, ...controls }: CompilerOptions,
+  { entry, files, maxRounds, timeoutMs, signal }: CompilerOptions,
   logToStderr = false,
 ): Promise<CompileResult> {
   const reply = await supervise(
     { v: 1, kind: "run", entry, files: Object.entries(files), maxRounds },
-    controls,
+    { timeoutMs, signal },
     logToStderr,
   );
   const table = (pairs: [string, string][]): Record<string, string> =>
@@ -219,7 +222,7 @@ function supervise(
 ): Promise<DiscoveryResult>;
 async function supervise(
   request: Request,
-  { timeoutMs = DEFAULT_TIMEOUT_MS, signal }: WorkerControls,
+  { timeoutMs = DEFAULT_TIMEOUT_MS, totalTimeoutMs, signal }: WorkerControls,
   logToStderr: boolean,
 ): Promise<BuildResult> {
   const kind = request.kind;
@@ -283,7 +286,13 @@ async function supervise(
   const where = () =>
     site ? `${site.file}:${site.line}:${site.column} (last observed: ${site.macro})` : entry;
   const abort = () => stop(new Error(`${where()}: build aborted`));
-  const timeout = () => stop(new Error(`${where()}: build timed out after ${timeoutMs} ms`));
+  const timeout = () => {
+    const phase =
+      totalTimeoutMs !== undefined && timeoutMs < totalTimeoutMs
+        ? ` (${timeoutMs} ms remained for this phase)`
+        : "";
+    stop(new Error(`${where()}: build timed out after ${totalTimeoutMs ?? timeoutMs} ms${phase}`));
+  };
   const timer = setTimeout(timeout, Math.max(1, Math.ceil(deadline - performance.now())));
   child.on("message", (msg: unknown) => {
     if (failure) {

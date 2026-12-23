@@ -67,17 +67,20 @@ function packedProject(t: TestContext) {
     quoteImport +
       'import type {BuildNumber} from "./build/only.js"; import {finish} from "./finish.js"; export function times(n:number): Quote<number> {const v:BuildNumber=n*20; return quote {finish(~{v})};}',
   );
-  const app = f.write(
-    "src/impl/app.ts",
-    [
-      `import {next as first} from "fixture-macros/first" ${marked};`,
-      `import {next as same} from "fixture-macros/same" ${marked};`,
-      `import {times} from "../local.tmacro" ${marked};`,
-      'import type {Values} from "@model"; import {bonus} from "./shared.js";',
-      "export const values: Values = [first(), same(), times(2)+bonus];",
-    ].join("\n"),
-  );
-  return { f, app };
+  const writeApplication = (portable: boolean) =>
+    f.write(
+      "src/impl/app.ts",
+      [
+        `import {next as first} from "fixture-macros/first" ${marked};`,
+        `import {next as same} from "fixture-macros/same" ${marked};`,
+        `import {times} from "../local.tmacro" ${marked};`,
+        'import type {Values} from "@model"; import {bonus} from "./shared.js";',
+        portable
+          ? "const checked: Values = [first(), same(), times(2)+bonus];export const values: readonly number[]=checked;"
+          : "export const values: Values = [first(), same(), times(2)+bonus];",
+      ].join("\n"),
+    );
+  return { f, app: writeApplication(false), writeApplication };
 }
 
 test("native control: a packed macro has one source for two subpaths; the combined project still emits a build-only helper", (t) => {
@@ -109,12 +112,40 @@ test("native control: a packed macro has one source for two subpaths; the combin
 });
 
 test("configured graph: expand a re-exported non-root, preserve packed module state, publish only application dependencies", (t) => {
-  const { f, app } = packedProject(t);
+  const { f, app, writeApplication } = packedProject(t);
+  const tsc = fileURLToPath(new URL("../../node_modules/typescript/bin/tsc", import.meta.url));
+  const consumer = f.write("downstream/tsconfig.json", {
+    compilerOptions: {
+      strict: true,
+      noEmit: true,
+      module: "nodenext",
+      target: "es2022",
+      lib: ["es2022"],
+      types: [],
+      skipLibCheck: false,
+    },
+    files: ["use.mts"],
+  });
+  const consume = (output: string) => {
+    f.write(
+      "downstream/use.mts",
+      `import {values} from "../${output}/main.js"; const checked:readonly number[]=values; void checked;`,
+    );
+    return f.node(tsc, "-p", consumer, "--pretty", "false");
+  };
   ok(f.mprog("check", "-p", f.root));
   const expansion = ok(f.mprog("expand", app, "-p", f.cfg));
   assert.match(expansion, /values/u);
   assert.doesNotMatch(expansion, /\.tmacro|type:\s*["']macro["']/u);
   assert.equal(existsSync(f.path("out")), false);
+  // Retain the original public author-only alias as a real counterexample:
+  // stock TS emits it verbatim, and a consumer without the author's paths
+  // cannot resolve it. The mapper does not run in this downstream program.
+  ok(f.native("--emitDeclarationOnly", "--declarationDir", f.path("stock-types")));
+  assert.match(readFileSync(f.path("stock-types/impl/app.d.ts"), "utf8"), /["']@model["']/u);
+  rejected(consume("stock-types"), /TS2307[^\n]*@model/u);
+  // The positive still checks its actual inherited @model alias privately.
+  writeApplication(true);
   ok(f.mprog("build", "-p", f.cfg));
   const emitted = tree(f.path("out"));
   for (const path of ["main.js", "impl/app.js", "impl/shared.js", "explicit.js", "finish.js"]) {
@@ -139,6 +170,13 @@ test("configured graph: expand a re-exported non-root, preserve packed module st
     ),
     [1, 2, 42],
   );
+  ok(consume("out"));
+  const receipt = tree(f.path(".mprog"));
+  writeApplication(false);
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof[^\n]*@model/iu);
+  assert.deepEqual(tree(f.path("out")), emitted);
+  assert.deepEqual(tree(f.path(".mprog")), receipt);
+  ok(consume("out"));
 });
 
 function observer(f: DiskProject) {
