@@ -64,6 +64,84 @@ for (const authored of [
   });
 }
 
+test("a downstream runtime declaration fallback cannot silently replace the mapped author ABI", (t) => {
+  const { f } = dual(t, 'import type {make} from "dual";export type Leaked=typeof make;');
+  f.write("node_modules/dual/runtime.d.ts", "export function make(): string;");
+  f.write(
+    "src/main.ts",
+    'import type {make} from "dual";export type Leaked=typeof make;const proof:(fn:Leaked)=>number=fn=>fn();',
+  );
+  ok(f.native("--noEmit"));
+  const emitted = inspect(f, (p) => p.program.emitToString());
+  const main = [...emitted.outputFiles].find(([path]) => path.endsWith("/out/main.d.ts"));
+  assert.ok(main);
+  assert.match(main[1].text, /typeof make/u);
+  assert.throws(() => verify(f), /mapped|compile-only|declaration identity/iu);
+});
+
+test("a declaration retaining a mapped owner is not certified merely by a same-shaped ordinary fallback", (t) => {
+  const { f } = dual(t, 'export type Fn=typeof import("dual").make;');
+  f.write("node_modules/dual/runtime.d.ts", "export function make(): number;");
+  ok(f.native("--noEmit"));
+  assert.throws(() => verify(f), /mapped|compile-only|declaration identity/iu);
+});
+
+test("a different ordinary subpath of the same physical package is not a mapped declaration edge", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();export type Fn=typeof import("dual/ordinary").other;',
+  );
+  f.write("node_modules/dual/package.json", {
+    name: "dual",
+    version: "1.0.0",
+    type: "module",
+    exports: {
+      ".": { types: "./define.tmacro", import: "./runtime.js" },
+      "./ordinary": "./ordinary.d.ts",
+    },
+  });
+  f.write("node_modules/dual/runtime.d.ts", "export function make(): string;");
+  f.write("node_modules/dual/ordinary.d.ts", "export function other(): number;");
+  ok(f.native("--noEmit"));
+  verify(f);
+});
+
+test("a transitive public declaration cannot hide a native mapped-to-ordinary fallback", (t) => {
+  const { f } = dual(
+    t,
+    'import type {Fn} from "public-types";export type API=Fn;const proof:(fn:Fn)=>number=fn=>fn();',
+  );
+  f.write("node_modules/dual/runtime.d.ts", "export function make(): string;");
+  f.write("node_modules/public-types/package.json", {
+    name: "public-types",
+    version: "1.0.0",
+    type: "module",
+    exports: { ".": "./index.d.ts" },
+  });
+  f.write("node_modules/public-types/index.d.ts", 'export type Fn=typeof import("dual").make;');
+  ok(f.native("--noEmit"));
+  assert.throws(() => verify(f), /mapped|compile-only|declaration identity/iu);
+});
+
+test("an emitted declaration cannot switch ordinary physical package instances either", (t) => {
+  const { f } = dual(
+    t,
+    'import {make} from "dual";export const answer:number=make();import type {Public} from "ordinary";export type API=Public;const witness:API="author";',
+  );
+  const pkg = {
+    name: "ordinary",
+    version: "1.0.0",
+    type: "module",
+    exports: { ".": "./index.d.ts" },
+  };
+  f.write("src/node_modules/ordinary/package.json", pkg);
+  f.write("src/node_modules/ordinary/index.d.ts", 'export type Public="author";');
+  f.write("out/node_modules/ordinary/package.json", pkg);
+  f.write("out/node_modules/ordinary/index.d.ts", 'export type Public="consumer";');
+  ok(f.native("--noEmit"));
+  assert.throws(() => verify(f), /ordinary.*declaration identity|ordinary.*different physical/iu);
+});
+
 test("a genuine normal public declaration package and ordinary compiler-looking properties stay valid", (t) => {
   const f = diskProject(t);
   f.write("node_modules/tmacro/package.json", {

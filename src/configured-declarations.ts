@@ -100,6 +100,7 @@ export function verifyStandaloneDeclarations(
   const options = author.getCompilerOptions();
   const entries = new Map([...emit.outputFiles].map(([name, file]) => [name, file.text]));
   const roots: string[] = [];
+  const outputOwners = new Map<string, ts.SourceFile>();
   for (const [name, file] of emit.outputFiles) {
     const owner = file.sourceFileName && author.getSourceFile(file.sourceFileName);
     if (mapperName(name) || (owner && mapperSource(owner))) {
@@ -110,6 +111,7 @@ export function verifyStandaloneDeclarations(
         refuse(`native declaration ${name} has no ordinary emitting source`);
       }
       roots.push(name);
+      outputOwners.set(nativeKey(author, name), owner);
     }
   }
   if (!roots.length) {
@@ -134,17 +136,42 @@ export function verifyStandaloneDeclarations(
   const emitted = new Set([...entries.keys()].map((name) => nativeKey(author, name)));
   const originalRoots = new Set(author.getRootFileNames().map((name) => nativeKey(author, name)));
   const authorSources = new Set<string>();
+  const authorFiles = new Map<string, ts.SourceFile>();
+  const mappedModules = new Set<string>();
+  const mappedTypeReferences = new Set<string>();
+  function mapped(target: { resolvedFileName: string } | undefined) {
+    const file = target && author.getSourceFile(target.resolvedFileName);
+    return !!file && mapperSource(file);
+  }
   for (const name of author.getSourceFileNames()) {
     const sf = author.getSourceFile(name);
     const metadata = author.getSourceFileMetadata(name);
+    if (!sf || metadata?.isDefaultLibrary) {
+      continue;
+    }
+    const physical = physicalKey(author, sf.fileName);
+    authorFiles.set(physical, sf);
     if (
-      sf &&
-      !metadata?.isDefaultLibrary &&
-      (originalRoots.has(nativeKey(author, name)) ||
-        !metadata?.isFromExternalLibrary ||
-        mapperSource(sf))
+      originalRoots.has(nativeKey(author, name)) ||
+      !metadata?.isFromExternalLibrary ||
+      mapperSource(sf)
     ) {
-      authorSources.add(physicalKey(author, sf.fileName));
+      authorSources.add(physical);
+    }
+    for (const spec of sf.imports) {
+      if (
+        (ts.isStringLiteral(spec) || ts.isNoSubstitutionTemplateLiteral(spec)) &&
+        mapped(author.getResolvedModuleFromModuleSpecifier(spec))
+      ) {
+        mappedModules.add(spec.text);
+      }
+    }
+    for (const ref of sf.typeReferenceDirectives) {
+      if (
+        mapped(author.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(ref, sf.fileName))
+      ) {
+        mappedTypeReferences.add(ref.fileName);
+      }
     }
   }
   const meta = loadMetaDeclarations();
@@ -192,11 +219,72 @@ export function verifyStandaloneDeclarations(
       ) {
         refuse(`the public declaration graph borrows unshipped application source ${sf.fileName}`);
       }
+      // A successful independent typecheck is not enough if the author saw a
+      // mapped declaration while the downstream checker silently fell back to
+      // an ordinary sibling (.d.ts, @types, another conditional branch). For
+      // each exposed spelling that was mapped anywhere in the author graph,
+      // require the native emitting/physical owner's actual ordinary edge to
+      // resolve to the very same consumer declaration. An emitted import which
+      // the native emitter synthesized but whose provenance is not provable
+      // must not certify a different ABI. Related package *subpaths* are not
+      // equivalent spellings and do not enter this narrow check. A retained
+      // ordinary external edge must also keep its actual physical owner: two
+      // packages with the same native package ID need not declare the same API.
+      const owner =
+        outputOwners.get(nativeKey(author, sf.fileName)) ??
+        authorFiles.get(physicalKey(author, sf.fileName));
+      const sourceName = sf.fileName;
+      function verifyEdge(
+        specifier: string,
+        original: { resolvedFileName: string } | undefined,
+        resolved: { resolvedFileName: string } | undefined,
+        mappedSpelling: boolean,
+      ) {
+        const before = original && author.getSourceFile(original.resolvedFileName);
+        const fromMapped = !!before && mapperSource(before);
+        if (
+          !mappedSpelling &&
+          !fromMapped &&
+          !(before && author.getSourceFileMetadata(before.fileName)?.isFromExternalLibrary)
+        ) {
+          return;
+        }
+        const after = resolved && program.getSourceFile(resolved.resolvedFileName);
+        const afterOwner = after && (outputOwners.get(nativeKey(author, after.fileName)) ?? after);
+        const resolvedOwner =
+          resolved &&
+          (outputOwners.get(nativeKey(author, resolved.resolvedFileName))?.fileName ??
+            resolved.resolvedFileName);
+        if (
+          !original ||
+          !before ||
+          fromMapped ||
+          !afterOwner ||
+          !resolvedOwner ||
+          physicalKey(author, original.resolvedFileName) !== physicalKey(author, resolvedOwner) ||
+          physicalKey(author, before.fileName) !== physicalKey(author, afterOwner.fileName)
+        ) {
+          refuse(
+            `${sourceName}: the public declaration edge ${specifier} has no preserved ordinary native declaration identity${fromMapped || mappedSpelling ? "; a mapped signature cannot be replaced by a fallback" : "; the physical package instance changed"}`,
+          );
+        }
+      }
       for (const spec of sf.imports) {
         if (!ts.isStringLiteral(spec) && !ts.isNoSubstitutionTemplateLiteral(spec)) {
           continue;
         }
         const resolved = program.getResolvedModuleFromModuleSpecifier(spec);
+        verifyEdge(
+          spec.text,
+          owner &&
+            author.getResolvedModule(
+              owner.fileName,
+              spec.text,
+              program.getModeForUsageLocation(sf.fileName, spec),
+            ),
+          resolved,
+          mappedModules.has(spec.text),
+        );
         if (
           mapperName(spec.text) ||
           (resolved?.packageId?.name === "mprog.ts" &&
@@ -219,6 +307,13 @@ export function verifyStandaloneDeclarations(
         const resolved = program.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
           ref,
           sf.fileName,
+        );
+        verifyEdge(
+          ref.fileName,
+          owner &&
+            author.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(ref, owner.fileName),
+          resolved,
+          mappedTypeReferences.has(ref.fileName),
         );
         if (
           resolved?.packageId?.name === "mprog.ts" &&
