@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import type { Symbol as NativeSymbol, Signature } from "typescript/sync";
 import { loadMetaDeclarations, META_SPECIFIER } from "./ambient.ts";
 import { makeShim } from "./compiler-shim.ts";
+import { ConfiguredHostLoader } from "./configured-host-loader.ts";
 import {
   type ConfiguredSession,
   isMacroSource,
@@ -362,7 +363,8 @@ export function createConfiguredMacroRegistry(
       return { failure: error instanceof Error ? error.message : String(error) };
     }
   }
-  return createMacroRegistry(definitions, (key) => {
+  const loader = new ConfiguredHostLoader(session.api, p);
+  const registry = createMacroRegistry(definitions, (key) => {
     const root = units.get(key);
     if (!root || !meta) {
       throw new Error(`${key}: no native configured builder or meta declaration`);
@@ -376,10 +378,28 @@ export function createConfiguredMacroRegistry(
       reachable: [...units.values()],
       sourceOf,
       imported: (specifier) => imports.get(specifier),
-      configured: { declaration, unwrap, range, signature, runtimeImport },
+      configured: {
+        declaration,
+        unwrap,
+        range,
+        signature,
+        runtimeImport,
+        ordinaryDependency: (stmt, at, required) => loader.dependency(stmt, at, required),
+      },
       // The owning configured session retains this checker until the build is
       // done, including a closed type recipe borrowed by an actual entry.
       [Symbol.dispose]() {},
     };
   });
+  return {
+    prepare: registry.prepare,
+    observations: () => loader.observations(),
+    [Symbol.dispose]() {
+      try {
+        registry[Symbol.dispose]();
+      } finally {
+        loader[Symbol.dispose]();
+      }
+    },
+  };
 }

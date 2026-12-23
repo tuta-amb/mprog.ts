@@ -18,6 +18,7 @@ type Analysis = ReturnType<typeof analyzeHostDefinition>;
 interface Module {
   readonly unit: HostSource;
   readonly analysis: Analysis;
+  readonly ordinary: Map<number, object>;
   state:
     | { phase: "unstarted" }
     | { phase: "initializing"; builders?: Builders }
@@ -93,6 +94,19 @@ export function createMacroRegistry(
           throw new Error("Use a direct getTypeArg<T>() call for a reified macro parameter.");
         },
       }),
+      ordinary(index: number, name: string) {
+        const namespace = m.ordinary.get(index);
+        if (!namespace) {
+          throw new Error("Ordinary module dependency is not initialized");
+        }
+        if (name === "*") {
+          return namespace;
+        }
+        if (!Object.hasOwn(namespace, name)) {
+          throw new Error(`Ordinary ESM namespace has no export '${name}'`);
+        }
+        return Reflect.get(namespace, name);
+      },
       binding(file: string, name: string) {
         return nativeFunction(known(file), name).value;
       },
@@ -159,8 +173,12 @@ export function createMacroRegistry(
         new Map([[m.unit.key, m.unit.source]]),
       );
     }
-    for (const dependency of m.analysis.dependencies) {
-      assertLoadable(known(dependency), seen);
+    for (const step of m.analysis.loadOrder) {
+      if ("macro" in step) {
+        assertLoadable(known(step.macro), seen);
+      } else {
+        m.analysis.ordinary[step.ordinary].preflight();
+      }
     }
   }
   function load(m: Module): Builders {
@@ -182,8 +200,12 @@ export function createMacroRegistry(
     const pending: Extract<Module["state"], { phase: "initializing" }> = { phase: "initializing" };
     m.state = pending;
     try {
-      for (const file of m.analysis.dependencies) {
-        load(known(file));
+      for (const step of m.analysis.loadOrder) {
+        if ("macro" in step) {
+          load(known(step.macro));
+        } else {
+          m.ordinary.set(step.ordinary, m.analysis.ordinary[step.ordinary].load());
+        }
       }
       const { lowering, bindings } = m.analysis;
       initialize(
@@ -274,6 +296,7 @@ export function createMacroRegistry(
           additions.push({
             unit,
             analysis: analyzeHostDefinition(project, unit),
+            ordinary: new Map(),
             state: { phase: "unstarted" },
           });
         }

@@ -139,6 +139,7 @@ export async function runConfiguredBuild(
     expanded: reply.expanded,
     rounds: reply.rounds,
     runtimeProofs: reply.runtimeProofs,
+    hostExecutable: reply.hostExecutable,
   };
 }
 
@@ -167,6 +168,7 @@ export async function runConfiguredPlan({
         revision: candidate.revision,
         expanded: candidate.expanded,
         runtimeProofs: candidate.runtimeProofs,
+        hostExecutable: candidate.hostExecutable,
       },
     },
     controls,
@@ -458,6 +460,10 @@ async function execute(message: unknown) {
           verifyRuntimeProof(proof);
         }
       }
+      if (message.candidate?.hostExecutable) {
+        const { verifyHostObservations } = await import("./configured-host-loader.ts");
+        verifyHostObservations(message.candidate.hostExecutable);
+      }
       reply = {
         v: 1,
         kind: "configured-plan",
@@ -487,6 +493,7 @@ async function execute(message: unknown) {
         expanded: result.expanded.map(([file, text]) => [file, text]),
         rounds: result.rounds,
         runtimeProofs: result.runtimeProofs,
+        hostExecutable: result.hostExecutable,
       };
     } else {
       const { compileProject } = await import("./compiler.ts");

@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  config,
+  type DiskProject,
+  diskProject,
+  installTarball,
+  put,
+} from "../support/configured-project.ts";
+
+const meta = 'import type {Quote} from "mprog.ts/meta";';
+const flag = "__mprogHostEvents";
+const record = (event: string) =>
+  `const state=globalThis as { ${flag}?:string[] };(state.${flag}??=[]).push(${JSON.stringify(event)});`;
+function runHost(
+  f: DiskProject,
+  main: string,
+  name = "outer",
+  options: { flags?: readonly string[]; mutate?: string } = {},
+) {
+  const script = `
+    import {openConfiguredProject,resolveMacroImport} from ${JSON.stringify(new URL("../../src/configured-native.ts", import.meta.url).href)};
+    import {discoverApplication} from ${JSON.stringify(new URL("../../src/configured-project.ts", import.meta.url).href)};
+    import {createConfiguredMacroRegistry} from ${JSON.stringify(new URL("../../src/configured-host.ts", import.meta.url).href)};
+    import {verifyHostObservations} from ${JSON.stringify(new URL("../../src/configured-host-loader.ts", import.meta.url).href)};
+    import {writeFileSync} from "node:fs";
+    import * as ts from "typescript/ast";
+    const [cfg,main,name,mutate]=process.argv.slice(1);
+    try{
+      using session=openConfiguredProject(cfg,[]);
+      const {definitions}=discoverApplication(session);
+      using registry=createConfiguredMacroRegistry(session,definitions);
+      const stmt=session.base.program.getSourceFile(main).statements.find(ts.isImportDeclaration);
+      const key=resolveMacroImport(session.base,stmt).key;
+      const text=registry.prepare(key).invoke(name,[],{},{file:main,offset:0,reservedNames:new Set()});
+      const value=new Function("return ("+text+");")();
+      if(mutate){
+        const evidence=registry.observations();
+        writeFileSync(mutate,"{}");
+        verifyHostObservations(evidence);
+      }
+      console.log(JSON.stringify({value,events:globalThis.${flag}??[]}));
+    }catch(e){
+      console.log(JSON.stringify({error:String(e),events:globalThis.${flag}??[]}));
+      process.exitCode=1;
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--experimental-import-meta-resolve",
+      ...(options.flags ?? []),
+      "--input-type=module",
+      "-e",
+      script,
+      f.cfg,
+      main,
+      name,
+      ...(options.mutate ? [options.mutate] : []),
+    ],
+    {
+      cwd: new URL("../../", import.meta.url),
+      encoding: "utf8",
+      timeout: 30000,
+      windowsHide: true,
+    },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.signal, null, result.stderr);
+  return {
+    status: result.status,
+    ...(JSON.parse(result.stdout) as { value?: unknown; error?: string; events: string[] }),
+  };
+}
+function project(f: DiskProject, body: string) {
+  f.write("src/outer.tmacro", meta + body);
+  const main = f.write(
+    "src/main.ts",
+    'import {outer} from "./outer.tmacro" with{type:"macro"};export const result=outer();',
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  return main;
+}
+function packageFixture(f: DiskProject, source: string, target = "module.mjs") {
+  const lib = join(f.work, "ordinary helper package");
+  put(join(lib, "package.json"), {
+    name: "fixture-ordinary",
+    version: "1.0.0",
+    type: "module",
+    files: ["types.d.ts", target, "wrong.cjs"],
+    exports: { ".": { types: "./types.d.ts", import: "./" + target, require: "./wrong.cjs" } },
+  });
+  put(
+    join(lib, "types.d.ts"),
+    "export let counter:number;export function bump():void;export function unbound():boolean;",
+  );
+  put(join(lib, target), source);
+  put(join(lib, "wrong.cjs"), "module.exports={counter:-99,bump(){},unbound(){return false}};");
+  installTarball(f, lib);
+}
+
+test("ordinary package host uses real ESM import conditions, native live values and namespace identity", (t) => {
+  const f = diskProject(t);
+  packageFixture(
+    f,
+    `(globalThis.${flag}??=[]).push("package");export let counter=0;export function bump(){counter++}export function unbound(){return this===undefined}`,
+  );
+  const main = project(
+    f,
+    'import {counter,bump,unbound} from "fixture-ordinary";import * as one from "fixture-ordinary";import * as two from "fixture-ordinary";export function outer():Quote<string>{const before=counter;bump();bump();const answer=String(before)+":"+String(counter)+":"+String(one===two)+":"+String(unbound());return quote{~{answer}}}',
+  );
+  assert.deepEqual(runHost(f, main), { status: 0, value: "0:2:true:true", events: ["package"] });
+});
+
+test("ordinary local native ESM cycles keep live bindings and a single instance", (t) => {
+  const f = diskProject(t);
+  f.write(
+    "src/a.ts",
+    'import {step} from "./b.js";export let n=0;export function bump(){n++;step()}export function value(){return n}' +
+      record("a"),
+  );
+  f.write(
+    "src/b.ts",
+    'import {value} from "./a.js";export let m=0;export function step(){m+=value()}' + record("b"),
+  );
+  const main = project(
+    f,
+    'import {bump,n} from "./a.js";import {m} from "./b.js";export function outer():Quote<string>{bump();bump();const value=String(n)+":"+String(m);return quote{~{value}}}',
+  );
+  assert.deepEqual(runHost(f, main), { status: 0, value: "2:3", events: ["b", "a"] });
+});
+
+test("native local ordinary TDZ stays a native loader failure", (t) => {
+  const f = diskProject(t);
+  f.write("src/a.ts", 'import {b} from "./b.js";export const a:number=b+1;');
+  f.write("src/b.ts", 'import {a} from "./a.js";export const b:number=a+1;');
+  const main = project(
+    f,
+    'import {a} from "./a.js";' +
+      record("outer") +
+      "export function outer():Quote<number>{return quote{~{a}}}",
+  );
+  const result = runHost(f, main);
+  assert.equal(result.status, 1);
+  assert.match(result.error ?? "", /before initialization/iu);
+  assert.deepEqual(result.events, []);
+});
+
+for (const [label, target, body, reason] of [
+  [
+    "top-level await",
+    "module.mjs",
+    "await 0;export let counter=1;",
+    /top-level await|async module/iu,
+  ],
+  [
+    "module.exports override",
+    "module.mjs",
+    "const custom={counter:1};export {custom as 'module.exports'};export let counter=1;",
+    /module\.exports/iu,
+  ],
+  ["CommonJS root", "module.cjs", "module.exports={counter:1};", /CommonJS|ESM format/iu],
+  [
+    "default namespace",
+    "module.mjs",
+    "export default 42;export let counter=1;",
+    /default-export ESM/iu,
+  ],
+] as const) {
+  test(`unsupported ordinary ${label} fails before native or builder effects`, (t) => {
+    const f = diskProject(t);
+    packageFixture(f, `(globalThis.${flag}??=[]).push("bad module");` + body, target);
+    const main = project(
+      f,
+      'import {counter} from "fixture-ordinary";' +
+        record("outer") +
+        "export function outer():Quote<number>{return quote{~{counter}}}",
+    );
+    const result = runHost(f, main);
+    assert.equal(result.status, 1);
+    assert.match(result.error ?? "", reason);
+    assert.deepEqual(result.events, []);
+  });
+}
+test("ordinary side-effect import order follows the authored marked module order", (t) => {
+  const f = diskProject(t);
+  f.write("src/first.ts", record("first") + "export {};");
+  f.write("src/second.ts", record("second") + "export {};");
+  f.write(
+    "src/child.tmacro",
+    meta + record("child") + "export function child():Quote<number>{return quote{1}}",
+  );
+  const main = project(
+    f,
+    'import "./first.js";import {child} from "./child.tmacro" with{type:"macro"};import "./second.js";' +
+      record("outer") +
+      "export function outer():Quote<number>{return child();}",
+  );
+  assert.deepEqual(runHost(f, main), {
+    status: 0,
+    value: 1,
+    events: ["first", "child", "second", "outer"],
+  });
+});
+
+test("disabled native synchronous ESM support rejects before an earlier marked module initializes", (t) => {
+  const f = diskProject(t);
+  f.write(
+    "src/child.tmacro",
+    meta + record("child") + "export function child():Quote<number>{return quote{1}}",
+  );
+  f.write("src/helper.ts", record("helper") + "export const n=2;");
+  const main = project(
+    f,
+    'import {child} from "./child.tmacro" with{type:"macro"};import {n} from "./helper.js";export function outer():Quote<number>{return quote{~{child()}+~{n}}}',
+  );
+  const result = runHost(f, main, "outer", { flags: ["--no-require-module"] });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.events, []);
+  assert.match(result.error ?? "", /native synchronous ESM loading is disabled/u);
+});
+test("ordinary executable evidence includes missing nearer manifests", (t) => {
+  const f = diskProject(t);
+  packageFixture(f, "export let counter=7;", "nested/module.mjs");
+  const main = project(
+    f,
+    'import {counter} from "fixture-ordinary";export function outer():Quote<number>{return quote{~{counter}}}',
+  );
+  const result = runHost(f, main, "outer", {
+    mutate: f.path("node_modules/fixture-ordinary/nested/package.json"),
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.error ?? "",
+    /package\.json: an ordinary executable build dependency changed/u,
+  );
+});

@@ -44,10 +44,12 @@ export async function evaluateConfigured(
       runtimeProofs = verifyRuntimeImports(session.api, p, emit, edges, job.removedPaths);
     },
   });
+  const hostExecutable = registry.observations();
   return {
     revision,
     expanded: Object.entries(result.expanded),
     rounds: result.rounds,
     ...(runtimeProofs && { runtimeProofs }),
+    ...((hostExecutable.files.length || hostExecutable.resolutions.length) && { hostExecutable }),
   };
 }

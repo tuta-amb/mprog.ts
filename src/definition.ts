@@ -4,6 +4,7 @@ import * as ast from "typescript/ast";
 import { type Diagnostic, flattenDiagnosticMessage } from "typescript/sync";
 import { META_SPECIFIER } from "./ambient.ts";
 import { checkMacroContract, MacroContractError, type MacroShim } from "./compiler-shim.ts";
+import type { OrdinaryDependency } from "./configured-host-loader.ts";
 import {
   type DefinitionDiagnostic,
   type DefinitionLocation,
@@ -14,6 +15,40 @@ import { type HostProject, type HostSource, hostSources, openHostProject } from 
 import { verifyResidual } from "./host-residual.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { analyzeStaging, privateRuntimeName, type Rewrite, SourceMap } from "./staging.ts";
+
+function isWriteTarget(n: ast.Identifier): boolean {
+  let target: ast.Node = n;
+  for (let p = target.parent; p; p = target.parent) {
+    if (ast.isBinaryExpression(p) && p.left === target) {
+      return ast.isAssignmentOperator(p.operatorToken.kind);
+    }
+    if (
+      (ast.isPrefixUnaryExpression(p) || ast.isPostfixUnaryExpression(p)) &&
+      p.operand === target
+    ) {
+      return (
+        p.operator === ast.SyntaxKind.PlusPlusToken || p.operator === ast.SyntaxKind.MinusMinusToken
+      );
+    }
+    if ((ast.isForOfStatement(p) || ast.isForInStatement(p)) && p.initializer === target) {
+      return true;
+    }
+    if (
+      ast.isParenthesizedExpression(p) ||
+      ast.isArrayLiteralExpression(p) ||
+      ast.isObjectLiteralExpression(p) ||
+      ast.isShorthandPropertyAssignment(p) ||
+      ast.isSpreadElement(p) ||
+      ast.isSpreadAssignment(p) ||
+      (ast.isPropertyAssignment(p) && p.initializer === target)
+    ) {
+      target = p;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
 
 export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   const { key: filename, source, path: CHECK, projection } = unit;
@@ -78,6 +113,10 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   const bindings: string[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
   const loaderBlockers: DefinitionDiagnostic[] = [];
+  const ordinary: OrdinaryDependency[] = [];
+  const loadOrder: ({ macro: string } | { ordinary: number })[] = [];
+  const ordinaryReads: Rewrite[] = [];
+  const buildReferences = new Map<number, { node: ast.Identifier; offset: number }[]>();
   // A marked import used exclusively as generated application syntax is not
   // a build-time dependency: discarded syntax cannot initialize that module.
   const buildUses = new Set<number>();
@@ -98,6 +137,11 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
         : checker.getSymbolAtLocation(n);
       if (span && symbol) {
         (span.stage === 0 ? buildUses : quoteUses).add(symbol.id);
+        if (span.stage === 0) {
+          const list = buildReferences.get(symbol.id) ?? [];
+          list.push({ node: n, offset: span.start });
+          buildReferences.set(symbol.id, list);
+        }
       }
     }
     n.forEachChild(read);
@@ -179,7 +223,10 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
         for (const item of stmt.importClause.namedBindings.elements) {
           const symbol = checker.getSymbolAtLocation(item.name);
           if (!item.isTypeOnly && symbol && buildUses.has(symbol.id)) {
-            dependencies.add(target.key);
+            if (!dependencies.has(target.key)) {
+              dependencies.add(target.key);
+              loadOrder.push({ macro: target.key });
+            }
             bindings.push(
               `const ${item.name.getText()}=${runtimeName}.binding(${JSON.stringify(target.key)},${JSON.stringify((item.propertyName ?? item.name).text)});`,
             );
@@ -199,46 +246,80 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
       )
     ) {
       const clause = stmt.importClause;
-      const values: ast.Identifier[] = [];
+      const values: { name: ast.Identifier; exportName: string }[] = [];
       if (clause && !ast.isTypeOnlyImportDeclaration(clause)) {
         if (clause.name) {
-          values.push(clause.name);
+          values.push({ name: clause.name, exportName: "default" });
         }
         const list = clause.namedBindings;
-        if (list) {
-          if (ast.isNamespaceImport(list)) {
-            values.push(list.name);
-          } else {
-            for (const item of list.elements) {
-              if (!item.isTypeOnly) {
-                values.push(item.name);
-              }
+        if (list && ast.isNamespaceImport(list)) {
+          values.push({ name: list.name, exportName: "*" });
+        } else if (list) {
+          for (const item of list.elements) {
+            if (!item.isTypeOnly) {
+              values.push({ name: item.name, exportName: (item.propertyName ?? item.name).text });
             }
           }
         }
       }
       const isTypeOnly = clause && ast.isTypeOnlyImportDeclaration(clause);
-      const quoteOnly =
-        values.length > 0 &&
-        values.every((name) => {
-          const s = checker.getSymbolAtLocation(name);
-          return !!s && quoteUses.has(s.id) && !buildUses.has(s.id);
-        });
-      // These ordinary named bindings are either type-erased or carried as
-      // native value references by surviving quote pieces. Other ordinary
-      // module execution is a demand-time loader limitation, not a reason to
-      // invalidate an unused, natively checked definition. Never evaluate or
-      // silently discard its side effects when that definition is demanded.
-      if (!isTypeOnly && !quoteOnly) {
-        loaderBlockers.push({
-          ...authored(
-            stmt.getStart(),
-            stmt.end,
-            "The configured ordinary build import needs a native executable loader; this profile carries only quote-stage named value imports.",
-          ),
-          code: "MP_IMPORT",
-          related: [],
-        });
+      const verbatim = program.getCompilerOptions().verbatimModuleSyntax;
+      const buildValues = values.flatMap((v) => {
+        const s = checker.getSymbolAtLocation(v.name);
+        if (!s) {
+          return [];
+        }
+        const actual = buildUses.has(s.id);
+        // Quote-only refs belong to the application. Other unused bindings
+        // obey the configured native import elision mode.
+        if (actual || (verbatim && !quoteUses.has(s.id))) {
+          return [{ ...v, id: s.id }];
+        }
+        return [];
+      });
+      // Explicit side-effect imports always load; inline type-only imports
+      // under verbatimModuleSyntax retain an empty ESM import.
+      if (!isTypeOnly && (!clause || buildValues.length || (!values.length && verbatim))) {
+        const start = map.closestSource(stmt.getStart());
+        const lines = source.slice(0, start).split(/\r\n|[\r\n\u2028\u2029]/u);
+        const at = `${filename}:${lines.length}:${lines[lines.length - 1].length + 1}`;
+        try {
+          const load = project.configured.ordinaryDependency(
+            stmt,
+            at,
+            buildValues.map((v) => v.exportName),
+          );
+          const index = ordinary.push(load) - 1;
+          loadOrder.push({ ordinary: index });
+          for (const value of buildValues) {
+            for (const reference of buildReferences.get(value.id) ?? []) {
+              const n = reference.node;
+              if (isWriteTarget(n)) {
+                throw new Error("An ordinary ESM import is a read-only binding.");
+              }
+              const end = reference.offset + n.getWidth();
+              const raw = source.slice(reference.offset, end);
+              const key = ast.isShorthandPropertyAssignment(n.parent)
+                ? `${n.text === "__proto__" ? '["__proto__"]' : raw}: `
+                : "";
+              ordinaryReads.push({
+                start: reference.offset,
+                end,
+                text: `${key}(${runtimeName}.ordinary(${index},${JSON.stringify(value.exportName)}))`,
+              });
+            }
+          }
+        } catch (error) {
+          loaderBlockers.push({
+            ...authored(
+              stmt.getStart(),
+              stmt.end,
+              error instanceof Error ? error.message : String(error),
+            ),
+            code: "MP_IMPORT",
+            related: [],
+          });
+        }
       }
       imports.push({
         start: map.closestSource(stmt.getStart()),
@@ -321,7 +402,7 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   return {
     contract,
     lowering: {
-      edits: [...imports, ...semantics.edits, ...host.edits],
+      edits: [...imports, ...ordinaryReads, ...semantics.edits, ...host.edits],
       meta: semantics.meta,
       runtimeName,
       rewriteReflect: false,
@@ -330,6 +411,8 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     locations,
     dependencies: [...dependencies],
     loaderBlockers,
+    ordinary,
+    loadOrder,
     calls: host.calls,
   };
 }
