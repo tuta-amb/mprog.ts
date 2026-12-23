@@ -325,7 +325,10 @@ export function outer(): Quote<number> {
   );
   const built = app.build();
   assert.equal(built.status, 1);
-  assert.match(built.stderr, /ops\.tmacro:4:10: outside/u);
+  assert.match(
+    built.stderr,
+    /failed: outside \(last observed failing builder call: ops\.tmacro:4:10\)/u,
+  );
 });
 
 for (const separate of [false, true]) {
@@ -440,3 +443,60 @@ test("unsupported recursive module linking cannot be swallowed by a body", (t) =
   assert.match(result.stderr, /initializ|cycl/iu);
   assert.doesNotMatch(result.stdout, /unexpected-(?:outer|child)-init/u);
 });
+
+test("a reused thrown reason does not turn a caught call into the final error location", (t) => {
+  const app = project(
+    t,
+    `export function first():Quote<number>{throw "same";}
+export function outer():Quote<number>{
+  try { first(); } catch {}
+  throw "same";
+}`,
+    "console.log(outer());",
+  );
+  const result = app.build();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /main\.ts:2:\d+: outer: ops\.tmacro: macro 'outer' failed: same/u);
+  assert.match(result.stderr, /last observed failing builder call: ops\.tmacro:4:9/u);
+});
+
+for (const imported of [false, true]) {
+  test(`a closed default is the native ${imported ? "imported" : "local"} declaration's slot`, (t) => {
+    const definition = `type Shape={n:number};
+      export function kind<T=Shape>():Quote<string>{return quote{~{getTypeArg<T>().fields[0].type.kind}};}`;
+    const use = imported
+      ? 'import {kind} from "./child.tmacro" with {type:"macro"}; type Shape={n:string};'
+      : definition;
+    const app = project(
+      t,
+      use +
+        `export function outer():Quote<string>{const a=kind(), b=kind<${imported ? "Shape" : "{n:string}"}>();return quote{~{a}+":"+~{b}};}`,
+      "console.log(outer());",
+      imported ? { "child.tmacro": meta + definition } : {},
+    );
+    assert.equal(output(app), "number:string");
+  });
+}
+
+for (const [label, source] of [
+  [
+    "an inferred slot distinct from the declared default",
+    `type Shape={n:number};
+    export function kind<T=Shape>(_s?:T):Quote<string>{console.log("unexpected-default-builder");return quote{~{getTypeArg<T>().fields[0].type.kind}};}
+    export function outer():Quote<string>{return kind({n:"actually a string"});}`,
+  ],
+  [
+    "a default that still depends on an outer parameter",
+    `type Box<T>={n:T};
+    export function kind<T,U=Box<T>>():Quote<string>{console.log("unexpected-default-builder");return quote{~{getTypeArg<U>().fields[0].type.kind}};}
+    export function outer<T>():Quote<string>{return kind<T>();}`,
+  ],
+] as const) {
+  test(`a declared default cannot authorize ${label}`, (t) => {
+    const app = project(t, source, "console.log(outer());");
+    const result = app.build();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /MP_INTRINSIC.*unsupported generic substitution/u);
+    assert.doesNotMatch(result.stdout, /unexpected-default-builder/u);
+  });
+}

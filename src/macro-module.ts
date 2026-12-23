@@ -289,7 +289,12 @@ export function createMacroRegistry(definitions: ReadonlyMap<string, string>) {
         const failure = trace.failure;
         const locations = failure && Object.is(failure.reason, cause) ? failure.locations : [];
         const message = describeFailure(cause);
-        throw new Error(`${file}: macro '${name}' failed: ${[...locations, message].join(": ")}`, {
+        // An authored catch can later throw the same primitive or object.
+        // These observations are useful context, not a certified throw site.
+        const last = locations.length
+          ? ` (last observed failing builder call: ${locations.join(" -> ")})`
+          : "";
+        throw new Error(`${file}: macro '${name}' failed: ${message}${last}`, {
           cause,
         });
       } finally {
