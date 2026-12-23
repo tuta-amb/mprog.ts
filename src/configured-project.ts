@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { Project } from "typescript/sync";
@@ -14,6 +14,7 @@ import {
   sameFile,
   sourceLocation,
 } from "./configured-native.ts";
+import type { RuntimeProof } from "./configured-runtime.ts";
 
 interface Request {
   readonly config: string;
@@ -22,7 +23,7 @@ interface Request {
   readonly removedPaths: readonly string[];
   readonly verifyOutputRoot?: (root: string, inputs: Iterable<string>) => void;
 }
-interface Plan {
+export interface ConfiguredPlan {
   readonly kind: "ready";
   readonly files: ReadonlyMap<string, string>;
   readonly inputs: ReadonlySet<string>;
@@ -320,7 +321,7 @@ export function observeConfiguredProject(p: Project) {
   }
   for (const n of p.program.getSourceFileNames()) {
     const sf = source(p, n);
-    if (!sf.canonicalSourceFileName) {
+    if (!sf.canonicalSourceFileName && isAbsolute(n)) {
       inputs.add(n);
     }
     add([
@@ -366,15 +367,20 @@ export function checkedWorkerGraph(session: ConfiguredSession, expectedRevision:
 export interface ConfiguredCandidate {
   readonly revision: string;
   readonly expanded: readonly (readonly [file: string, text: string])[];
+  readonly runtimeProofs?: readonly RuntimeProof[];
 }
-interface ExpansionNeeded {
+export interface ExpansionNeeded {
+  readonly inputs: ReadonlySet<string>;
+  readonly outDir: string | undefined;
+  readonly declarationOnly: boolean;
+  readonly noEmit: boolean;
   readonly kind: "expansion";
   readonly revision: string;
 }
 export function planConfigured(
   r: Request,
   candidate?: ConfiguredCandidate,
-): Plan | ExpansionNeeded {
+): ConfiguredPlan | ExpansionNeeded {
   using session = openConfiguredProject(r.config, r.removedPaths);
   const p = session.base;
   const cfg = p.parsedCommandLine;
@@ -457,7 +463,7 @@ export function planConfigured(
       );
     }
     if (!candidate) {
-      return { kind: "expansion", revision: observation.revision };
+      return { kind: "expansion", ...observation, outDir, declarationOnly, noEmit };
     }
     const rows = new Map(candidate.expanded);
     if (
