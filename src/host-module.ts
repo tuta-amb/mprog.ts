@@ -25,8 +25,8 @@ export function initialize(
   filename: string,
   lowered: string,
   runtimeName: string,
-  host: object,
-): Builders {
+  host: { readonly install: (builders: Builders) => void },
+): void {
   using api = new API();
   using executable = api.createSnapshot({
     fileSystem: createProjectFileSystem([[EXEC_PATH, lowered]]),
@@ -101,7 +101,10 @@ export function initialize(
   }
   const factory = new Function(
     runtimeName,
-    `"use strict";\n${source}${js.slice(end)}\nreturn {${table.join(",")}};`,
-  ) as (host: object) => Builders;
-  return factory(host);
+    // Declarations are already hoisted when this native scope is entered.
+    // The body factories close over that same scope, so an initial call
+    // still observes the real TDZ, not a second or partly copied module.
+    `"use strict";\n${runtimeName}.install({${table.join(",")}});\n${source}${js.slice(end)}`,
+  ) as (host: object) => void;
+  factory(host);
 }
