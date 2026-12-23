@@ -407,6 +407,9 @@ export class ConfiguredHostLoader implements Disposable {
     let planned: Link | undefined;
     return {
       preflight: () => {
+        if (!process.features.require_module) {
+          return reject(at, "native synchronous ESM loading is disabled");
+        }
         if (planned) {
           return;
         }

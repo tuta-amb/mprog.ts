@@ -14,13 +14,20 @@ const meta = 'import type {Quote} from "mprog.ts/meta";';
 const flag = "__mprogHostEvents";
 const record = (event: string) =>
   `const state=globalThis as { ${flag}?:string[] };(state.${flag}??=[]).push(${JSON.stringify(event)});`;
-function runHost(f: DiskProject, main: string, name = "outer") {
+function runHost(
+  f: DiskProject,
+  main: string,
+  name = "outer",
+  options: { flags?: readonly string[]; mutate?: string } = {},
+) {
   const script = `
     import {openConfiguredProject,resolveMacroImport} from ${JSON.stringify(new URL("../../src/configured-native.ts", import.meta.url).href)};
     import {discoverApplication} from ${JSON.stringify(new URL("../../src/configured-project.ts", import.meta.url).href)};
     import {createConfiguredMacroRegistry} from ${JSON.stringify(new URL("../../src/configured-host.ts", import.meta.url).href)};
+    import {verifyHostObservations} from ${JSON.stringify(new URL("../../src/configured-host-loader.ts", import.meta.url).href)};
+    import {writeFileSync} from "node:fs";
     import * as ts from "typescript/ast";
-    const [cfg,main,name]=process.argv.slice(1);
+    const [cfg,main,name,mutate]=process.argv.slice(1);
     try{
       using session=openConfiguredProject(cfg,[]);
       const {definitions}=discoverApplication(session);
@@ -29,6 +36,11 @@ function runHost(f: DiskProject, main: string, name = "outer") {
       const key=resolveMacroImport(session.base,stmt).key;
       const text=registry.prepare(key).invoke(name,[],{},{file:main,offset:0,reservedNames:new Set()});
       const value=new Function("return ("+text+");")();
+      if(mutate){
+        const evidence=registry.observations();
+        writeFileSync(mutate,"{}");
+        verifyHostObservations(evidence);
+      }
       console.log(JSON.stringify({value,events:globalThis.${flag}??[]}));
     }catch(e){
       console.log(JSON.stringify({error:String(e),events:globalThis.${flag}??[]}));
@@ -37,7 +49,17 @@ function runHost(f: DiskProject, main: string, name = "outer") {
   `;
   const result = spawnSync(
     process.execPath,
-    ["--experimental-import-meta-resolve", "--input-type=module", "-e", script, f.cfg, main, name],
+    [
+      "--experimental-import-meta-resolve",
+      ...(options.flags ?? []),
+      "--input-type=module",
+      "-e",
+      script,
+      f.cfg,
+      main,
+      name,
+      ...(options.mutate ? [options.mutate] : []),
+    ],
     {
       cwd: new URL("../../", import.meta.url),
       encoding: "utf8",
@@ -181,4 +203,37 @@ test("ordinary side-effect import order follows the authored marked module order
     value: 1,
     events: ["first", "child", "second", "outer"],
   });
+});
+
+test("disabled native synchronous ESM support rejects before an earlier marked module initializes", (t) => {
+  const f = diskProject(t);
+  f.write(
+    "src/child.tmacro",
+    meta + record("child") + "export function child():Quote<number>{return quote{1}}",
+  );
+  f.write("src/helper.ts", record("helper") + "export const n=2;");
+  const main = project(
+    f,
+    'import {child} from "./child.tmacro" with{type:"macro"};import {n} from "./helper.js";export function outer():Quote<number>{return quote{~{child()}+~{n}}}',
+  );
+  const result = runHost(f, main, "outer", { flags: ["--no-require-module"] });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.events, []);
+  assert.match(result.error ?? "", /native synchronous ESM loading is disabled/u);
+});
+test("ordinary executable evidence includes missing nearer manifests", (t) => {
+  const f = diskProject(t);
+  packageFixture(f, "export let counter=7;", "nested/module.mjs");
+  const main = project(
+    f,
+    'import {counter} from "fixture-ordinary";export function outer():Quote<number>{return quote{~{counter}}}',
+  );
+  const result = runHost(f, main, "outer", {
+    mutate: f.path("node_modules/fixture-ordinary/nested/package.json"),
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.error ?? "",
+    /package\.json: an ordinary executable build dependency changed/u,
+  );
 });
