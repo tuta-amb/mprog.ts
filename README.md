@@ -37,7 +37,11 @@ npm run build
 node dist/cli.js expand examples/validator/main.ts
 ```
 
-`expand` prints TypeScript. Macro code currently shares its stdout: keep builders quiet or send logs to stderr before redirecting the output to a file. `check` validates without writing application output; `build` emits JavaScript. **All three driver commands execute trusted macro code.** Do not run them on untrusted projects. The separate TypeScript content mapper reads and projects source without invoking macro bodies. The installed native mapper test explicitly opts in to running the mapper package; that permission is not a blanket trust recommendation.
+`expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` emits JavaScript. **All three commands execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
+
+Each explicit build runs in a fresh, noninteractive Node process. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
+
+This is not a sandbox. Macros have the build user's permissions and must finish their own external tools before returning. A deliberately detached or unjoined process can outlive its builder and keep a captured log stream open. Compose builders directly rather than starting a second explicit build inside one. Workers inherit `NODE_OPTIONS` and preserve explicit Node `--conditions`/`-C` labels, along with the switches controlling the built-in `node-addons` and `module-sync` conditions. Launcher eval, debugger and loader arguments are not replayed. Node configuration files are not supported for worker launches.
 
 ## Choose what runs when
 
@@ -65,6 +69,21 @@ type, including the `const` declarations that supply its value. If a suppressed
 missing type leaves an entire conditional uncheckable, the driver rejects it
 even if its selected branch is a literal. An explicitly authored `any` keeps
 its ordinary TypeScript meaning.
+
+### Inspecting and inserting types
+
+`getTypeArg<T>()` reflects the type TypeScript chose at this call, including inference.
+Use `t.name` for display, `t.fields` to inspect properties, and `~{t}` in a type position
+to emit a **checked reference** to that type. For example, `~{t}[]` groups the element
+type correctly even when it is a union. A named property can use its parent's indexed
+access (`(typeof model)["row"]`) when the property's own type is private.
+
+Inspection does not require a printable name. Insertion does require proof in the
+caller's scope. For a union or intersection member, or a field without a string key,
+closed primitive types work directly. Otherwise, a native declaration must distinguish
+it from its siblings: enumeration order and a matching display name are not proof.
+If a hole cannot be reified, give the macro an accessible caller type rather than
+pasting the display string.
 
 ## Development
 

@@ -27,6 +27,8 @@ interface Span {
 }
 
 interface Site {
+  readonly typeHole?: string;
+  readonly query?: boolean;
   readonly start: number;
   readonly end: number;
   readonly kind: ts.SyntaxKind;
@@ -141,16 +143,17 @@ export class CaptureLedger {
     return { ...source, line: lines.length, column: lines[lines.length - 1].length + 1 };
   }
 
-  #anchor(node: ts.Node): string {
+  /** Stable across native revisions, including clones of the same source. */
+  declarationId(node: ts.Node, position = node.getStart()): string {
     const path = node.getSourceFile().fileName;
     const file = this.#names.get(path);
     // Compiler library and shim declarations do not participate in application edits.
     return file
-      ? node.kind + "/" + this.identity(file, node.getStart())
-      : JSON.stringify([path, node.kind, node.getStart()]);
+      ? node.kind + "/" + this.identity(file, position)
+      : JSON.stringify([path, node.kind, position]);
   }
 
-  capture(file: string, expression: ts.Expression, checker: Checker): CapturedExpression {
+  capture(file: string, expression: ts.Node, checker: Checker, query = false): CapturedExpression {
     const start = expression.getStart();
     const token = Object.freeze({ text: expression.getText() });
     const sites: Site[] = [];
@@ -162,15 +165,19 @@ export class CaptureLedger {
       ) {
         return { relative: node.getStart() - start, kind: node.kind };
       }
-      return this.#anchor(node);
+      return this.declarationId(node);
     };
     function walk(node: ts.Node): void {
-      const facts = inspectCapture(node, checker, anchor);
+      const facts = inspectCapture(node, checker, anchor, query);
       if (facts) {
         sites.push({
           start: node.getStart() - start,
           end: node.end - start,
-          kind: node.kind,
+          // Value `this` is a ThisKeyword; the same receiver in a type
+          // query is an Identifier. Check the original owner in either form.
+          kind:
+            query && node.kind === ts.SyntaxKind.ThisKeyword ? ts.SyntaxKind.Identifier : node.kind,
+          query,
           ...facts,
         });
       }
@@ -232,7 +239,10 @@ export class CaptureLedger {
           byte += span.length;
         }
         for (const site of capture.sites) {
-          added.push({ site, base: newPos + item.start });
+          added.push({
+            site: item.typeHole ? { ...site, typeHole: item.typeHole } : site,
+            base: newPos + item.start,
+          });
         }
       }
       generated(edit.text.length);
@@ -285,15 +295,17 @@ export class CaptureLedger {
       ) {
         node = node.parent;
       }
-      const observed = node && inspectCapture(node, checker, (d) => this.#anchor(d));
+      const observed =
+        node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
       if (
         !observed ||
         observed.atoms.length !== site.atoms.length ||
         observed.atoms.some((a, i) => a !== site.atoms[i])
       ) {
         const loc = this.origin(file, site.start);
+        const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
         throw new Error(
-          `${loc.file}:${loc.line}:${loc.column}: Captured ${site.label} changed when moved; bind it explicitly or keep the original lexical context.`,
+          `${loc.file}:${loc.line}:${loc.column}: ${hole}Captured ${site.label} changed when moved; bind it explicitly or keep the original lexical context.`,
         );
       }
     }

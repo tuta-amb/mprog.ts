@@ -1,0 +1,184 @@
+/** Private to one installed version of the compiler. Native checker objects,
+ * functions and application values never leave the worker. */
+import type { DefinitionDiagnostic } from "./definition-diagnostic.ts";
+
+export interface BuildSite {
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+  readonly macro: string;
+}
+type Files = [string, string][];
+export interface Run {
+  v: 1;
+  kind: "run";
+  entry: string;
+  files: Files;
+  maxRounds?: number;
+}
+export type Reply =
+  | { v: 1; kind: "phase"; site: BuildSite | null }
+  | { v: 1; kind: "result"; expanded: Files; js: Files; rounds: number }
+  | { v: 1; kind: "failure"; message: string; diagnostics?: readonly DefinitionDiagnostic[] };
+
+const record = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const uint = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+function files(v: unknown): v is Files {
+  if (!Array.isArray(v)) {
+    return false;
+  }
+  const names = new Set<string>();
+  return v.every((pair: unknown) => {
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      typeof pair[0] !== "string" ||
+      typeof pair[1] !== "string" ||
+      names.has(pair[0])
+    ) {
+      return false;
+    }
+    names.add(pair[0]);
+    return true;
+  });
+}
+export function isRun(v: unknown): v is Run {
+  return (
+    record(v) &&
+    v.v === 1 &&
+    v.kind === "run" &&
+    typeof v.entry === "string" &&
+    files(v.files) &&
+    (v.maxRounds === undefined || (uint(v.maxRounds) && v.maxRounds > 0 && v.maxRounds <= 1024))
+  );
+}
+function location(v: unknown) {
+  return (
+    record(v) &&
+    typeof v.file === "string" &&
+    uint(v.start) &&
+    uint(v.length) &&
+    typeof v.message === "string"
+  );
+}
+function diagnostic(v: unknown) {
+  return (
+    record(v) &&
+    location(v) &&
+    typeof v.code === "string" &&
+    /^(?:TS\d+|MP_(?:READ|STAGE|CONTRACT|IMPORT|INTRINSIC))$/u.test(v.code) &&
+    Array.isArray(v.related) &&
+    v.related.every(location)
+  );
+}
+export function isReply(v: unknown): v is Reply {
+  if (!record(v) || v.v !== 1) {
+    return false;
+  }
+  switch (v.kind) {
+    case "result":
+      return uint(v.rounds) && files(v.expanded) && files(v.js);
+    case "failure":
+      return (
+        typeof v.message === "string" &&
+        (v.diagnostics === undefined ||
+          (Array.isArray(v.diagnostics) && v.diagnostics.every(diagnostic)))
+      );
+    case "phase": {
+      const s = v.site;
+      return (
+        s === null ||
+        (record(s) &&
+          typeof s.file === "string" &&
+          typeof s.macro === "string" &&
+          uint(s.line) &&
+          s.line > 0 &&
+          uint(s.column) &&
+          s.column > 0)
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/** One write in flight plus one newest observation. A synchronous nested
+ * caller can submit an observation without awaiting the underlying channel;
+ * only the driver's existing async boundaries need to await this drain. */
+export function createPhaseReporter(send: (site: BuildSite | null) => Promise<void>) {
+  let latest: BuildSite | null | undefined;
+  let draining: Promise<void> | undefined;
+  async function drain() {
+    try {
+      while (latest !== undefined) {
+        const next = latest;
+        latest = undefined;
+        await send(next);
+      }
+    } finally {
+      draining = undefined;
+    }
+  }
+  return (site: BuildSite | null) => {
+    latest = site;
+    draining ??= drain();
+    return draining;
+  };
+}
+
+export const DEFAULT_TIMEOUT_MS = 120_000;
+export function validTimeout(n: number) {
+  return Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647;
+}
+
+/** Forward only explicitly supported resolution flags, not the parent entry
+ * point, debugger, test runner, loader or eval source. NODE_OPTIONS is inherited
+ * verbatim and interpreted by Node, not tokenized by this compiler. */
+export function workerArguments(argv: readonly string[]) {
+  const result: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.indexOf("=");
+    const name = (eq < 0 ? arg : arg.slice(0, eq)).replaceAll("_", "-");
+    if (name === "--conditions" || name === "-C") {
+      const value = eq < 0 ? argv[++i] : arg.slice(eq + 1);
+      if (value === undefined) {
+        throw new Error("Missing Node package condition");
+      }
+      result.push(`--conditions=${value}`);
+    } else if (
+      [
+        "--addons",
+        "--no-addons",
+        "--require-module",
+        "--no-require-module",
+        "--experimental-require-module",
+        "--no-experimental-require-module",
+      ].includes(name)
+    ) {
+      // These switches control Node's built-in node-addons/module-sync exports.
+      // Forward the actual options in order so they can override NODE_OPTIONS.
+      result.push(arg);
+    } else if (
+      [
+        "--config-file",
+        "--experimental-config-file",
+        "--experimental-default-config-file",
+      ].includes(name)
+    ) {
+      throw new Error(`Unsupported Node worker resolution configuration: ${name}`);
+    } else if (
+      eq < 0 &&
+      ["-e", "--eval", "-r", "--require", "--import", "--experimental-loader", "--loader"].includes(
+        name,
+      )
+    ) {
+      i++; // Its required argument is source or a path, not a Node switch.
+    }
+    // Do not consume an argument for -p/--print: its optional source is a
+    // non-option (already ignored here). A following switch still applies.
+  }
+  return result;
+}

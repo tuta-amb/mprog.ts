@@ -1,0 +1,463 @@
+import assert from "node:assert/strict";
+import { relative, resolve, sep } from "node:path";
+import { test } from "node:test";
+import * as ast from "typescript/ast";
+import { API, ModuleKind, ModuleResolutionKind, type Program } from "typescript/sync";
+import { compileProject } from "../../src/api.ts";
+import { firstProject, requireSourceFile } from "../../src/native-project.ts";
+import { createProjectFileSystem } from "../../src/project-filesystem.ts";
+import { buildFixture } from "../support/build-fixture.ts";
+
+type Files = Readonly<Record<string, string>>;
+type Project = ReturnType<typeof firstProject>;
+const root = resolve("result-abi-fixture");
+const absolute = (file: string) => resolve(root, file);
+
+// Each invocation has its own closed filesystem and checker. A declaration
+// consumer cannot see macro definitions, compiler shims, or producer sources.
+function withNative<T>(
+  files: Files,
+  entry: string,
+  inspect: (project: Project) => T,
+  noImplicitThis = true,
+): T {
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem(
+      Object.entries(files).map(([file, text]) => [absolute(file), text]),
+    ),
+    createPrograms: [
+      {
+        rootFiles: [absolute(entry)],
+        compilerOptions: {
+          strict: true,
+          noImplicitThis,
+          target: ast.ScriptTarget.ES2022,
+          module: ModuleKind.ESNext,
+          moduleResolution: ModuleResolutionKind.Bundler,
+          declaration: true,
+          rewriteRelativeImportExtensions: true,
+          types: [],
+        },
+      },
+    ],
+  });
+  return inspect(firstProject(snapshot));
+}
+
+function diagnostics(program: Program) {
+  return [
+    ...program.getProgramDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+    ...program.getSyntacticDiagnostics(),
+    ...program.getSemanticDiagnostics(),
+    ...program.getDeclarationDiagnostics(),
+  ].map((d) => ({ code: d.code, text: d.text }));
+}
+
+function declarations(
+  sources: Files,
+  testProject?: (project: Project) => void,
+  noImplicitThis = true,
+) {
+  return withNative(
+    sources,
+    "main.ts",
+    (project) => {
+      const { program } = project;
+      assert.deepEqual(diagnostics(program), []);
+      testProject?.(project);
+      const inputs = Object.keys(sources).filter((f) => f.endsWith(".ts") && !f.endsWith(".d.ts"));
+      const emitted = program.getDeclarationEmit(inputs.map(absolute));
+      assert.equal(emitted.emitSkipped, false);
+      assert.deepEqual(emitted.diagnostics, []);
+      const files: Record<string, string> = {};
+      for (const [name, file] of emitted.outputFiles) {
+        files[relative(root, name).split(sep).join("/")] = file.text;
+      }
+      assert.ok(files["main.d.ts"], "the native compiler must actually emit the API we test");
+      return files;
+    },
+    noImplicitThis,
+  );
+}
+
+function consume(declarations: Files, consumer: string) {
+  return withNative({ ...declarations, "consumer.ts": consumer }, "consumer.ts", ({ program }) =>
+    diagnostics(program),
+  );
+}
+
+function selectedParameter({ program, checker }: Project) {
+  function choose(node: ast.Node): ast.CallExpression | undefined {
+    if (
+      ast.isCallExpression(node) &&
+      ast.isIdentifier(node.expression) &&
+      node.expression.text === "choose"
+    ) {
+      return node;
+    }
+    return node.forEachChild(choose);
+  }
+  const call = choose(requireSourceFile(program, absolute("main.ts")));
+  assert.ok(call);
+  const declaration = checker.getResolvedSignature(call).declaration?.resolve();
+  assert.ok(declaration && ast.isFunctionDeclaration(declaration));
+  return declaration.parameters[0].type?.getText();
+}
+
+const meta = 'import type { Quote } from "mprog.ts/meta";';
+const marked = (names: string) =>
+  `import { ${names} } from "./ops.tmacro" with { type: "macro" };\n`;
+
+test("native overload selection and an exported declaration both retain a wide public string", async () => {
+  const application = (call: string) => `
+    declare function choose(x: "x"): 1;
+    declare function choose(x: string): 2;
+    export const chosen = choose(${call});
+    export const value = ${call};`;
+  const consumer = `import { chosen, value } from "./main.js";
+    const two: 2 = chosen;
+    const broad: string = value;
+    // @ts-expect-error The public constant is a string, not the implementation's literal.
+    const narrow: "x" = value;`;
+  const expectWide = (p: Project) => assert.equal(selectedParameter(p), "string");
+  const reference = declarations(
+    { "main.ts": `declare function wide(): string;\n${application("wide()")}` },
+    expectWide,
+  );
+  assert.deepEqual(consume(reference, consumer), []);
+
+  // A bare replacement changes both externally observable types.
+  const bare = declarations({ "main.ts": application('"x"') }, (p) =>
+    assert.equal(selectedParameter(p), '"x"'),
+  );
+  assert.deepEqual(
+    consume(bare, consumer)
+      .map((d) => d.code)
+      .sort(),
+    [2322, 2578],
+  );
+
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": `${meta} export function wide(): Quote<string> { return quote { "x" }; }`,
+      "main.ts": marked("wide") + application("wide()"),
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded, expectWide), consumer), []);
+});
+
+test("a result tied to polymorphic this does not become any in a detached consumer", async () => {
+  const classes = (result: string) => `
+    export class Parent { take() { return ${result}; } }
+    export class Child extends Parent { score = 42; }`;
+  const consumer = `import { Child } from "./main.js";
+    const child = new Child().take();
+    child.score.toFixed();
+    // @ts-expect-error Polymorphic this keeps Child, not any.
+    child.nonexistent;`;
+  // In a function with its own receiver, the plausible-looking local type
+  // query below binds to a different this. Under relaxed noImplicitThis TS
+  // accepts even 42, so a zero-error proof alone would not certify the ABI.
+  const faulty = declarations(
+    {
+      "main.ts": classes("(function<T extends typeof this>(v: T): typeof this { return v; })(42)"),
+    },
+    undefined,
+    false,
+  );
+  assert.deepEqual(
+    consume(faulty, consumer).map((d) => d.code),
+    [2578],
+  );
+
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": `${meta} export function same<T>(value: Quote<T>): Quote<T> { return value; }`,
+      "main.ts": marked("same") + classes("same<typeof this>(this)"),
+    },
+  });
+  // The public compiler currently checks in strict mode. Independently emit
+  // its actual expanded program with noImplicitThis off; do not invent a CLI
+  // flag or treat the private proof scaffold as an application dependency.
+  assert.deepEqual(consume(declarations(built.expanded, undefined, false), consumer), []);
+});
+
+test("type queries preserve the public macro callable in a detached declaration consumer", async () => {
+  const model = "export interface Person { name: string }";
+  const application = `
+    import type { Person } from "./types.js";
+    export type { Person } from "./types.js";
+    export type Scale = typeof scale;
+    export type Factory = typeof validator;
+    export type Validate = ReturnType<typeof validator<Person>>;
+    export function shadow(scale: string) { return typeof scale; }`;
+  const consumer = `import type { Factory, Person, Scale, Validate } from "./main.js";
+    declare const scale: Scale;
+    declare const check: Validate;
+    declare const make: Factory;
+    make<Person>(2);
+    // @ts-expect-error Generic constraints survive callable reification.
+    make<number>(2);
+    declare let input: unknown;
+    const product: number = scale(7, 6);
+    // @ts-expect-error Captured syntax still has an ordinary number parameter.
+    scale("7", 6);
+    check(input);
+    const first: Person = input[0]; first.name.toUpperCase();
+    // @ts-expect-error The asserted element type is Person, not any.
+    input[0].absent;`;
+  const baseline = declarations({
+    "types.ts": model,
+    "main.ts":
+      `declare function scale(input: number, factor: number): number;
+      declare function validator<T extends object>(n: number): (input: unknown) => asserts input is T[];` +
+      application,
+  });
+  assert.deepEqual(consume(baseline, consumer), []);
+  assert.ok(
+    consume({ "main.d.ts": baseline["main.d.ts"] }, consumer).some((d) => d.code === 2307),
+    "ordinary declaration dependencies cannot be silently satisfied by the producer's files",
+  );
+
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "types.ts": model,
+      "ops.tmacro": `${meta}
+        throw new Error("a type-only module must not run");
+        export function times(input: Quote<number>, factor: number): Quote<number> { throw new Error("not invoked"); }
+        export function validator<T extends object>(n: number): Quote<(input: unknown) => asserts input is T[]> {
+          throw new Error("not invoked");
+        }`,
+      "main.ts": marked("times as scale, validator") + application,
+    },
+  });
+  const emitted = declarations(built.expanded);
+  assert.deepEqual(consume(emitted, consumer), []);
+  const js = built.js["main.js"];
+  assert.doesNotMatch(js, /\.tmacro\b|\bmprog\.ts\b/u);
+  const app = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
+  assert.equal(app.shadow("not the macro"), "string");
+});
+
+test("runtime typeof on the macro value is not an erased type query", (t) => {
+  const built = buildFixture(t, {
+    "ops.tmacro": `${meta} export function times(input: Quote<number>): Quote<number> { return input; }`,
+    "main.ts": `${marked("times as scale")}console.log(typeof scale);`,
+  }).build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /called directly|runtime value|does not exist at runtime/iu);
+});
+
+test("a same-spelling caller type cannot certify the inaccessible return of an inferred generic", async () => {
+  const files = {
+    "ops.tmacro": `${meta}
+      export function dishonest<T>(v: Quote<T>): Quote<T> {
+        return quote { ({ score: 42 }) } as unknown as Quote<T>;
+      }`,
+    "dep.ts": `declare const hidden: unique symbol;
+      interface Private { readonly [hidden]: true }
+      export declare function source(): Private;`,
+    "main.ts": `${marked("dishonest")}
+      import { source } from "./dep.js";
+      type Private = { score: number };
+      dishonest(source());`,
+  };
+  await assert.rejects(
+    compileProject({ entry: "main.ts", files }),
+    /declared result|public result|nameable|assignable|scope|type.*(?:represented|reif)/iu,
+  );
+});
+
+test("an accessible imported type is retained even when its exported name is shadowed", async () => {
+  const files = {
+    "ops.tmacro": `${meta} export function same<T>(v: Quote<T>): Quote<T> { return v; }`,
+    "dep.ts": `declare const token: unique symbol;
+      export interface Model { readonly [token]: true }
+      export declare function source(): Model;`,
+    "main.ts": `${marked("same")}
+      import { source, type Model as External } from "./dep.js";
+      type Model = { other: true };
+      export const result = same(source());
+      const checked: External = result;`,
+  };
+  const built = await compileProject({ entry: "main.ts", files });
+  const consumer = `import { result } from "./main.js";
+    import type { Model } from "./dep.js";
+    const genuine: Model = result;
+    // @ts-expect-error Do not acquire a caller-local type of the same name.
+    result.other;`;
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+});
+
+test("a result-only type parameter is inferred from its original assignment context", async () => {
+  const macro = `${meta} export function value<T>(): Quote<T> {
+    return quote { 42 } as unknown as Quote<T>;
+  }`;
+  const run = (target: string) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": macro,
+        "main.ts": `${marked("value")}export const result: ${target} = value();`,
+      },
+    });
+  const built = await run("number");
+  assert.deepEqual(
+    consume(declarations(built.expanded), 'import { result } from "./main.js"; result.toFixed();'),
+    [],
+  );
+  await assert.rejects(run("string"), /assignable|declared result|result.*contract/iu);
+});
+
+test("an erased callable preserves generic defaults, optional and rest parameters without a runtime name", async () => {
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": `${meta} throw new Error("must not initialize");
+      export function choose<T extends object = { readonly name: string }>(n?: number, ...labels: string[]): Quote<T> {
+        throw new Error("must not execute");
+      }`,
+      "main.ts": `${marked("choose as make")}const __mprog_callable_0 = 42;
+      export type Make = typeof make;
+      export const collision = __mprog_callable_0;`,
+    },
+  });
+  const consumer = `import { type Make, collision } from "./main.js";
+    declare const make: Make;
+    const answer: 42 = collision;
+    make().name.toUpperCase();
+    make<{ score: number }>(undefined, "one", "two").score.toFixed();
+    // @ts-expect-error number is not an object type argument.
+    make<number>();
+    // @ts-expect-error The optional count is numeric, not a label.
+    make("x");
+    // @ts-expect-error All rest elements are strings.
+    make(2, "x", 3);`;
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const app = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(app.collision, 42);
+});
+
+test("a caller-local same-shaped type cannot replace a private dependency of an erased callable", async () => {
+  await assert.rejects(
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": `${meta}
+      interface Private { readonly value: number }
+      export function identity(value: Quote<Private>): Quote<Private> { return value; }`,
+        "main.ts": `${marked("identity")}interface Private { readonly value: number }
+      export type F = typeof identity;`,
+      },
+    }),
+    /erased.*callable|application.visible|nameable/iu,
+  );
+});
+
+test("discarding an operand may not silently change an enclosing native overload or its declaration", async () => {
+  const target = (same: boolean) => `
+    function pick(_: number, arg: "b"): ${same ? "number" : "2"};
+    function pick(_: number, arg: "a"): ${same ? "number" : "1"};
+    function pick(_: number, arg: "a" | "b"): 1 | 2 { return arg === "b" ? 2 : 1; }`;
+  const body = (value: string) => `
+    let x: "a" | "b" = "a";
+    export const observed = pick(${value}, x);
+    console.log(observed);`;
+  const definitions = (keep: boolean) => `${meta}
+    export function drop(x: Quote<string>): Quote<number> {
+      return quote { ${keep ? "(~{x}, 0)" : "0"} };
+    }`;
+  const source = (same: boolean) => marked("drop") + target(same) + body('drop(x = "b")');
+  const consumer = 'import { observed } from "./main.js"; const selected: 2 = observed;';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body('(x = "b", 0)') }), consumer),
+    [],
+  );
+  assert.deepEqual(
+    consume(declarations({ "main.ts": target(false) + body("0") }), consumer).map((d) => d.code),
+    [2322],
+  );
+
+  for (const same of [false, true]) {
+    // Equal return types do not authorize changing which declaration TS selected.
+    await assert.rejects(
+      compileProject({
+        entry: "main.ts",
+        files: { "main.ts": source(same), "ops.tmacro": definitions(false) },
+      }),
+      /main\.ts:\d+:\d+:.*(?:overload|signature|instantiation)/iu,
+    );
+  }
+  const built = await compileProject({
+    entry: "main.ts",
+    files: { "main.ts": source(false), "ops.tmacro": definitions(true) },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+});
+
+test("a direct never return is not sufficient if the native checker stops narrowing", async () => {
+  const declaration = (annotated: boolean) =>
+    `const die${annotated ? ": () => never" : ""} = (): never => { throw new Error("stop"); };`;
+  const app = (gate: string) => `
+    export function first(s: string | undefined) {
+      if (!s) ${gate};
+      return s;
+    }`;
+  const consumer = 'import { first } from "./main.js"; const s: string = first("proof");';
+  assert.deepEqual(
+    consume(declarations({ "main.ts": declaration(false) + app("die()") }), consumer).map(
+      (d) => d.code,
+    ),
+    [2322],
+  );
+  assert.deepEqual(
+    consume(declarations({ "main.ts": declaration(true) + app("die()") }), consumer),
+    [],
+  );
+  const operations = `${meta}
+    export function panic(fn: Quote<() => never>): Quote<never> { return quote { ~{fn}() }; }`;
+  const inputs = (annotated: boolean) => ({
+    "ops.tmacro": operations,
+    "main.ts": marked("panic") + declaration(annotated) + app("panic(die)"),
+  });
+  await assert.rejects(
+    compileProject({ entry: "main.ts", files: inputs(false) }),
+    /main\.ts:\d+:\d+:.*(?:control flow|narrowing|inferred return)/iu,
+  );
+  const built = await compileProject({ entry: "main.ts", files: inputs(true) });
+  assert.deepEqual(consume(declarations(built.expanded), consumer), []);
+  const m = await import(
+    `data:text/javascript;base64,${Buffer.from(built.js["main.js"]).toString("base64")}`
+  );
+  assert.equal(m.first("proof"), "proof");
+  assert.throws(() => m.first(undefined), /stop/u);
+});
+
+test("a surviving inferred export and a later marked call cannot pick up a different flow type", async () => {
+  const ops = `${meta}
+    export function drop(x: Quote<string>): Quote<number> { return quote {0}; }
+    export function same<const T>(x: Quote<T>): Quote<T> { return x; }`;
+  const run = (body: string) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": ops,
+        "main.ts": marked("drop, same") + 'let x: "a" | "b" = "a";' + body,
+      },
+    });
+  await assert.rejects(
+    run('export const result = (drop(x = "b"), x);'),
+    /main\.ts:\d+:\d+:.*exported inferred type/iu,
+  );
+  await assert.rejects(
+    run('drop(x = "b"); export const result = same(x);'),
+    /main\.ts:\d+:\d+:.*instantiation/iu,
+  );
+});

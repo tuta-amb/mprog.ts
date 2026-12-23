@@ -4,16 +4,24 @@ import {
   TypeFlags as F,
   isIntersectionType,
   isLiteralType,
-  isObjectType,
   isTypeReference,
   isUnionType,
-  ObjectFlags,
+  type Symbol as NativeSymbol,
   SignatureKind,
   SymbolFlags,
   type Type,
   TypeFormatFlags,
 } from "typescript/sync";
 import type { ReflectedField, ReflectedKind, ReflectedType } from "./compiler-types.ts";
+import { fieldName, finiteRecord } from "./reflection-keys.ts";
+import {
+  applicationRecipe,
+  closedRecipe,
+  namedRecipe,
+  projectionRecipe,
+  type ReflectionSite,
+  type TypeRecipe,
+} from "./type-recipe.ts";
 
 function classify(c: Checker, t: Type): ReflectedKind {
   if (t.id === c.getBooleanType().id) {
@@ -33,7 +41,7 @@ function classify(c: Checker, t: Type): ReflectedKind {
     [F.Number, "number"],
     [F.Boolean, "boolean"],
     [F.BigInt, "bigint"],
-    [F.ESSymbol, "symbol"],
+    [F.ESSymbol | F.UniqueESSymbol, "symbol"],
     [F.Null, "null"],
     [F.Undefined, "undefined"],
     [F.Void, "void"],
@@ -58,90 +66,142 @@ function classify(c: Checker, t: Type): ReflectedKind {
   return t.flags & F.Object ? "object" : "other";
 }
 /** Construct only the portion of a potentially cyclic TypeScript type graph the macro reads. */
-export function reflect(c: Checker, root: Type, site: ast.Node, spelling?: string): ReflectedType {
+export function reflect(
+  c: Checker,
+  root: Type,
+  site: ast.Node,
+  spelling?: string,
+  application?: ReflectionSite,
+): ReflectedType {
   const cache = new Map<number, ReflectedType>();
-  function view(t: Type, syntax?: string): ReflectedType {
+  function view(t: Type, recipe: () => TypeRecipe | undefined, syntax?: string): ReflectedType {
     const seen = cache.get(t.id);
     if (seen) {
       return seen;
     }
-    const kind = classify(c, t);
+    let name: string | undefined;
+    let kind: ReflectedKind | undefined;
+    let finite: boolean | undefined;
+    let symbols: readonly NativeSymbol[] | undefined;
     let fields: readonly ReflectedField[] | undefined;
     let members: readonly ReflectedType[] | undefined;
-    const name = c.typeToString(t, site, TypeFormatFlags.NoTruncation);
+
+    function properties() {
+      symbols ??= c.getPropertiesOfType(t);
+      return symbols;
+    }
+    function descriptor(p: NativeSymbol): ReflectedField {
+      let key: string | null | undefined = null;
+      let child: ReflectedType | undefined;
+      return Object.freeze({
+        get name() {
+          if (key === null) {
+            key = fieldName(c, t, p);
+          }
+          return key;
+        },
+        get type() {
+          // This exact symbol carries native substitutions and symbol keys.
+          if (!child) {
+            const type = c.getTypeOfSymbol(p);
+            child = view(type, () => {
+              const name = this.name;
+              const parent =
+                name === undefined
+                  ? undefined
+                  : projectionRecipe(recipe(), name, JSON.stringify(name));
+              return parent ?? namedRecipe(c, type, site, application, recipe, p, "field");
+            });
+          }
+          return child;
+        },
+        get kind() {
+          return this.type.kind;
+        },
+        optional: !!(p.flags & SymbolFlags.Optional),
+      });
+    }
     const r: ReflectedType = Object.freeze({
-      name,
-      syntax: syntax ?? name,
-      kind,
-      value: isLiteralType(t) ? t.value : undefined,
-      get finiteRecord(): boolean {
-        if (
-          kind !== "object" ||
-          !isObjectType(t) ||
-          t.objectFlags & ObjectFlags.Class ||
-          c.getSignaturesOfType(t, SignatureKind.Construct).length ||
-          c.getIndexInfosOfType(t).length
-        ) {
-          return false;
-        }
-        const properties = c.getPropertiesOfType(t);
-        return (
-          !!properties.length &&
-          properties.every(
-            (p) =>
-              p.declarations.length > 0 &&
-              p.declarations.every((handle) => {
-                const decl = handle.resolve();
-                return (
-                  !!decl &&
-                  (ast.isPropertySignatureDeclaration(decl) || ast.isPropertyAssignment(decl)) &&
-                  !ast.isComputedPropertyName(decl.name)
-                );
-              }),
-          )
-        );
+      reify: recipe,
+      get name() {
+        name ??= c.typeToString(t, site, TypeFormatFlags.NoTruncation);
+        return name;
+      },
+      get syntax() {
+        return syntax ?? this.name;
+      },
+      get kind() {
+        kind ??= classify(c, t);
+        return kind;
+      },
+      get value() {
+        return t.isLiteralType() ? t.value : undefined;
+      },
+      get finiteRecord() {
+        finite ??=
+          this.kind === "object" &&
+          finiteRecord(
+            c,
+            t,
+            properties,
+            () => this.fields,
+            () => {
+              const candidate = recipe();
+              return candidate && application?.keys(candidate);
+            },
+          );
+        return finite;
       },
       get fields(): readonly ReflectedField[] {
-        if (fields) {
-          return fields;
-        }
-        if (!["object", "intersection", "union", "function"].includes(kind)) {
-          fields = Object.freeze([]);
-          return fields;
-        }
-        fields = Object.freeze(
-          c.getPropertiesOfType(t).map((p) => {
-            const v = c.getTypeOfPropertyOfType(t, p.name);
-            if (!v) {
-              throw new Error("Unable to reflect property " + p.name);
-            }
-            const type = view(v);
-            return Object.freeze({
-              name: p.name,
-              kind: type.kind,
-              type,
-              optional: !!(p.flags & SymbolFlags.Optional),
-            });
-          }),
+        fields ??= Object.freeze(
+          ["object", "intersection", "union", "function"].includes(this.kind)
+            ? properties().map(descriptor)
+            : [],
         );
         return fields;
       },
       get members(): readonly ReflectedType[] {
-        if (members) {
-          return members;
+        if (!members) {
+          let parts: readonly Type[] = [];
+          if (isUnionType(t) || isIntersectionType(t)) {
+            parts = t.getTypes();
+          } else if (isTypeReference(t) && ["array", "tuple"].includes(this.kind)) {
+            parts = c.getTypeArguments(t);
+          }
+          members = Object.freeze(
+            parts.map((v, i) =>
+              view(v, () => {
+                if (isTypeReference(t) && (c.isTupleType(t) || c.isArrayType(t))) {
+                  return (
+                    projectionRecipe(recipe(), i, c.isTupleType(t) ? String(i) : "number") ??
+                    closedRecipe(c, v)
+                  );
+                }
+                return namedRecipe(
+                  c,
+                  v,
+                  site,
+                  application,
+                  recipe,
+                  v.getAliasSymbol() ?? v.getSymbol(),
+                  "member",
+                );
+              }),
+            ),
+          );
         }
-        let parts: readonly Type[] = [];
-        if (isUnionType(t) || isIntersectionType(t)) {
-          parts = t.getTypes();
-        } else if (isTypeReference(t) && ["array", "tuple"].includes(kind)) {
-          parts = c.getTypeArguments(t);
-        }
-        members = Object.freeze(parts.map((v) => view(v)));
         return members;
       },
     });
     cache.set(t.id, r);
     return r;
   }
-  return view(root, spelling);
+  return view(
+    root,
+    () =>
+      application && ast.isCallExpression(site)
+        ? applicationRecipe(c, root, site, application)
+        : closedRecipe(c, root),
+    spelling,
+  );
 }

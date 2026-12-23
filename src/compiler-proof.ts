@@ -1,5 +1,6 @@
 import * as ast from "typescript/ast";
 import type { Checker, Diagnostic, Snapshot } from "typescript/sync";
+import { portableTypeRecipe, retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject } from "./native-project.ts";
 
 /** Neutralize only comment trivia in a check-only view. A string, regex or raw
@@ -72,44 +73,79 @@ export function verifyBoundaries(
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
  * where a type query (notably typeof this) could denote a different receiver. */
-export const dataWitnessPrefix = (contract: string): string =>
+export const resultWitnessPrefix = (contract: string): string =>
   `(function<R>() { return function<A extends R>(v:A): R { return v; }; })<(${contract})>()((`;
 
-/** Only the driver-created, range-authenticated proof application may be
- * sealed. Test the actual inferred generic argument, not just two printed types. */
-export function verifiesDataWitness(
+interface Range {
+  readonly start: number;
+  readonly end: number;
+}
+export interface ResultBoundary {
+  readonly original: Range;
+  readonly witness: Range;
+  readonly declaration: { readonly path: string; readonly index: number };
+}
+export function callAt(
   source: ast.SourceFile,
-  start: number,
-  end: number,
-  publicTypeFlags: number,
-  checker: Checker,
-): boolean {
+  { start, end }: Range,
+): ast.CallExpression | undefined {
   let node: ast.Node | undefined = ast.getTokenAtPosition(source, start);
-  while (node && !(ast.isCallExpression(node) && node.getStart() === start && node.end === end)) {
+  while (node) {
+    if (ast.isCallExpression(node) && node.getStart() === start && node.end === end) {
+      return node;
+    }
     node = node.parent;
   }
-  if (!node || !ast.isCallExpression(node) || node.arguments.length !== 1) {
-    return false;
+}
+
+/** Only driver-owned ranges authorize proof erasure. Both the authentic
+ * return of the original call and the replacement live in this checker. */
+export function checkedResultOperand(
+  source: ast.SourceFile,
+  boundary: ResultBoundary,
+  checker: Checker,
+): ast.Expression | undefined {
+  const node = callAt(source, boundary.witness);
+  const original = callAt(source, boundary.original);
+  if (!original || !node || node.arguments.length !== 1 || !ast.isAsExpression(node.parent)) {
+    return;
   }
+  const originalSignature = checker.getResolvedSignature(original);
+  const declaration = originalSignature.declaration;
+  if (
+    checker.isUnknownSignature(originalSignature) ||
+    !declaration ||
+    declaration.path !== boundary.declaration.path ||
+    declaration.index !== boundary.declaration.index
+  ) {
+    return;
+  }
+  const authentic = checker.getReturnTypeOfSignature(originalSignature);
   const bind = node.expression;
-  if (!ast.isCallExpression(bind) || bind.typeArguments?.length !== 1) {
-    return false;
+  if (
+    !ast.isCallExpression(bind) ||
+    bind.typeArguments?.length !== 1 ||
+    !portableTypeRecipe(bind.typeArguments[0])
+  ) {
+    return;
   }
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);
+  const seal = checker.getTypeFromTypeNode(node.parent.type);
   const signature = checker.getResolvedSignature(node);
   const [inferred] = checker.getTypeArgumentsForResolvedSignature(signature);
   const operand = checker.getTypeAtLocation(node.arguments[0]);
   const result = checker.getReturnTypeOfSignature(signature);
-  return (
-    !!inferred &&
-    // Native IDs are compared only inside this checker. Carry flags, not a
-    // stale native handle, to reject a degraded any/error from the source call.
-    rebound.id === result.id &&
-    result.flags === publicTypeFlags &&
+  if (
+    inferred &&
+    !checker.isUnknownSignature(signature) &&
     !operand.isErrorType() &&
     !inferred.isErrorType() &&
-    !result.isErrorType() &&
+    rebound.id === result.id &&
+    retainsTypeIdentity(checker, authentic, rebound, original) &&
+    retainsTypeIdentity(checker, authentic, seal, original) &&
     checker.isTypeAssignableTo(operand, inferred) &&
-    checker.isTypeAssignableTo(inferred, result)
-  );
+    checker.isTypeAssignableTo(inferred, authentic)
+  ) {
+    return node.arguments[0];
+  }
 }

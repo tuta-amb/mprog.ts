@@ -37,7 +37,12 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
 /** Native type displays distinguish instantiations; supplement them with real
  * declaration identities, including the arguments hidden behind a named alias.
  * This is a context-change check, never a means of constructing type syntax. */
-function typeFacts(type: Type, checker: Checker, anchor: Anchor, seen = new Set<number>()): Atom[] {
+export function typeFacts(
+  type: Type,
+  checker: Checker,
+  anchor: Anchor,
+  seen = new Set<number>(),
+): Atom[] {
   if (seen.has(type.id)) {
     return ["recursive"];
   }
@@ -100,7 +105,12 @@ function suspensionOwner(n: ts.Node) {
 
 /** Compute the same observation in both revisions. There is no reliance on
  * native symbol/type IDs remaining stable between checker lifetimes. */
-export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Facts | undefined {
+export function inspectCapture(
+  n: ts.Node,
+  checker: Checker,
+  anchor: Anchor,
+  typeQuery = false,
+): Facts | undefined {
   const owner = (node: ts.Node | undefined): Facts => ({
     label: `owner of '${n.getText()}'`,
     atoms: [node ? anchor(node) : "module:" + n.getSourceFile().fileName],
@@ -152,7 +162,7 @@ export function inspectCapture(n: ts.Node, checker: Checker, anchor: Anchor): Fa
     const symbol = checker.getSymbolAtLocation(n) ?? lexicalPrivateMember(checker, n.text, n);
     return { label: `private brand '${n.text}'`, atoms: symbolFacts(symbol, anchor) };
   }
-  if (ts.isIdentifier(n) && !isLiteralName(n)) {
+  if (ts.isIdentifier(n) && (typeQuery || !isLiteralName(n))) {
     // In a native type query, the value receiver is an Identifier rather
     // than a ThisKeyword. A declared this pseudo-parameter is not a read.
     if (n.text === "this" && !(ts.isParameterDeclaration(n.parent) && n.parent.name === n)) {

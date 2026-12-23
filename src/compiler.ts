@@ -7,18 +7,35 @@ import {
   formatDiagnostics,
   ModuleKind,
   ModuleResolutionKind,
+  NodeBuilderFlags,
   SignatureKind,
   SymbolFlags,
+  TypeFlags,
   TypeFormatFlags,
   TypePredicateKind,
 } from "typescript/sync";
 import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
+import {
+  type CallableUse,
+  erasedCallableDeclarations,
+  owningTypeQuery,
+} from "./compiler-callable.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
-import { dataWitnessPrefix, verifiesDataWitness, verifyBoundaries } from "./compiler-proof.ts";
+import { NativeObservations } from "./compiler-observations.ts";
+import {
+  checkedResultOperand,
+  resultWitnessPrefix,
+  unsuppressedText,
+  verifyBoundaries,
+} from "./compiler-proof.ts";
+import { publicTypeBoundary } from "./compiler-public-types.ts";
 import { reflect } from "./compiler-reflect.ts";
+import { linkResiduals } from "./compiler-residual.ts";
+import { callerTypeSpelling } from "./compiler-result.ts";
+import { type PendingResult, rebaseResults } from "./compiler-result-stack.ts";
 import type {
   CompileResult,
   CompilerOptions,
@@ -27,8 +44,10 @@ import type {
 } from "./compiler-types.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
-import { firstProject } from "./native-project.ts";
+import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
+import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
+import type { TypeOccurrence } from "./type-recipe.ts";
 
 export type * from "./compiler-types.ts";
 
@@ -46,7 +65,7 @@ function key(input: string) {
     p.startsWith("../") ||
     p.includes("\0")
   ) {
-    throw new Error("Expected a project-relative file path: " + input);
+    throw new Error(`Expected a project-relative file path: ${input}`);
   }
   return p;
 }
@@ -58,6 +77,8 @@ function at(node: ast.Node, message: string): Error {
 }
 interface MacroImport {
   local: number;
+  binding: ast.Identifier;
+  importStart: number;
   name: string;
   module: string;
 }
@@ -68,6 +89,7 @@ interface Scan {
   calls: Map<ast.CallExpression, MacroApplication>;
   annotations: CaptureEdit[];
   imports: CaptureEdit[];
+  typeQueries: CallableUse[];
   names: Set<string>;
 }
 function edited(text: string, edits: readonly CaptureEdit[]) {
@@ -83,7 +105,13 @@ function edited(text: string, edits: readonly CaptureEdit[]) {
   pieces.push(text.slice(0, cursor));
   return pieces.reverse().join("");
 }
-function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): Scan {
+function inspect(
+  file: string,
+  source: string,
+  sf: ast.SourceFile,
+  c: Checker,
+  scope?: { readonly start: number; readonly end: number },
+): Scan {
   const names = new Set<string>();
   const bindings = new Map<number, MacroImport>();
   const spellings = new Set<string>();
@@ -94,6 +122,7 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
     calls: new Map(),
     annotations: [],
     imports: [],
+    typeQueries: [],
     names,
   };
   for (const stmt of sf.statements) {
@@ -127,13 +156,26 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       if (!sym) {
         throw at(elem, "Cannot resolve macro import");
       }
-      const imp = { local: sym.id, name: (elem.propertyName ?? elem.name).text, module };
+      const imp = {
+        local: sym.id,
+        binding: elem.name,
+        importStart: stmt.getStart(),
+        name: (elem.propertyName ?? elem.name).text,
+        module,
+      };
       bindings.set(sym.id, imp);
       spellings.add(elem.name.text);
     }
     plan.imports.push({ start: stmt.getStart(), end: stmt.end, text: "export {};" });
   }
   function visit(n: ast.Node, underMacro: boolean): void {
+    if (scope && (n.getStart() < scope.start || n.end > scope.end)) {
+      if (ast.isIdentifier(n)) {
+        names.add(n.text);
+      }
+      n.forEachChild((child) => visit(child, false));
+      return;
+    }
     if (ast.isImportDeclaration(n)) {
       return;
     }
@@ -163,12 +205,17 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
       const sym = ast.isShorthandPropertyAssignment(parent)
         ? c.getShorthandAssignmentValueSymbol(parent)
         : c.getSymbolAtLocation(n);
-      if (
-        sym &&
-        bindings.has(sym.id) &&
-        !(ast.isCallExpression(parent) && parent.expression === n)
-      ) {
-        throw at(n, "A macro binding must be called directly");
+      const imported = sym && bindings.get(sym.id);
+      if (imported && !(ast.isCallExpression(parent) && parent.expression === n)) {
+        const query = owningTypeQuery(n);
+        if (!query) {
+          throw at(n, "A macro binding must be called directly or named in an erased type query");
+        }
+        plan.typeQueries.push({
+          local: imported.binding,
+          query,
+          importStart: imported.importStart,
+        });
       }
       return;
     }
@@ -215,7 +262,7 @@ function inspect(file: string, source: string, sf: ast.SourceFile, c: Checker): 
         plan.annotations.push({
           start: d.name.end,
           end: d.name.end,
-          text: ": " + c.typeToString(returnType, n, TypeFormatFlags.NoTruncation),
+          text: `: ${c.typeToString(returnType, n, TypeFormatFlags.NoTruncation)}`,
         });
       }
     }
@@ -250,25 +297,44 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   for (const [path, text] of inputs) {
     const map = path.endsWith(".tmacro") ? definitions : sources;
     if (map.has(path)) {
-      throw new Error("Duplicate project path: " + path);
+      throw new Error(`Duplicate project path: ${path}`);
     }
     map.set(path, text);
   }
   if (!sources.has(entry)) {
-    throw new Error("Missing TypeScript entry: " + entry);
+    throw new Error(`Missing TypeScript entry: ${entry}`);
   }
   for (const f of definitions.keys()) {
     if (sources.has(shimPath(f))) {
-      throw new Error("Macro declaration shim collides with project input: " + shimPath(f));
+      throw new Error(`Macro declaration shim collides with project input: ${shimPath(f)}`);
     }
   }
   const modules = new Map<string, PreparedMacroModule>();
+  using registry = options.prepareModule
+    ? undefined
+    : (await import("./macro-module.ts")).createMacroRegistry(definitions);
   const prepare =
     options.prepareModule ??
-    (async (file: string, text: string) =>
-      (await import("./macro-module.ts")).prepareMacroModule(file, text));
+    ((file: string) => {
+      if (!registry) {
+        throw new Error("Missing default macro registry");
+      }
+      return registry.prepare(file);
+    });
   using api = new API();
+  const compilerOptions = {
+    strict: true,
+    target: ast.ScriptTarget.ES2022,
+    module: ModuleKind.ESNext,
+    moduleResolution: ModuleResolutionKind.Bundler,
+    rewriteRelativeImportExtensions: true,
+    allowArbitraryExtensions: true,
+    types: [],
+    skipLibCheck: false,
+  };
+  using publicResolver = api.createModuleResolver(compilerOptions);
   const ledger = new CaptureLedger();
+  const observations = new NativeObservations(ledger);
   const revised = new Set<string>();
   const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
   const diagnostics = (ds: readonly Diagnostic[]) => {
@@ -295,22 +361,32 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }).trim(),
     );
   };
+  // An outer result must remain unsealed until its surviving descendants
+  // settle. Checking only a hypothetical child's public call loses flow effects.
+  const pending: PendingResult[] = [];
   function apply(file: string, changes: readonly CaptureEdit[]) {
     const source = sources.get(file);
     if (source === undefined) {
-      throw new Error("Missing project source: " + file);
+      throw new Error(`Missing project source: ${file}`);
     }
     const text = edited(source, changes);
+    rebaseResults(pending, file, changes);
     ledger.apply(file, changes);
     revised.add(file);
     sources.set(file, text);
   }
-  // A demanded data child temporarily carries a checked, contextual type
-  // witness. After the next native semantic check its scaffolding is removed
-  // without moving the operand, its bindings or the public result type.
-  let proof:
-    | { file: string; start: number; end: number; publicTypeFlags: number; seal: CaptureEdit[] }
+  // Distinct from the result's lifetime: certify an insertion before a nested
+  // residual can shift its ranges. Any later transport is a ledger capture.
+  let residualBatch: ReturnType<typeof linkResiduals>;
+  let typeBatch:
+    | {
+        file: string;
+        start: number;
+        original: { start: number; end: number };
+        uses: readonly TypeOccurrence[];
+      }
     | undefined;
+  const anchor = (node: ast.Node, at?: number) => ledger.declarationId(node, at);
   let rounds = 0;
   let erased = false;
   while (true) {
@@ -326,16 +402,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         createPrograms: [
           {
             rootFiles: [abs(entry)],
-            compilerOptions: {
-              strict: true,
-              target: ast.ScriptTarget.ES2022,
-              module: ModuleKind.ESNext,
-              moduleResolution: ModuleResolutionKind.Bundler,
-              rewriteRelativeImportExtensions: true,
-              allowArbitraryExtensions: true,
-              types: [],
-              skipLibCheck: false,
-            },
+            compilerOptions,
           },
         ],
       });
@@ -363,7 +430,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             if (e instanceof MacroDefinitionError) {
               throw e;
             }
-            throw new Error(k + ": " + (e instanceof Error ? e.message : String(e)), { cause: e });
+            throw new Error(`${k}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
           }
           prepared = true;
         }
@@ -375,56 +442,116 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
     }
-    function attest(plans: readonly Scan[]) {
+    if (residualBatch) {
+      residualBatch.verify(checker, requireSourceFile(program, abs(residualBatch.file)), (file) =>
+        program.getSourceFile(abs(shimPath(file))),
+      );
+      residualBatch = undefined;
+    }
+    if (typeBatch) {
+      const { file, start, original, uses } = typeBatch;
+      const source = program.getSourceFile(abs(file));
+      if (!source) {
+        throw new Error("Missing application source for a type splice");
+      }
+      verifyTypeOccurrences(
+        checker,
+        source,
+        original,
+        uses,
+        () => {
+          const p = ledger.origin(file, start);
+          return `${p.file}:${p.line}:${p.column}`;
+        },
+        anchor,
+      );
+      typeBatch = undefined;
+    }
+    function checkedOverlay(overlays: ReadonlyMap<string, string>) {
+      return open(
+        entries.map(([path, text]) => {
+          // Windows disk paths and native source filenames can differ in slash style.
+          const native = nativePaths.get(relativeKey(path));
+          return [path, (native && overlays.get(native)) ?? text];
+        }),
+      );
+    }
+    function attest(
+      plans: readonly Scan[],
+      only?: {
+        readonly file: string;
+        readonly ranges: readonly { readonly start: number; readonly end: number }[];
+      },
+    ) {
       const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
       const files = live.flatMap(({ file, parsed }) => {
         const roots = rootsByFile.get(file) ?? [];
-        if (!revised.has(file) && roots.length === 0) {
+        if (only ? file !== only.file : !revised.has(file) && roots.length === 0) {
           return [];
         }
         return [
           {
             source: parsed,
             contains: (position: number) =>
-              ledger.depth(file, position) > 0 ||
-              roots.some(({ node }) => node.getStart() <= position && position < node.end),
+              only
+                ? only.ranges.some((r) => r.start <= position && position < r.end)
+                : ledger.depth(file, position) > 0 ||
+                  roots.some(({ node }) => node.getStart() <= position && position < node.end),
           },
         ];
       });
-      return verifyBoundaries(
-        files,
-        (overlays) =>
-          open(
-            entries.map(([path, text]) => {
-              // Node's disk spelling and the native compiler's rooted filename
-              // can differ in slash style on Windows. Match the native source.
-              const native = nativePaths.get(relativeKey(path));
-              return [path, (native && overlays.get(native)) ?? text];
-            }),
-          ),
-        diagnostics,
-      );
+      return verifyBoundaries(files, checkedOverlay, diagnostics);
     }
-    if (proof) {
-      diagnostics(program.getSemanticDiagnostics());
-      attest([]);
+    const proof = pending.at(-1);
+    const plans = live
+      .filter(({ file }) => !file.endsWith(".d.ts") && (!proof || proof.file === file))
+      .map(({ file, text, parsed }) => inspect(file, text, parsed, checker, proof?.operand));
+    if (proof && !plans.some((p) => p.roots.length)) {
       const source = program.getSourceFile(abs(proof.file));
-      if (
-        !source ||
-        !verifiesDataWitness(source, proof.start, proof.end, proof.publicTypeFlags, checker)
-      ) {
-        const location = ledger.origin(proof.file, proof.start);
+      // A temporary wrapper around a direct never-returning call changes
+      // native control flow. Only the witness is an obligation here. The next
+      // iteration checks the whole application after the erased seal is in place.
+      const { start, end } = proof;
+      diagnostics(
+        program
+          .getSemanticDiagnostics(abs(proof.file))
+          .filter((d) => start <= d.pos && d.pos < end),
+      );
+      attest([], { file: proof.file, ranges: [{ start, end }] });
+      let operand = source && checkedResultOperand(source, proof.boundary, checker);
+      if (!operand) {
+        const location = ledger.origin(proof.file, start);
         throw new Error(
-          `${location.file}:${location.line}:${location.column}: Cannot verify the strict child's declared result type here; use a nameable application type`,
+          `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
         );
       }
-      apply(proof.file, proof.seal);
-      proof = undefined;
+      let seal: CaptureEdit[] = [
+        { start, end: proof.operand.start, text: proof.prefix },
+        { start: proof.operand.end, end, text: proof.suffix },
+      ];
+      if (proof.directNever) {
+        while (ast.isParenthesizedExpression(operand)) {
+          operand = operand.expression;
+        }
+        if (ast.isCallExpression(operand)) {
+          const signature = checker.getResolvedSignature(operand);
+          if (
+            !checker.isUnknownSignature(signature) &&
+            checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
+          ) {
+            // Even parentheses around the *whole* call disable native never
+            // narrowing. Keep the original callee, arguments and their effects.
+            seal = [
+              { start, end: operand.getStart(), text: "" },
+              { start: operand.end, end, text: "" },
+            ];
+          }
+        }
+      }
+      pending.pop();
+      apply(proof.file, seal);
       continue;
     }
-    const plans = live
-      .filter(({ file }) => !file.endsWith(".d.ts"))
-      .map(({ file, text, parsed }) => inspect(file, text, parsed, checker));
     if (plans.some((p) => p.annotations.length)) {
       for (const p of plans) {
         if (p.annotations.length) {
@@ -433,9 +560,61 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
       continue;
     }
-    diagnostics(program.getSemanticDiagnostics());
-    const verifyAlias = attest(plans);
     const p = plans.find((plan) => plan.roots.length);
+    const active =
+      proof && p
+        ? {
+            file: p.file,
+            ranges: p.roots.map(({ node }) => ({ start: node.getStart(), end: node.end })),
+          }
+        : undefined;
+    if (active) {
+      diagnostics(
+        program
+          .getSemanticDiagnostics(abs(active.file))
+          .filter((d) => active.ranges.some((r) => r.start <= d.pos && d.pos < r.end)),
+      );
+    } else {
+      diagnostics(program.getSemanticDiagnostics());
+    }
+    const verifyAlias = attest(plans, active);
+    for (const plan of plans) {
+      observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
+    }
+    if (p || plans.some((plan) => plan.typeQueries.length)) {
+      const checkPublic = publicTypeBoundary(
+        program,
+        checker,
+        publicResolver,
+        snap,
+        live.map((f) => f.parsed),
+      );
+      if (checkPublic) {
+        for (const plan of plans) {
+          const verify = (
+            signature: ReturnType<Checker["getResolvedSignature"]>,
+            site: ast.Node,
+          ) => {
+            try {
+              checkPublic(signature, site);
+            } catch (error) {
+              throw at(site, error instanceof Error ? error.message : String(error));
+            }
+          };
+          for (const { node } of plan.calls.values()) {
+            verify(checker.getResolvedSignature(node), node);
+          }
+          for (const { query } of plan.typeQueries) {
+            for (const signature of checker.getSignaturesOfType(
+              checker.getTypeFromTypeNode(query),
+              SignatureKind.Call,
+            )) {
+              verify(signature, query);
+            }
+          }
+        }
+      }
+    }
     if (p) {
       let call = p.roots[0];
       try {
@@ -453,9 +632,27 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         ready.module.typeParams[imp.name].forEach((name, i) => {
           const t = targs[i];
           if (!t) {
-            throw new Error("Unable to resolve macro type parameter " + name);
+            throw new Error(`Unable to resolve macro type parameter ${name}`);
           }
-          types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText());
+          types[name] = reflect(checker, t, node, node.typeArguments?.[i]?.getText(), {
+            slot: i,
+            anchor,
+            print: (n) => api.printer.printNode(n),
+            capture: (n, query) => ledger.capture(p.file, n, checker, query),
+            keys: (recipe) =>
+              nativeOutputKeys(
+                node,
+                recipe,
+                (text) =>
+                  open(
+                    entries.map(([path, original]) => [
+                      path,
+                      path === abs(p.file) ? text : original,
+                    ]),
+                  ),
+                anchor,
+              ),
+          });
         });
         const visible = checker.getSymbolsInScope(
           node,
@@ -473,37 +670,74 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           shadowedGlobals: locals,
           preservesGlobal: preservesGlobalAt(checker, node),
         };
+        if (options.reportPhase) {
+          const { file, line, column } = ledger.origin(p.file, node.getStart());
+          await options.reportPhase({ file, line, column, macro: imp.name });
+        }
         const result: RenderedExpression = ready.module.invokeAnnotated
           ? await ready.module.invokeAnnotated(imp.name, ready.args, types, site)
           : { text: await ready.module.invoke(imp.name, ready.args, types, site), occurrences: [] };
+        if (options.reportPhase) {
+          await options.reportPhase(null);
+        }
         if (typeof result.text !== "string" || !result.text.trim()) {
           throw new Error("Macro must return an expression");
         }
         const publicType = checker.getReturnTypeOfSignature(signature);
-        const contract = checker.typeToString(publicType, node, TypeFormatFlags.NoTruncation);
+        const sourceType = callerTypeSpelling(checker, publicType, node);
+        const typeNode =
+          !sourceType && checker.typeToTypeNode(publicType, node, NodeBuilderFlags.NoTruncation);
+        const contract = sourceType ?? (typeNode ? api.printer.printNode(typeNode) : undefined);
+        if (!contract) {
+          throw new Error("Cannot express the declared result type at this application");
+        }
         const start = node.getStart();
-        // Native checking and public type sealing are separate: a preceding
-        // primitive const alias must not reveal a narrower generated literal.
-        let before = needsValueBoundary(node) ? "(((void 0, " : "(((";
-        let after = `) satisfies (${contract})) as (${contract}))`;
-        if (ready.strictChild) {
-          // A constrained generic checks structural subtypes, including a fresh
-          // object with extra fields, while contextualizing its argument. Give
-          // it the exact PUBLIC result: an outer generic/overload must not
-          // re-infer from this child's literal. A function expression (not an
-          // arrow) parses even when the return annotation is a named alias.
-          before = dataWitnessPrefix(contract);
-          after = "))";
-          const end = start + before.length + result.text.length;
-          proof = {
+        const decl = signature.declaration;
+        if (!decl || checker.isUnknownSignature(signature)) {
+          throw new Error("Cannot identify the macro's public signature");
+        }
+        // The original call remains in its contextual position. A second arm
+        // is typed never, so it cannot widen that call or suggest a different
+        // overload. Both arms are live to TS: a literal false would discard
+        // incoming narrowing in the generated operand. Nothing here executes.
+        const prefix = "((function(): boolean { return true; })() ? ";
+        const original = { start: start + prefix.length, end: node.end + prefix.length };
+        const left = prefix + node.getText() + " : (";
+        const before = left + resultWitnessPrefix(contract);
+        const operandEnd = start + before.length + result.text.length;
+        const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
+        const nextProof: PendingResult = {
+          file: p.file,
+          start,
+          end: operandEnd + after.length,
+          boundary: {
+            original,
+            witness: { start: start + left.length, end: operandEnd + 2 },
+            declaration: { path: decl.path, index: decl.index },
+          },
+          directNever:
+            publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
+          operand: { start: start + before.length, end: operandEnd },
+          prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
+          suffix: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
+        };
+        residualBatch = linkResiduals(
+          p.file,
+          result,
+          start + before.length,
+          (file) => definitions.has(file),
+          site.reservedNames,
+        );
+        if (result.types?.length) {
+          typeBatch = {
             file: p.file,
             start,
-            publicTypeFlags: publicType.flags,
-            end: end + after.length,
-            seal: [
-              { start, end: start + before.length, text: "((" },
-              { start: end, end: end + after.length, text: `) as (${contract}))` },
-            ],
+            original,
+            uses: result.types.map((h) => ({
+              ...h,
+              start: start + before.length + h.start,
+              end: start + before.length + h.end,
+            })),
           };
         }
         apply(p.file, [
@@ -519,6 +753,11 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             })),
           },
         ]);
+        pending.push(nextProof);
+        if (residualBatch) {
+          const end = p.source.length + (nextProof.end - node.end);
+          apply(p.file, [{ start: end, end, text: residualBatch.text }]);
+        }
       } catch (e) {
         const original = ledger.origin(
           p.file,
@@ -532,13 +771,35 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       continue;
     }
     if (plans.some((p) => p.imports.length)) {
+      const declarations = erasedCallableDeclarations(
+        api,
+        checker,
+        plans.map((p) => ({
+          source: requireSourceFile(program, abs(p.file)),
+          uses: p.typeQueries,
+          reserved: p.names,
+        })),
+        checkedOverlay,
+        unsuppressedText,
+        at,
+      );
       for (const p of plans) {
         if (p.imports.length) {
-          apply(p.file, p.imports);
+          const additions = declarations.get(nativePaths.get(p.file) ?? "");
+          apply(
+            p.file,
+            p.imports.map((edit) => ({
+              ...edit,
+              text: edit.text + (additions?.get(edit.start) ?? ""),
+            })),
+          );
         }
       }
       erased = true;
       continue;
+    }
+    for (const { file, parsed } of live) {
+      observations.verify(file, parsed, checker);
     }
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);

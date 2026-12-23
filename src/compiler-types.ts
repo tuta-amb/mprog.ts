@@ -1,6 +1,7 @@
 import type { CompilerOptions as PublicCompilerOptions } from "./api.ts";
 import type { RenderedExpression } from "./capture-types.ts";
 import type { MacroShim } from "./compiler-shim.ts";
+import type { BuildSite } from "./worker-protocol.ts";
 
 /** Compiler-facing macro ABI. Type metadata belongs to a single active invocation. */
 export type ReflectedKind =
@@ -24,12 +25,14 @@ export type ReflectedKind =
   | "function"
   | "other";
 export interface ReflectedField {
-  readonly name: string;
+  readonly name: string | undefined;
   readonly kind: ReflectedKind;
   readonly type: ReflectedType;
   readonly optional: boolean;
 }
 export interface ReflectedType {
+  /** Private native evidence, demanded only for a surviving type hole. */
+  readonly reify?: () => import("./type-recipe.ts").TypeRecipe | undefined;
   readonly name: string;
   readonly syntax: string;
   readonly finiteRecord: boolean;
@@ -62,7 +65,9 @@ export interface PreparedMacroModule {
     site: InvocationSite,
   ): string | Promise<string>;
 }
-export interface CompilerOptions extends PublicCompilerOptions {
+export interface CompilerOptions
+  extends Pick<PublicCompilerOptions, "entry" | "files" | "maxRounds"> {
+  readonly reportPhase?: (site: BuildSite | null) => Promise<void>;
   readonly prepareModule?: (
     filename: string,
     source: string,

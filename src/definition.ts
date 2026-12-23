@@ -1,32 +1,26 @@
 /** Static .tmacro compilation. This module knows nothing about executing builders. */
 
 import * as ast from "typescript/ast";
-import {
-  API,
-  type Diagnostic,
-  flattenDiagnosticMessage,
-  ModuleKind,
-  ModuleResolutionKind,
-} from "typescript/sync";
-import { loadMetaDeclarations, META_SPECIFIER } from "./ambient.ts";
+import { type Diagnostic, flattenDiagnosticMessage } from "typescript/sync";
+import { META_SPECIFIER } from "./ambient.ts";
 import { checkMacroContract, MacroContractError, type MacroShim } from "./compiler-shim.ts";
 import {
   type DefinitionDiagnostic,
   type DefinitionLocation,
   MacroDefinitionError,
 } from "./definition-diagnostic.ts";
-import { firstProject, requireSourceFile } from "./native-project.ts";
-import { createProjectFileSystem } from "./project-filesystem.ts";
-import { projectMacro } from "./projection.ts";
+import { hostCalls } from "./host-calls.ts";
+import { type HostProject, type HostSource, hostSources, openHostProject } from "./host-project.ts";
+import { verifyResidual } from "./host-residual.ts";
+import { requireSourceFile } from "./native-project.ts";
 import { analyzeStaging, privateRuntimeName, type Rewrite, SourceMap } from "./staging.ts";
 
-const CHECK = "/__macro/check.ts";
-const PKG = "/__macro/node_modules/mprog.ts";
-const META = PKG + "/meta.d.ts";
-
-export function analyzeMacroDefinition(filename: string, source: string) {
+export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
+  const { key: filename, source, path: CHECK, projection } = unit;
+  const { program, checker, meta, metaSource } = project;
+  const file = requireSourceFile(program, CHECK);
+  const META = meta.fileName;
   const sources = new Map([[filename, source]]);
-  const projection = projectMacro(source);
   if (projection.diagnostics.length) {
     throw new MacroDefinitionError(
       projection.diagnostics.map((d) => ({
@@ -48,11 +42,10 @@ export function analyzeMacroDefinition(filename: string, source: string) {
       last && last.start >= start && last.start - start < end - pos ? last.start + 1 - start : 0;
     return { file: filename, start, length, message };
   };
-  const metaSource = loadMetaDeclarations();
   sources.set(META_SPECIFIER, metaSource);
   function nativeLocation(d: Diagnostic): DefinitionLocation {
     const message = flattenDiagnosticMessage(d, "\n");
-    if (!d.fileName || d.fileName === CHECK) {
+    if (!d.fileName || d.fileName === file.fileName) {
       return authored(d.pos, d.end, message);
     }
     return {
@@ -68,37 +61,6 @@ export function analyzeMacroDefinition(filename: string, source: string) {
       code: `TS${d.code}`,
       related: (d.relatedInformation ?? []).map(nativeLocation),
     }));
-  const files: [string, string][] = [
-    [CHECK, projection.text],
-    [META, metaSource],
-    [
-      PKG + "/package.json",
-      JSON.stringify({
-        name: "mprog.ts",
-        type: "module",
-        exports: { "./meta": { types: "./meta.d.ts" } },
-      }),
-    ],
-  ];
-  using api = new API();
-  using snapshot = api.createSnapshot({
-    fileSystem: createProjectFileSystem(files),
-    createPrograms: [
-      {
-        rootFiles: [CHECK, META],
-        compilerOptions: {
-          strict: true,
-          target: ast.ScriptTarget.ES2022,
-          types: [],
-          module: ModuleKind.ESNext,
-          moduleResolution: ModuleResolutionKind.Bundler,
-        },
-      },
-    ],
-  });
-  const { program, checker } = firstProject(snapshot);
-  const file = requireSourceFile(program, CHECK);
-  const meta = requireSourceFile(program, META);
   const projectDiagnostics = nativeDiagnostics([
     ...program.getGlobalDiagnostics(),
     ...program.getProgramDiagnostics(),
@@ -112,8 +74,29 @@ export function analyzeMacroDefinition(filename: string, source: string) {
 
   const runtimeName = privateRuntimeName(file);
   const imports: Rewrite[] = [];
+  const dependencies = new Set<string>();
   const bindings: string[] = [];
   const diagnostics: DefinitionDiagnostic[] = [];
+  // A marked import used exclusively as generated application syntax is not
+  // a build-time dependency: discarded syntax cannot initialize that module.
+  const buildUses = new Set<number>();
+  function read(n: ast.Node) {
+    if (ast.isImportDeclaration(n) || n.getStart() >= projection.implementationEnd) {
+      return;
+    }
+    if (
+      ast.isIdentifier(n) &&
+      map.fromGenerated(n.getStart())?.stage === 0 &&
+      !ast.isPartOfTypeNode(n)
+    ) {
+      const symbol = checker.getSymbolAtLocation(n);
+      if (symbol) {
+        buildUses.add(symbol.id);
+      }
+    }
+    n.forEachChild(read);
+  }
+  read(file);
   for (const stmt of file.statements) {
     // The projection's own type helpers are not authored import edges.
     if (stmt.getStart() >= projection.implementationEnd) {
@@ -162,6 +145,47 @@ export function analyzeMacroDefinition(filename: string, source: string) {
         text: "",
       });
     } else if (
+      ast.isImportDeclaration(stmt) &&
+      ast.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.attributes?.attributes.length === 1 &&
+      stmt.attributes.attributes[0].name.text === "type" &&
+      ast.isStringLiteral(stmt.attributes.attributes[0].value) &&
+      stmt.attributes.attributes[0].value.text === "macro" &&
+      stmt.importClause &&
+      !stmt.importClause.name &&
+      stmt.importClause.namedBindings &&
+      ast.isNamedImports(stmt.importClause.namedBindings)
+    ) {
+      const target = project.imported(stmt.moduleSpecifier);
+      if (!target) {
+        diagnostics.push({
+          ...authored(
+            stmt.getStart(),
+            stmt.end,
+            "The marked builder import did not resolve to a checked macro definition.",
+          ),
+          code: "MP_IMPORT",
+          related: [],
+        });
+        continue;
+      }
+      if (!ast.isTypeOnlyImportDeclaration(stmt.importClause)) {
+        for (const item of stmt.importClause.namedBindings.elements) {
+          const symbol = checker.getSymbolAtLocation(item.name);
+          if (!item.isTypeOnly && symbol && buildUses.has(symbol.id)) {
+            dependencies.add(target.key);
+            bindings.push(
+              `const ${item.name.getText()}=${runtimeName}.binding(${JSON.stringify(target.key)},${JSON.stringify((item.propertyName ?? item.name).text)});`,
+            );
+          }
+        }
+      }
+      imports.push({
+        start: map.closestSource(stmt.getStart()),
+        end: map.closestSource(stmt.end),
+        text: "",
+      });
+    } else if (
       ast.isImportDeclaration(stmt) ||
       ast.isImportEqualsDeclaration(stmt) ||
       (ast.isExportDeclaration(stmt) && stmt.moduleSpecifier)
@@ -170,7 +194,7 @@ export function analyzeMacroDefinition(filename: string, source: string) {
         ...authored(
           stmt.getStart(),
           stmt.end,
-          "Standalone macro checking supports imports from mprog.ts/meta only; project dependency linking is not available here.",
+          "Use a named marked import for a builder dependency, or import the compile-time API from mprog.ts/meta.",
         ),
         code: "MP_IMPORT",
         related: [],
@@ -186,8 +210,10 @@ export function analyzeMacroDefinition(filename: string, source: string) {
     runtimeName,
     projection,
     source,
+    (n, start) => verifyResidual(project, unit, n, start),
   );
-  diagnostics.push(...semantics.diagnostics);
+  const host = hostCalls(project, unit, file, map, runtimeName);
+  diagnostics.push(...semantics.diagnostics, ...host.diagnostics);
   let contract: MacroShim | undefined;
   try {
     contract = checkMacroContract(file, checker, meta, program);
@@ -210,19 +236,39 @@ export function analyzeMacroDefinition(filename: string, source: string) {
   if (diagnostics.length || !contract) {
     throw new MacroDefinitionError(diagnostics, sources);
   }
+  const locations = new Map<string, string>();
+  for (const stmt of file.statements) {
+    if (
+      ast.isFunctionDeclaration(stmt) &&
+      stmt.name &&
+      Object.hasOwn(contract.typeParams, stmt.name.text)
+    ) {
+      const offset = map.closestSource(stmt.name.getStart());
+      const lines = source.slice(0, offset).split(/\r\n|[\n\r\u2028\u2029]/u);
+      locations.set(
+        stmt.name.text,
+        `${filename}:${lines.length}:${lines[lines.length - 1].length + 1}`,
+      );
+    }
+  }
   return {
     contract,
     lowering: {
-      edits: [...imports, ...semantics.edits],
+      edits: [...imports, ...semantics.edits, ...host.edits],
       meta: semantics.meta,
       runtimeName,
       rewriteReflect: false,
     },
     bindings,
+    locations,
+    dependencies: [...dependencies],
+    calls: host.calls,
   };
 }
 
 /** Check every public macro, used or unused, without compiling or invoking JS. */
 export function checkMacroDefinition(filename: string, source: string) {
-  return analyzeMacroDefinition(filename, source).contract;
+  const sources = hostSources(new Map([[filename, source]]));
+  using project = openHostProject(sources, filename);
+  return analyzeHostDefinition(project, project.root).contract;
 }

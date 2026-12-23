@@ -5,10 +5,21 @@
  */
 
 import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts/meta";
-import type { CapturedExpression, CaptureOccurrence, RenderedExpression } from "./capture-types.ts";
+import type {
+  CapturedExpression,
+  CaptureOccurrence,
+  RenderedExpression,
+  ResidualCallee,
+} from "./capture-types.ts";
 import type { QuoteOwners } from "./generated-owners.ts";
 import type { GlobalMeaning, PreservesGlobal } from "./global-binding.ts";
-import { createReflectionFrame, isTypeWitness, type TypeArguments } from "./reflection-frame.ts";
+import {
+  createReflectionFrame,
+  isTypeWitness,
+  type TypeArguments,
+  typeRecipe,
+} from "./reflection-frame.ts";
+import type { TypeOccurrence, TypeRecipe } from "./type-recipe.ts";
 
 export type { Identifier, Statements, Type };
 export type Quote<T = unknown> = Expression<T>;
@@ -26,7 +37,8 @@ export interface BindingEdit {
   readonly meaning?: GlobalMeaning;
   /** TS parameter properties are simultaneously local bindings and observable keys. */
   readonly fixedKey?: boolean;
-  readonly role: "declare" | "ref" | "global";
+  readonly role: "declare" | "ref" | "global" | "macro";
+  readonly callee?: ResidualCallee;
   /** A shorthand key belongs to this syntax occurrence, not to its symbol. */
   readonly key?: "object" | "binding";
   /** Only a native catch parameter may share its printed name with this var. */
@@ -58,7 +70,8 @@ type Piece =
   | { bind: Binding; decl: boolean }
   | { global: string; meaning: GlobalMeaning }
   | { capture: CapturedExpression }
-  | { type: Type };
+  | { callee: ResidualCallee }
+  | { type: Type; at: string };
 interface Tree {
   kind: QuoteKind;
   parts: Piece[];
@@ -75,6 +88,10 @@ function storeTree(tree: Tree): Quote | Statements {
   const token = opaque<Quote | Statements>();
   trees.set(token, tree);
   return token;
+}
+/** Only opaque expression tokens are valid builder-to-builder syntax inputs. */
+export function isExpressionQuote(value: unknown): value is Quote {
+  return object(value) && trees.get(value)?.kind === "expr";
 }
 /** Compiler-only entry. A lookalike object returned by a builder is not a quote. */
 export function captureExpression(capture: CapturedExpression): Quote {
@@ -140,7 +157,7 @@ function primitive(value: unknown): string {
       }
       return value < 0 ? `(${value})` : String(value);
     case "bigint":
-      return value < 0n ? `(${value}n)` : value + "n";
+      return value < 0n ? `(${value}n)` : `${value}n`;
     case "boolean":
       return String(value);
     case "undefined":
@@ -165,6 +182,7 @@ export interface RuntimeOptions {
 export function createRuntime(options: RuntimeOptions = {}) {
   const reserved = new Set(options.reservedNames);
   const shadowed = new Set(options.shadowedGlobals);
+  let preservesGlobal = options.preservesGlobal;
   const reflection = createReflectionFrame(options.typeArgs);
   function quote(
     kind: "expr",
@@ -363,7 +381,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
       let pos = 0;
       for (const edit of edits[i]) {
         parts.push(s.slice(pos, edit.start));
-        if (edit.role === "global") {
+        if (edit.role === "macro" && edit.callee) {
+          parts.push({ callee: edit.callee });
+        } else if (edit.role === "global") {
           parts.push({ global: edit.name, meaning: edit.meaning ?? "value" });
         } else {
           const b = own.get(edit.id) ?? bindingIn(parents, edit.id);
@@ -446,8 +466,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
           if (!isTypeWitness(value)) {
             throw new Error("A type splice expects a reflected type token");
           }
-          void value.syntax; // Check the frame now and again if the quote survives to rendering.
-          parts.push("(", { type: value }, ")");
+          parts.push("(", { type: value, at: site?.at ?? "type hole" }, ")");
           break;
         }
         default:
@@ -459,6 +478,22 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     return storeTree({ kind, parts, bound, free: new Set([...refs].filter((b) => !bound.has(b))) });
   }
+  // A child exports only its genuine result, never its frame or a saved
+  // alias to the original type-hole-bearing quote. Keep lexical stamps and
+  // original hole locations unchanged while transferring live type evidence.
+  function promote(value: unknown): Quote {
+    const tree = object(value) ? trees.get(value) : undefined;
+    if (tree?.kind !== "expr") {
+      throw new Error("A macro builder must return an authentic expression quote");
+    }
+    if (!tree.parts.some((p) => typeof p !== "string" && "type" in p)) {
+      return value as Quote;
+    }
+    const parts = tree.parts.map((p) =>
+      typeof p !== "string" && "type" in p ? { ...p, type: reflection.adopt(p.type) } : p,
+    );
+    return storeTree({ ...tree, parts }) as Quote;
+  }
   function renderAnnotated(value: unknown, reservedNames?: Iterable<string>): RenderedExpression {
     const tree = object(value) ? trees.get(value) : undefined;
     if (!tree) {
@@ -466,6 +501,15 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     for (const b of tree.free) {
       escaped(b);
+    }
+    const recipes = new Map<Type, TypeRecipe>();
+    function recipe(p: { type: Type; at: string }): TypeRecipe {
+      let result = recipes.get(p.type);
+      if (!result) {
+        result = typeRecipe(p.type, p.at);
+        recipes.set(p.type, result);
+      }
+      return result;
     }
     const used = new Set([...reserved, ...(reservedNames ?? [])]);
     for (const p of tree.parts) {
@@ -476,7 +520,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
         if (typeof p === "string") {
           source = p;
         } else {
-          source = "type" in p ? p.type.syntax : p.capture.text;
+          source = "type" in p ? recipe(p).text : p.capture.text;
         }
         for (const m of source.matchAll(/[$_\p{ID_Start}][$\u200C-\u200D\p{ID_Continue}]*/gu)) {
           used.add(m[0]);
@@ -484,7 +528,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       } else if ("bind" in p && p.bind.fixedKey) {
         used.add(p.bind.hint);
       } else if ("global" in p) {
-        if (!(options.preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
+        if (!(preservesGlobal?.(p.global, p.meaning) ?? !shadowed.has(p.global))) {
           throw new Error(`Global '${p.global}' is shadowed at the macro call site`);
         }
         used.add(p.global);
@@ -512,16 +556,41 @@ export function createRuntime(options: RuntimeOptions = {}) {
       return name;
     }
     const occurrences: CaptureOccurrence[] = [];
+    const types: TypeOccurrence[] = [];
+    const callees: ResidualCallee[] = [];
+    let residualIndex = 0;
+
     let text = tree.kind === "expr" ? "(" : "";
     for (const piece of tree.parts) {
       if (typeof piece === "string") {
         text += piece;
+      } else if ("callee" in piece) {
+        let alias: string;
+        do {
+          alias = `$mprog$ref${++residualIndex}`;
+        } while (used.has(alias));
+        used.add(alias);
+        const start = text.length;
+        text += alias;
+        callees.push({ ...piece.callee, start, end: text.length });
       } else if ("capture" in piece) {
         const start = text.length;
         text += piece.capture.text;
         occurrences.push({ start, end: text.length, capture: piece.capture });
       } else if ("type" in piece) {
-        text += piece.type.syntax;
+        const { text: insertion, origin, copy } = recipe(piece);
+        const start = text.length;
+        text += insertion;
+        types.push({ start, end: text.length, at: piece.at, origin, authored: !!copy });
+        if (copy) {
+          const begin = start + copy.offset;
+          occurrences.push({
+            start: begin,
+            end: begin + copy.capture.text.length,
+            capture: copy.capture,
+            typeHole: piece.at,
+          });
+        }
       } else {
         text += "global" in piece ? piece.global : nameFor(piece.bind);
       }
@@ -529,7 +598,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
     if (tree.kind === "expr") {
       text += ")";
     }
-    return { text, occurrences };
+    return { text, occurrences, types, ...(callees.length ? { callees } : {}) };
   }
   function render(value: unknown, reservedNames?: Iterable<string>): string {
     return renderAnnotated(value, reservedNames).text;
@@ -538,9 +607,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
     quote,
     render,
     renderAnnotated,
+    promote,
     type: reflection.type,
     getTypeArg: reflection.getTypeArg,
-    close: reflection.close,
+    close() {
+      preservesGlobal = undefined;
+      reflection.close();
+    },
     identifier: (name: string) => identifier(name, false),
     freshIdentifier: (hint = "tmp") => identifier(hint, true),
     emptyStatements: () => quote("stmt", [""], []),
