@@ -26,24 +26,23 @@ function exportedSymbols(source: ast.SourceFile, checker: Checker): ReadonlySet<
   );
 }
 
-function exportedVariable(
+type Binding = (ast.VariableDeclaration | ast.BindingElement) & { readonly name: ast.Identifier };
+function binding(n: ast.Node): n is Binding {
+  return (
+    (ast.isVariableDeclaration(n) || ast.isBindingElement(n)) &&
+    !!n.name &&
+    ast.isIdentifier(n.name)
+  );
+}
+function publishedBinding(
   n: ast.Node,
   checker: Checker,
   symbols: ReadonlySet<number>,
-): n is ast.VariableDeclaration {
-  return (
-    ast.isVariableDeclaration(n) &&
-    !n.type &&
-    !!n.initializer &&
-    ast.isIdentifier(n.name) &&
-    ast.isVariableDeclarationList(n.parent) &&
-    ast.isVariableStatement(n.parent.parent) &&
-    (!!n.parent.parent.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword) ||
-      symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1))
-  );
+): n is Binding {
+  return binding(n) && symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1);
 }
 
-type Observed = Consumer | ast.FunctionLikeDeclaration | ast.VariableDeclaration;
+type Observed = Consumer | ast.FunctionLikeDeclaration | Binding | ast.ExportAssignment;
 interface Facts {
   readonly label: string;
   readonly atoms: Atom[];
@@ -51,8 +50,11 @@ interface Facts {
   readonly reified?: boolean;
 }
 function position(n: Observed) {
-  if (ast.isVariableDeclaration(n)) {
+  if (binding(n)) {
     return n.name.getStart();
+  }
+  if (ast.isExportAssignment(n)) {
+    return n.getStart();
   }
   if (ast.isArrowFunction(n)) {
     return n.equalsGreaterThanToken.getStart();
@@ -180,7 +182,15 @@ export class NativeObservations {
           (this.#ledger.declarationOrigin(declaration)?.generation ?? 0) > 0,
       };
     }
-    if (ast.isVariableDeclaration(n)) {
+    if (ast.isExportAssignment(n)) {
+      const value = checker.getSymbolOfDeclaration(n);
+      const target = value.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(value) : value;
+      return {
+        label: "published default type",
+        atoms: typeFacts(checker.getTypeOfSymbol(target), checker, anchor),
+      };
+    }
+    if (binding(n)) {
       return {
         label: "exported inferred type",
         atoms: typeFacts(checker.getTypeAtLocation(n.name), checker, anchor),
@@ -224,7 +234,11 @@ export class NativeObservations {
     file: string,
     calls: Iterable<ast.CallExpression>,
     checker: Checker,
-    scope?: { readonly start: number; readonly end: number },
+    scope: { readonly start: number; readonly end: number } | undefined,
+    published: (
+      source: ast.SourceFile,
+      exported: ReadonlySet<number>,
+    ) => ReadonlySet<number> | undefined,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -234,13 +248,24 @@ export class NativeObservations {
     if (!scope && !this.#baselines.has(file)) {
       this.#baselines.add(file);
       const macroCalls = new Set<ast.Node>(originals);
+      const visible = published(originals[0].getSourceFile(), exports);
+      if (!visible) {
+        const at = this.#ledger.origin(file, originals[0].getStart());
+        throw new Error(
+          `${at.file}:${at.line}:${at.column}: Cannot verify this module's native published declarations.`,
+        );
+      }
       const visit = (node: ast.Node) => {
         if (
           isConsumer(node) ||
           inferredFunction(node) ||
-          (exportedVariable(node, checker, exports) &&
-            node.initializer &&
-            !macroCalls.has(node.initializer))
+          ast.isExportAssignment(node) ||
+          (publishedBinding(node, checker, visible) &&
+            !(
+              ast.isVariableDeclaration(node) &&
+              node.initializer &&
+              macroCalls.has(node.initializer)
+            ))
         ) {
           this.#observe(file, node, checker, "record");
         }
@@ -264,7 +289,7 @@ export class NativeObservations {
             this.#observe(file, n, checker, "record");
           }
           owner = true;
-        } else if (!owner && exportedVariable(n, checker, exports) && n.initializer !== call) {
+        } else if (!owner && publishedBinding(n, checker, exports) && n.initializer !== call) {
           this.#observe(file, n, checker, "record");
         }
       }
@@ -274,11 +299,10 @@ export class NativeObservations {
     if (!this.#seen.size) {
       return;
     }
-    const exports = exportedSymbols(source, checker);
     const visit = (n: ast.Node) => {
       // Prefer the exact changed overload to a secondary change in its export.
       n.forEachChild(visit);
-      if (isConsumer(n) || inferredFunction(n) || exportedVariable(n, checker, exports)) {
+      if (isConsumer(n) || inferredFunction(n) || binding(n) || ast.isExportAssignment(n)) {
         this.#observe(file, n, checker, "final");
       }
     };

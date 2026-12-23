@@ -678,3 +678,95 @@ test("a surviving ordinary call through a proven erased macro callable keeps its
   assert.equal(app.observed, 42);
   assert.equal(app.total, 42);
 });
+
+test("the native published declaration graph keeps destructured, default and hidden flow types", async () => {
+  const operations = (keep: boolean) => `${meta}
+    export function drop(value: Quote<string>): Quote<number> { return quote { ${keep ? "(~{value},0)" : "0"} }; }`;
+  const state = `let state: "idle" | "active" = "idle";\ndrop(state="active");\n`;
+  const ref = "declare function drop(value:string):number;\n";
+  const cases = [
+    [
+      "export const [selected]=[state] as const;",
+      'import {selected} from "./main.js"; const s:"active"=selected;',
+    ],
+    [
+      "const {key:exposed}={key:state} as const; export {exposed as selected};",
+      'import {selected} from "./main.js"; const s:"active"=selected;',
+    ],
+    [
+      "export default {selected:state} as const;",
+      'import value from "./main.js"; const s:"active"=value.selected;',
+    ],
+    [
+      "const keepState=state; export type Selected=typeof keepState; export function read(): typeof keepState { return keepState; }",
+      'import {read,type Selected} from "./main.js"; const s:"active"=read(); const t:Selected=s;',
+    ],
+    [
+      "const keepState=state; interface Hidden {selected:typeof keepState}; export interface Public {model:Hidden};",
+      'import type {Public} from "./main.js"; declare const x:Public; const s:"active"=x.model.selected;',
+    ],
+  ] as const;
+  for (const [api, client] of cases) {
+    const app = state + api;
+    assert.deepEqual(consume(declarations({ "main.ts": ref + app }), client), []);
+    assert.ok(
+      consume(declarations({ "main.ts": app.replace('drop(state="active");', "0;") }), client).some(
+        (d) => d.code === 2322,
+      ),
+    );
+    const build = (keep: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: { "main.ts": marked("drop") + app, "ops.tmacro": operations(keep) },
+      });
+    await assert.rejects(
+      build(false),
+      /main\.ts:\d+:\d+:.*(?:public|published|exported|native)/iu,
+      api,
+    );
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+  // Namespace-private declarations can be visible to a consumer through a
+  // type query even when the binding's own name is not an exported member.
+  const nested = `/* 🌱 */\r\nexport namespace API { ${state} const hidden=state; export type Observed=typeof hidden; }`;
+  const nestedClient =
+    'import type {API} from "./main.js"; declare const value:API.Observed; const n:"active"=value;';
+  assert.deepEqual(consume(declarations({ "main.ts": ref + nested }), nestedClient), []);
+  const namespaceBuild = (keep: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: { "main.ts": marked("drop") + nested, "ops.tmacro": operations(keep) },
+    });
+  await assert.rejects(namespaceBuild(false), /published|exported/iu);
+  assert.deepEqual(consume(declarations((await namespaceBuild(true)).expanded), nestedClient), []);
+  const stable = `export namespace API { const hidden="fixed"; export type Observed=typeof hidden; }
+    export namespace API { ${state} const hidden=state; }`;
+  const merged = await compileProject({
+    entry: "main.ts",
+    files: { "main.ts": marked("drop") + stable, "ops.tmacro": operations(false) },
+  });
+  assert.deepEqual(
+    consume(
+      declarations(merged.expanded),
+      'import type {API} from "./main.js"; const x:API.Observed="fixed";',
+    ),
+    [],
+  );
+  const privateBuild = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts":
+        marked("drop") +
+        state +
+        "const scratch=state; export const answer=42; export default state;",
+      "ops.tmacro": operations(false),
+    },
+  });
+  assert.deepEqual(
+    consume(
+      declarations(privateBuild.expanded),
+      'import value,{answer} from "./main.js"; const n:42=answer; const unrefined:typeof value="active";',
+    ),
+    [],
+  );
+});

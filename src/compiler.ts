@@ -33,6 +33,7 @@ import {
   verifyBoundaries,
 } from "./compiler-proof.ts";
 import { publicTypeBoundary } from "./compiler-public-types.ts";
+import { publishedValues } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
@@ -414,13 +415,21 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         entries.push([abs(shimPath(k)), modules.get(k)?.shim ?? "export {};"]);
       }
     }
-    const open = (rows: readonly [string, string][]) =>
+    const open = (rows: readonly [string, string][], declarationMaps = false) =>
       api.createSnapshot({
         fileSystem: createProjectFileSystem([...rows]),
         createPrograms: [
           {
             rootFiles: [abs(entry)],
-            compilerOptions,
+            compilerOptions: declarationMaps
+              ? {
+                  ...compilerOptions,
+                  declaration: true,
+                  declarationMap: true,
+                  sourceRoot: "",
+                  mapRoot: undefined,
+                }
+              : compilerOptions,
           },
         ],
       });
@@ -647,8 +656,26 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       diagnostics(program.getSemanticDiagnostics());
     }
     const verifyAlias = attest(plans, active)?.check;
-    for (const plan of plans) {
-      observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
+    // Only an original module baseline needs declaration maps; normal checks
+    // and emission retain their options. Share the exact native snapshot for
+    // all baselines first observed together, then release it before builders.
+    let declarationView: ReturnType<typeof open> | undefined;
+    const publication = () => {
+      declarationView ??= open(entries, true);
+      return firstProject(declarationView).program;
+    };
+    try {
+      for (const plan of plans) {
+        observations.record(
+          plan.file,
+          plan.calls.keys(),
+          checker,
+          proof?.operand,
+          (source, exported) => publishedValues(source, checker, exported, publication, api),
+        );
+      }
+    } finally {
+      declarationView?.[Symbol.dispose]();
     }
     if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
