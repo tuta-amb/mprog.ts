@@ -63,6 +63,105 @@ export function checkDependencies(
     }
   }
 
+  /** A property read needs the actual selected initializer as well as its
+   * declared member type. For an unambiguous literal producer, TS gives us
+   * both declaration symbols: don't turn all sibling values into evidence.
+   * A default-constructed, method-only class is equally transparent: no
+   * initializer, decorator or user constructor can manufacture its receiver.
+   * Opaque producers, spreads and computed layouts keep the whole-value path. */
+  function projected(receiver: ast.Expression, names: readonly string[]): boolean {
+    let value = receiver;
+    const aliases = new Set<ast.VariableDeclaration>();
+    while (ast.isParenthesizedExpression(value) || ast.isIdentifier(value)) {
+      check(value, true);
+      if (ast.isParenthesizedExpression(value)) {
+        value = value.expression;
+        continue;
+      }
+      const refs = checker.getSymbolAtLocation(value)?.declarations;
+      const d = refs?.length === 1 && paths.has(refs[0].path) ? refs[0].resolve() : undefined;
+      if (
+        !d ||
+        !ast.isVariableDeclaration(d) ||
+        !ast.isIdentifier(d.name) ||
+        !d.initializer ||
+        !ast.isVariableDeclarationList(d.parent) ||
+        (d.parent.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const ||
+        aliases.has(d)
+      ) {
+        return false;
+      }
+      aliases.add(d);
+      value = d.initializer;
+    }
+    let owner: ast.ObjectLiteralExpression | ast.ClassDeclaration;
+    if (
+      ast.isObjectLiteralExpression(value) &&
+      value.properties.every(
+        (p) => !ast.isSpreadAssignment(p) && !ast.isComputedPropertyName(p.name),
+      )
+    ) {
+      owner = value;
+    } else if (
+      ast.isNewExpression(value) &&
+      ast.isIdentifier(value.expression) &&
+      !value.arguments?.length &&
+      !value.typeArguments?.length
+    ) {
+      const refs = checker.getSymbolAtLocation(value.expression)?.declarations;
+      const cls = refs?.length === 1 && paths.has(refs[0].path) ? refs[0].resolve() : undefined;
+      if (
+        !cls ||
+        !ast.isClassDeclaration(cls) ||
+        cls.typeParameters?.length ||
+        cls.heritageClauses?.length ||
+        cls.modifiers?.some(ast.isDecorator) ||
+        !cls.members.every(
+          (m) =>
+            (ast.isMethodDeclaration(m) ||
+              ast.isGetAccessorDeclaration(m) ||
+              ast.isSetAccessorDeclaration(m)) &&
+            !ast.isComputedPropertyName(m.name) &&
+            !m.modifiers?.some(ast.isDecorator),
+        )
+      ) {
+        return false;
+      }
+      check(value.expression, true);
+      if (cls.name) {
+        check(cls.name, true);
+      }
+      owner = cls;
+    } else {
+      return false;
+    }
+    const supplied = checker.getTypeAtLocation(value);
+    const members: TSSymbol[] = [];
+    for (const name of names) {
+      const member = checker.getPropertyOfType(supplied, name);
+      if (
+        !member?.declarations.length ||
+        !member.declarations.every((ref) => paths.has(ref.path) && ref.resolve()?.parent === owner)
+      ) {
+        return false;
+      }
+      members.push(member);
+    }
+    // Don't memoize a partial receiver as a fully checked declaration. A later
+    // whole-value use still has to certify its other members.
+    for (const d of aliases) {
+      check(d, true);
+      check(d.name, true);
+      if (d.type) {
+        visit(d.type);
+      }
+    }
+    check(value, true);
+    check(owner, true);
+    members.forEach(binding);
+    return true;
+  }
+
   function visit(node: ast.Node): void {
     if (visited.has(node) || ast.isSourceFile(node) || ast.isModuleDeclaration(node)) {
       return;
@@ -97,16 +196,29 @@ export function checkDependencies(
       if (ast.isExportDeclaration(owner) && owner.moduleSpecifier) {
         check(owner.moduleSpecifier);
       }
+    } else if (ast.isPropertyAccessExpression(node) && ast.isIdentifier(node.name)) {
+      if (projected(node.expression, [node.name.text])) {
+        visit(node.name);
+        return;
+      }
     } else if (ast.isElementAccessExpression(node)) {
       // An element expression has no declaration symbol of its own. Ask TS for
       // the member(s) named by its already-resolved key type; do not evaluate JS
       // keys or guess the contents of an arbitrary string/number index.
       const receiver = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
       const key = checker.getTypeAtLocation(node.argumentExpression);
-      for (const part of key.isUnionType() ? key.getTypes() : [key]) {
+      const keys = key.isUnionType() ? key.getTypes() : [key];
+      const names: string[] = [];
+      for (const part of keys) {
         if (part.isStringLiteralType() || part.isNumberLiteralType()) {
-          binding(checker.getPropertyOfType(receiver, String(part.value)));
+          const name = String(part.value);
+          binding(checker.getPropertyOfType(receiver, name));
+          names.push(name);
         }
+      }
+      if (names.length && names.length === keys.length && projected(node.expression, names)) {
+        visit(node.argumentExpression);
+        return;
       }
     } else if (ast.isIdentifier(node)) {
       const parent = node.parent;
