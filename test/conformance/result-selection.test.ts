@@ -64,6 +64,14 @@ const examples = [
     'drop(state="active"); const receiver=keep(variants[state]); export const observed=receiver.read(10);',
   ],
   [
+    "immutable receiver alias",
+    'drop(state="active"); const receiver=keep(variants[state]); const view=receiver; export const observed=view.read(10);',
+  ],
+  [
+    "copied call through a transitive immutable receiver alias",
+    'drop(state="active"); const receiver=keep(variants[state]); const first=(receiver); const view=(first); export const observed=keep(view.read(10));',
+  ],
+  [
     "later copied consumer",
     'drop(state="active"); const receiver=keep(variants[state]); export const observed=keep(receiver.read(10));',
   ],
@@ -128,6 +136,27 @@ test("a later discarded consumer imposes no method-selection obligation", (t) =>
   assert.equal(built.status, 0, built.stderr);
   assert.equal(built.stdout.split(/\r?\n/u).filter((line) => line === "keep").length, 1);
   assert.equal(app.app().stdout.trim(), "safe");
+});
+test("an immutable receiver alias imposes no selection on discarded, shadowed or deliberately different values", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+      drop(state="active");
+      const receiver=keep(variants[state]); const view=receiver;
+      drop(view.read(10));
+      {
+        const receiver=other(variants.active,variants.idle); const view=receiver;
+        console.log(view.read(10));
+      }
+      let changed=receiver; changed=variants.active;
+      const restored=changed; console.log(restored.read(10));
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim().split(/\r?\n/u).join(" "), "11 12");
 });
 test("restoration inside surviving syntax is checked only after the child settles", (t) => {
   const app = buildFixture(t, {

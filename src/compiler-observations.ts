@@ -28,6 +28,30 @@ function callableOwner(declaration: ast.Node) {
   return ast.isObjectLiteralExpression(member.parent) ? member.parent : undefined;
 }
 
+/** Only identifier reads of a single native const declaration preserve an
+ * alias's identity. Parentheses are transparent; casts, assignments and
+ * arbitrary expressions are not a basis for following another binding. */
+function immutableBinding(value: ast.Expression, checker: Checker) {
+  let expression = value;
+  while (ast.isParenthesizedExpression(expression)) {
+    expression = expression.expression;
+  }
+  if (!ast.isIdentifier(expression)) {
+    return;
+  }
+  const symbol = checker.getSymbolAtLocation(expression);
+  const declaration = symbol?.declarations.length === 1 && symbol.declarations[0].resolve();
+  if (
+    declaration &&
+    ast.isVariableDeclaration(declaration) &&
+    ast.isVariableDeclarationList(declaration.parent) &&
+    (declaration.parent.flags & ast.NodeFlags.BlockScoped) === ast.NodeFlags.Const &&
+    declaration.initializer
+  ) {
+    return declaration;
+  }
+}
+
 function inferredFunction(n: ast.Node): n is ast.FunctionLikeDeclaration {
   return ast.isFunctionLikeDeclaration(n) && !!n.body && !("type" in n && n.type);
 }
@@ -184,24 +208,7 @@ export class NativeObservations {
     if (!(ast.isPropertyAccessExpression(callee) || ast.isElementAccessExpression(callee))) {
       return;
     }
-    let receiver = callee.expression;
-    while (ast.isParenthesizedExpression(receiver)) {
-      receiver = receiver.expression;
-    }
-    if (!ast.isIdentifier(receiver)) {
-      return;
-    }
-    const symbol = checker.getSymbolAtLocation(receiver);
-    const declaration = symbol?.declarations.length === 1 && symbol.declarations[0].resolve();
-    if (
-      declaration &&
-      ast.isVariableDeclaration(declaration) &&
-      ast.isVariableDeclarationList(declaration.parent) &&
-      declaration.parent.flags & ast.NodeFlags.Const &&
-      declaration.initializer
-    ) {
-      return declaration;
-    }
+    return immutableBinding(callee.expression, checker);
   }
   #deferredKey(node: Consumer, receiver: string, at: number) {
     const origin = this.#ledger.declarationOrigin(node, at);
@@ -273,15 +280,23 @@ export class NativeObservations {
       if (containsOperand(callee)) {
         return { direct: true } as const;
       }
-      // A native immutable variable may carry the same result to a later
-      // method call. Do not follow arbitrary assignment/data flow here.
+      // A chain of native const identifier reads can carry this result to a
+      // later method call. Key the obligation to the actual consumer's binding,
+      // not to its spelling or the first link. Stop at an opaque initializer.
       const receiver = this.#immutableReceiver(call, checker);
-      if (
-        receiver?.initializer &&
-        receiver.getSourceFile() === candidate &&
-        containsOperand(receiver.initializer)
-      ) {
-        return { direct: false, receiver: identity(receiver) } as const;
+      if (!receiver) {
+        return;
+      }
+      const seen = new Set<ast.VariableDeclaration>();
+      for (let binding: ast.VariableDeclaration | undefined = receiver; binding?.initializer; ) {
+        if (binding.getSourceFile() !== candidate || seen.has(binding)) {
+          return;
+        }
+        if (containsOperand(binding.initializer)) {
+          return { direct: false, receiver: identity(receiver) } as const;
+        }
+        seen.add(binding);
+        binding = immutableBinding(binding.initializer, checker);
       }
     };
     const visit = (node: ast.Node) => {
