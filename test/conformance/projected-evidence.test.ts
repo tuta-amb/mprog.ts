@@ -25,6 +25,12 @@ const run = (body: string) => ({
 for (const [label, code] of [
   ["member of an annotated record", `${record}\nconsole.log(row({x:value.x}).x);`],
   ["indexed record member", `${record}\nconst key="x"; console.log(row({x:value[key]}).x);`],
+  ["shorthand object binding", `${record}\nconst {x}=value; console.log(row({x}).x);`],
+  [
+    "renamed object binding",
+    `${record}\nconst {x: selected}=value; console.log(row({x:selected}).x);`,
+  ],
+  ["destructured getter", `${box}\nconst {x}=new Box(); console.log(row({x}).x);`],
   [
     "member of a constructed class",
     `${box}\nconst value=new Box();console.log(row({x:value.x}).x);`,
@@ -56,6 +62,27 @@ for (const [label, code] of [
   }} const b=new Box();row({x:b.x});`,
   ],
   ["whole record after a selected read", `${record}\nrow({x:value.x}); row(value);`],
+  ["whole record after a selected binding", `${record}\nconst {x}=value;row({x});row(value);`],
+  [
+    "selected binding initializer",
+    `const value:{x:number;other:number}={
+    // @ts-expect-error selected initializer
+    x:"wrong", other:0
+  }; const {x:selected}=value;row({x:selected});`,
+  ],
+  [
+    "suppressed binding annotation",
+    `const value={x:"wrong"};
+    // @ts-expect-error selected declaration
+    const {x: selected}:{x:number}=value;row({x:selected});`,
+  ],
+  [
+    "suppressed binding default",
+    `const value:{x?:number}={};
+    // @ts-expect-error selected default
+    const fallback:number="wrong";
+    const {x: selected=fallback}=value;row({x:selected});`,
+  ],
   ["whole class after a selected read", `${box}\nconst b=new Box();row({x:b.x});row(b);`],
 ] as const) {
   test(`native evidence: ${label} is still checked before initialization`, (t) => {

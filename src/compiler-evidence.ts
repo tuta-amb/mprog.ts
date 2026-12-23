@@ -162,6 +162,49 @@ export function checkDependencies(
     return true;
   }
 
+  /** A flat, inferred const binding reads the same native property as receiver.x.
+   * Defaults, rest, computed keys, annotations and opaque producers keep the
+   * whole-declaration check; their evidence need not come from one property. */
+  function projectedBinding(element: ast.BindingElement): boolean {
+    const pattern = element.parent;
+    const declaration = pattern.parent;
+    const key = element.propertyName ?? element.name;
+    if (
+      !ast.isObjectBindingPattern(pattern) ||
+      !element.name ||
+      !key ||
+      !ast.isPropertyNameLiteral(key) ||
+      !ast.isVariableDeclaration(declaration) ||
+      declaration.type ||
+      !declaration.initializer ||
+      !ast.isVariableDeclarationList(declaration.parent) ||
+      (declaration.parent.flags & ast.NodeFlags.BlockScoped) !== ast.NodeFlags.Const ||
+      !pattern.elements.every(
+        (part) =>
+          !part.dotDotDotToken &&
+          !part.initializer &&
+          part.name &&
+          ast.isIdentifier(part.name) &&
+          (!part.propertyName || ast.isPropertyNameLiteral(part.propertyName)),
+      )
+    ) {
+      return false;
+    }
+    // Check the exposed member (possibly an annotation on the receiver), as
+    // well as the actual property supplying it. Neither proves the whole object.
+    const receiver = declaration.initializer;
+    const member = checker.getPropertyOfType(checker.getTypeAtLocation(receiver), key.text);
+    if (!member || !projected(receiver, [key.text])) {
+      return false;
+    }
+    check(declaration, true);
+    check(pattern, true);
+    check(element.name, true);
+    check(key, true);
+    binding(member);
+    return true;
+  }
+
   function visit(node: ast.Node): void {
     if (visited.has(node) || ast.isSourceFile(node) || ast.isModuleDeclaration(node)) {
       return;
@@ -228,6 +271,9 @@ export function checkDependencies(
           : checker.getSymbolAtLocation(node),
       );
     } else if (ast.isBindingElement(node)) {
+      if (projectedBinding(node)) {
+        return;
+      }
       visit(node.parent.parent);
     }
     node.forEachChild(visit);
