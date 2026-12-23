@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as ast from "typescript/ast";
 import { API, ModuleKind } from "typescript/sync";
@@ -62,6 +64,30 @@ const examples = [
   [
     "inferred binding",
     'drop(state="active"); const receiver=keep(variants[state]); export const observed=receiver.read(10);',
+  ],
+  [
+    "immutable receiver alias",
+    'drop(state="active"); const receiver=keep(variants[state]); const view=receiver; export const observed=view.read(10);',
+  ],
+  [
+    "copied call through a transitive immutable receiver alias",
+    'drop(state="active"); const receiver=keep(variants[state]); const first=(receiver); const view=(first); export const observed=keep(view.read(10));',
+  ],
+  [
+    "unwritten mutable receiver",
+    'drop(state="active"); const receiver=keep(variants[state]); let view=receiver; export const observed=view.read(10);',
+  ],
+  [
+    "stored receiver reached through an ordinary object",
+    'drop(state="active"); const receiver=keep(variants[state]); const view={model:receiver}; export const observed=view.model.read(10);',
+  ],
+  [
+    "nested identity seals",
+    'drop(state="active"); export const observed=keep(keep(variants[state])).read(10);',
+  ],
+  [
+    "nested identity seals through a stored value",
+    'drop(state="active"); const receiver=keep(variants[state]); export const observed=keep(receiver).read(10);',
   ],
   [
     "later copied consumer",
@@ -129,6 +155,108 @@ test("a later discarded consumer imposes no method-selection obligation", (t) =>
   assert.equal(built.stdout.split(/\r?\n/u).filter((line) => line === "keep").length, 1);
   assert.equal(app.app().stdout.trim(), "safe");
 });
+test("an immutable receiver alias imposes no selection on discarded, shadowed or deliberately different values", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+      drop(state="active");
+      const receiver=keep(variants[state]); const view=receiver;
+      drop(view.read(10));
+      {
+        const receiver=other(variants.active,variants.idle); const view=receiver;
+        console.log(view.read(10));
+      }
+      let changed=receiver; changed=variants.active;
+      const restored=changed; console.log(restored.read(10));
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim().split(/\r?\n/u).join(" "), "11 12");
+});
+test("a paired native selection follows a definite restoration on either branch without assuming a mutable never changed", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+      drop(state="active"); const original=keep(variants[state]);
+      let now=original; if (Math.random()<0.5) {now=variants.active;} else {now=variants.active;}
+      const restored=now; console.log(restored.read(10));
+      let dormant=original; drop(dormant.read(10));
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "12");
+  assert.doesNotMatch(
+    readFileSync(join(app.root, "dist/main.js"), "utf8"),
+    /__mprog_selection_origin/u,
+  );
+});
+test("a possible mutable restoration cannot be certified by the first structurally identical native declaration", (t) => {
+  const activeFirst = prefix.replace(
+    "idle:{read(n:number):number{return n+1}},active:{read(n:number):number{return n+2}}",
+    "active:{read(n:number):number{return n+2}},idle:{read(n:number):number{return n+1}}",
+  );
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts": `${activeFirst}
+      drop(state="active");const receiver=keep(variants[state]);
+      let maybe=receiver;if([].length>0){maybe=variants.active;}
+      const view=maybe; console.log(view.read(10));`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stderr + built.stdout);
+  assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/iu);
+});
+test("a restoration witness that would change another native instantiation is not proof", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts": `${prefix}
+      function keys<T extends object>(_value:T): (keyof T)[] {return [];}
+      keys(variants.active);
+      drop(state="active"); const initial=keep(variants[state]);
+      let view=initial;view=variants.active; console.log(view.read(10));`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout + built.stderr);
+  assert.match(built.stderr, /cannot certify.*selected native method/iu);
+});
+for (const retain of [false, true]) {
+  test(`an authored directive ${retain ? "does not disturb valid" : "cannot authorize missing"} native restoration evidence`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": operations(retain),
+      "main.ts": `${prefix}
+      drop(state="active"); const bin=[variants.active]; const first=keep(variants[state]);
+      // @ts-ignore Ordinary assignment is legal, but a compiler proof must not use this directive.
+      bin[0]=first;
+      let selected=first; selected=bin[0]; console.log(selected.read(10));`,
+    });
+    const built = app.build();
+    assert.equal(built.status, retain ? 0 : 1, built.stdout + built.stderr);
+    if (retain) {
+      assert.equal(app.app().stdout.trim(), "12");
+    } else {
+      assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/iu);
+    }
+  });
+}
+test("an unrelated suppressed assignment does not invalidate a definite native restoration", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts": `${prefix}
+      // @ts-expect-error unrelated to the receiver or its restoration
+      const noise:number="noise";
+      drop(state="active"); const first=keep(variants[state]);
+      let selected=first; selected=variants.active; console.log(selected.read(10));`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  assert.equal(app.app().stdout.trim(), "12");
+});
 test("restoration inside surviving syntax is checked only after the child settles", (t) => {
   const app = buildFixture(t, {
     "ops.tmacro": operations(false),
@@ -169,4 +297,21 @@ for (const [kind, body] of [
       }
     });
   }
+}
+
+for (const retain of [false, true]) {
+  test(`an ordinary importing module ${retain ? "retains" : "cannot change"} a method selected through an exported structural result`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": operations(retain),
+      "model.ts": `${prefix}drop(state="active"); export const receiver=keep(variants[state]);`,
+      "main.ts": 'import {receiver} from "./model.js"; console.log(receiver.read(10));',
+    });
+    const built = app.build();
+    assert.equal(built.status, retain ? 0 : 1, built.stderr + built.stdout);
+    if (retain) {
+      assert.equal(app.app().stdout.trim(), "12");
+    } else {
+      assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/iu);
+    }
+  });
 }

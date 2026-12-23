@@ -582,10 +582,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         );
       }
       evidence?.dependencies.visit(checked.operand);
-      observations.verifyReceiver(proof, source, checked.operand, checkedOverlay);
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
-        { start: proof.operand.end, end, text: proof.suffix },
+        {
+          start: proof.operand.end,
+          end,
+          text: proof.suffix,
+          receiverMethods: observations.selections.receiver(checked.operand),
+        },
       ];
       let operand = checked.operand;
       while (ast.isParenthesizedExpression(operand)) {
@@ -657,6 +661,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       diagnostics(program.getSemanticDiagnostics());
     }
     const verifyAlias = attest(plans, active)?.check;
+    if (p) {
+      observations.selections.rememberProject(() => live.map(({ parsed }) => parsed), checker);
+    }
     // Baselines share one lazy proof-only emit snapshot. Only an originally
     // unanchored public type needs a second emission at the final boundary.
     const withPublication = (run: (read: ReadPublication) => void) => {
@@ -673,7 +680,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     };
     withPublication((read) => {
       for (const plan of plans) {
-        observations.recordReceivers(plan.calls.keys(), checker);
+        observations.selections.recordArguments(plan.calls.keys(), checker);
         observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read);
       }
     });
@@ -798,7 +805,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         // incoming narrowing in the generated operand. Nothing here executes.
         const prefix = "((function(): boolean { return true; })() ? ";
         const original = { start: start + prefix.length, end: node.end + prefix.length };
-        const left = prefix + node.getText() + " : (";
+        const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
         const operandEnd = start + before.length + result.text.length;
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
@@ -815,7 +822,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           operand: { start: start + before.length, end: operandEnd },
           prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
-          suffix: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
+          suffix: `${needsValueBoundary(node) ? "))" : ")"} as (${contract}))`,
         };
         residualBatch = linkResiduals(
           p.file,
@@ -898,6 +905,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     withPublication((read) => {
       for (const { file, parsed } of live) {
         observations.verify(file, parsed, checker, read);
+        observations.selections.verify(file, parsed, checker, program, checkedOverlay);
       }
     });
     const expanded: Record<string, string> = Object.create(null);
