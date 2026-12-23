@@ -13,11 +13,14 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
+       mprog <build|check> -p <config-or-directory>
+       mprog expand <source> -p <config-or-directory>
 
   build   Type-check, expand macros, and emit JavaScript under --out-dir
   check   Check macro definitions, invocations, and expanded code; write nothing
   expand  Print the fully expanded TypeScript entry to stdout; write nothing
 
+  -p, --project <path>    Select one native configured project
   --root <directory>      Source root (default: directory containing entry)
   --out-dir <directory>   Output directory within source root (default: dist)
   --max-rounds <number>   Maximum expansion passes before reporting an error
@@ -36,7 +39,7 @@ function options(argv: string[]) {
   let entry: string | undefined;
   const flags = new Map<string, string>();
   for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
+    const arg = rest[i] === "-p" ? "--project" : rest[i];
     if (!arg.startsWith("-")) {
       if (entry) {
         throw new UsageError("Expected exactly one entry file.");
@@ -44,17 +47,30 @@ function options(argv: string[]) {
       entry = arg;
       continue;
     }
-    if (!["--root", "--out-dir", "--max-rounds"].includes(arg)) {
+    if (!["--root", "--out-dir", "--max-rounds", "--project"].includes(arg)) {
       throw new UsageError("Unknown option: " + arg);
     }
     if (flags.has(arg)) {
       throw new UsageError("Repeated option: " + arg);
     }
     const value = rest[++i];
-    if (!value || value.startsWith("--")) {
+    if (!value || value.startsWith("-")) {
       throw new UsageError("Missing value for " + arg);
     }
     flags.set(arg, value);
+  }
+  const project = flags.get("--project");
+  if (project) {
+    if (flags.has("--root") || flags.has("--out-dir")) {
+      throw new UsageError("Use compilerOptions.rootDir and outDir with --project.");
+    }
+    if (flags.has("--max-rounds")) {
+      throw new UsageError("--max-rounds is not supported for configured projects yet.");
+    }
+    if ((command === "expand") !== Boolean(entry)) {
+      throw new UsageError("With --project, only expand takes a source file, and requires one.");
+    }
+    return { profile: "configured" as const, command: command as Command, project, entry };
   }
   if (!entry?.endsWith(".ts") || entry.endsWith(".d.ts")) {
     throw new UsageError("Specify a .ts entry file.");
@@ -70,6 +86,7 @@ function options(argv: string[]) {
     throw new UsageError("--max-rounds must be an integer between 1 and 1024.");
   }
   return {
+    profile: "closed" as const,
     command: command as Command,
     entry: resolve(entry),
     root: resolve(flags.get("--root") ?? dirname(entry)),
@@ -139,6 +156,11 @@ async function cli(argv: string[]) {
     return;
   }
   const opts = options(argv);
+  if (opts.profile === "configured") {
+    const { runConfigured } = await import("./configured-command.ts");
+    await runConfigured(opts);
+    return;
+  }
   if (!inside(opts.root, opts.entry)) {
     throw new UsageError("Entry must be inside --root.");
   }
