@@ -7,7 +7,9 @@ import {
   MacroContractError,
   type ProjectEffect,
 } from "./contract-bindings.ts";
+import { CALLER_VIEW, editorSites, HOST_VIEW } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
+import type { CheckedCallee, Projection } from "./projection.ts";
 
 export { MacroContractError } from "./contract-bindings.ts";
 
@@ -23,6 +25,8 @@ export interface MacroShim {
   readonly names: readonly { projectedStart: number; shimStart: number; length: number }[];
   readonly typeParams: Readonly<Record<string, readonly string[]>>;
   readonly parameters: Readonly<Record<string, readonly MacroParameter[]>>;
+  /** Native mapper only; never part of executable lowering. */
+  readonly editor?: { readonly callerCompanions: string; readonly sites: readonly CheckedCallee[] };
 }
 
 const exported = (s: ts.Node) =>
@@ -85,6 +89,7 @@ function signature(fn: ts.FunctionDeclaration, bindings: ContractBindings, check
   }
   const params: MacroParameter[] = [];
   const formals: string[] = [];
+  const hostFormals: string[] = [];
   // Register all changed bindings first: TS type queries may refer forwards.
   const payloads = fn.parameters.map((p) => {
     const quoted = bindings.quoted(p.type);
@@ -140,18 +145,40 @@ function signature(fn: ts.FunctionDeclaration, bindings: ContractBindings, check
     const doc = (p.jsDoc ?? [])
       .map((d) => d.getText().replace(/^\/\*\*/, "/** [" + modeNote(parameter) + "] ") + " ")
       .join("");
-    formals.push(doc + (rest ? "..." : "") + p.name.getText() + (optional ? "?" : "") + ": " + t);
+    const head = doc + (rest ? "..." : "") + p.name.getText() + (optional ? "?" : "") + ": ";
+    formals.push(head + t);
+    hostFormals.push(head + (quoted ? `import("mprog.ts/meta").Quote<${t}>` : t));
   }
   bindings.payload(result);
   const typeParams = fn.typeParameters?.map((p) => p.name.text) ?? [];
   const generics = fn.typeParameters?.map((p) => p.getText()).join(", ");
   const nameText = id.getText(); // Native symbols normalize escaped identifiers; mapped text must not.
   const prefix = documentation(fn, params) + "export declare function ";
+  const companion = (name: string, parameters: readonly string[], resultType: string) => {
+    const args = `(${parameters.join(", ")})=>${resultType}`;
+    const generic = generics ? `<${generics}>` : "";
+    // Type queries can also explicitly instantiate a generic function.
+    // A type family with the same native generic header admits exactly the
+    // instantiations of its single generic signature.
+    const specialized = generics
+      ? `/** @internal */ export type ${name}$at${generic}=${args};`
+      : "";
+    return `export declare namespace ${nameText}{/** @internal */ export type ${name}=${generic}${args};${specialized}}
+`;
+  };
   return {
     id,
     params,
     typeParams,
     prefix,
+    // One source of truth for generics, defaults, rest and the two demand
+    // modes. These are types, not an additional runtime or module export.
+    hostView: companion(
+      HOST_VIEW,
+      hostFormals,
+      `import("mprog.ts/meta").Quote<${result.getText()}>`,
+    ),
+    callerView: companion(CALLER_VIEW, formals, result.getText()),
     tail:
       nameText +
       (generics ? "<" + generics + ">" : "") +
@@ -233,6 +260,7 @@ function surface(
   meta?: ts.SourceFile,
   program?: Program,
   syntax?: readonly Diagnostic[],
+  projection?: Projection,
 ): MacroShim {
   checkFileLocal(file, checker);
   const bindings = new ContractBindings(file, checker, meta, program);
@@ -295,11 +323,29 @@ function surface(
     names.push({ projectedStart: id.getStart(), shimStart: shim.length, length: id.getWidth() });
     shim += tail + "\n";
   }
+  if (projection) {
+    shim += declarations.map((d) => d.hostView).join("");
+    return {
+      shim,
+      names,
+      typeParams,
+      parameters,
+      editor: {
+        callerCompanions: declarations.map((d) => d.callerView).join(""),
+        sites: editorSites(
+          file,
+          checker,
+          projection,
+          declarations.map((d) => d.id),
+        ),
+      },
+    };
+  }
   return { shim, names, typeParams, parameters };
 }
 
 /** The content mapper never reads other files, loads imports, or evaluates the macro. */
-export function makeShim(projectedDefinitions: string): MacroShim {
+export function makeShim(projectedDefinitions: string, projection?: Projection): MacroShim {
   const path = "/__mprog_canonical.ts";
   using api = new API();
   using snapshot = api.createSnapshot({
@@ -318,6 +364,7 @@ export function makeShim(projectedDefinitions: string): MacroShim {
     undefined,
     program,
     program.getSyntacticDiagnostics(path),
+    projection,
   );
 }
 

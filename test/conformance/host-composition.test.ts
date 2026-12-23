@@ -126,14 +126,6 @@ test("erasing the callback signature cannot substitute the enclosing type or run
     "console.log(outer<boolean>());",
   );
   const built = app.build();
-  if (built.status === 0) {
-    // A compiler that carries a certified specialization with the value need
-    // not reject this case; it still must observe string, never outer boolean.
-    const run = app.app();
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout.trim(), "string");
-    return;
-  }
   assert.equal(built.status, 1);
   assert.match(
     built.stderr,
@@ -302,3 +294,102 @@ test("an ordinary generic class cannot lend its erased type parameter to a build
   assert.match(r.stderr, /ops\.tmacro:\d+:\d+: MP_INTRINSIC.*generic substitution/u);
   assert.doesNotMatch(r.stdout, /visited-child/u);
 });
+
+test("authored catches see the original reason through direct and aliased calls", (t) => {
+  const app = project(
+    t,
+    `const sentinel = Object.freeze(new RangeError("original"));
+    const token = {toString(){ throw new Error("coerced in transit"); }};
+    export function fail(reason: unknown): Quote<number> { throw reason; }
+    export function outer(): Quote<string> {
+      const alias: typeof fail = fail, seen: boolean[] = [];
+      try { fail(sentinel); } catch (e) { seen.push(e === sentinel, e instanceof RangeError); }
+      try { alias(sentinel); } catch (e) { seen.push(e === sentinel, e instanceof RangeError); }
+      try { fail(token); } catch (e) { seen.push(e === token); }
+      try { fail(undefined); } catch (e) { seen.push(e === undefined); }
+      return quote { ~{seen.join(",")} };
+    }`,
+    "console.log(outer());",
+  );
+  assert.equal(output(app), "true,true,true,true,true,true");
+});
+
+test("an escaping child failure is located at the authored call", (t) => {
+  const app = project(
+    t,
+    `export function fail(): Quote<number> { throw new RangeError("outside"); }
+export function outer(): Quote<number> {
+  return fail();
+}`,
+    "console.log(outer());",
+  );
+  const built = app.build();
+  assert.equal(built.status, 1);
+  assert.match(built.stderr, /ops\.tmacro:4:10: outside/u);
+});
+
+for (const separate of [false, true]) {
+  test(`${separate ? "imported" : "local"} specializations retain native function metadata and identity`, (t) => {
+    const child = `export function inner<T>(n: number, k: number=1): Quote<string> {
+      return quote { ~{getTypeArg<T>().kind + (n+k)} };
+    }`;
+    const source = separate
+      ? 'import {inner as target} from "./inner.tmacro" with {type:"macro"};'
+      : `${child}const target = inner;`;
+    const app = project(
+      t,
+      `${source}
+      const f = target<number>;
+      export function outer<T>(): Quote<string> {
+        const g = target<T>;
+        const size = new Set<unknown>([target, f, g, target<string>, target<number>]).size;
+        const info = [f.name, f.length, size].join("/");
+        return quote { ~{info} + ":" + ~{f(1)} + ":" + ~{g(2)} };
+      }`,
+      "console.log(outer<boolean>());",
+      separate ? { "inner.tmacro": meta + child } : {},
+    );
+    assert.equal(output(app), "inner/1/1:number2:boolean3");
+  });
+}
+
+test("a certified alias still reads its lexical binding before evaluating arguments", (t) => {
+  const app = project(
+    t,
+    `export function inner<T>(n:number): Quote<string> {
+      return quote { ~{getTypeArg<T>().kind + n} };
+    }
+    export function outer(): Quote<string> {
+      let calls = 0, tdz = false;
+      function call() { return f(++calls); }
+      try { call(); } catch(e) { tdz = e instanceof ReferenceError; }
+      const f = inner<string>;
+      return quote { ~{tdz} + ":" + ~{call()} };
+    }`,
+    "console.log(outer());",
+  );
+  assert.equal(output(app), "true:string1");
+});
+
+for (const action of [
+  "let f = inner<number>; return f();",
+  "const f: () => Quote<number> = inner<number>; return f();",
+  "const f: typeof inner<string> = inner<number>; return f();",
+  "return use(inner<number>);",
+]) {
+  test(`uncertified specialization stops before default effects in ${action}`, (t) => {
+    const app = project(
+      t,
+      `function use(f:()=>Quote<number>) { return f(); }
+      export function inner<T>(x:number=(console.log("unexpected-default-effect"),1)): Quote<number> {
+        console.log("unexpected-body-effect"); return quote { ~{x} };
+      }
+      export function outer(): Quote<number> { ${action} }`,
+      "console.log(outer());",
+    );
+    const built = app.build();
+    assert.equal(built.status, 1);
+    assert.match(built.stderr, /ops\.tmacro:\d+:\d+: Generic macro 'inner'/u);
+    assert.doesNotMatch(built.stdout, /unexpected-(?:default|body)-effect/u);
+  });
+}

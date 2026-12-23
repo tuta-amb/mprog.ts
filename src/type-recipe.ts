@@ -48,6 +48,17 @@ export function scalarSpelling(c: Checker, t: Type): string | undefined {
   if (t.id === c.getBooleanType().id) {
     return "boolean";
   }
+  // TS preserves overflowing literals as signed infinities. JSON would
+  // collapse both to null, including when checking the rebound candidate.
+  if (t.isNumberLiteralType()) {
+    if (t.value === Infinity) {
+      return "1e309";
+    }
+    if (t.value === -Infinity) {
+      return "-1e309";
+    }
+    return Number.isFinite(t.value) ? String(t.value) : undefined;
+  }
   if (t.isLiteralType()) {
     return typeof t.value === "bigint" ? `${t.value}n` : JSON.stringify(t.value);
   }

@@ -41,7 +41,7 @@ export function verifyBoundaries(
   files: readonly BoundaryFile[],
   open: (overlays: ReadonlyMap<string, string>) => Snapshot,
   report: (errors: readonly Diagnostic[]) => void,
-): ((declaration: ast.VariableDeclaration) => void) | undefined {
+) {
   const overlays = new Map<string, string>();
   const boundaries = new Map<string, BoundaryFile["contains"]>();
   for (const file of files) {
@@ -60,13 +60,30 @@ export function verifyBoundaries(
   if (!errors.length) {
     return;
   }
-  // A data argument can import evidence from a const outside the call. Reuse
-  // these native diagnostics when the constant reader actually visits that
-  // declarator. Sibling declarations and suspended branches are not evidence.
-  return (declaration) => {
-    const file = declaration.getSourceFile().fileName;
-    const start = declaration.getStart();
-    report(errors.filter((d) => d.fileName === file && start <= d.pos && d.pos < declaration.end));
+  // Reuse the same diagnostics for syntax dependencies at preflight and
+  // individual strict-data declarators only when the constant reader visits them.
+  const byFile = new Map<string, Diagnostic[]>();
+  for (const diagnostic of errors) {
+    if (diagnostic.fileName) {
+      const list = byFile.get(diagnostic.fileName) ?? [];
+      list.push(diagnostic);
+      byFile.set(diagnostic.fileName, list);
+    }
+  }
+  function within(node: ast.Node, position: number) {
+    return node.getStart() <= position && position < node.end;
+  }
+  return (node: ast.Node, shallow = false) => {
+    const issues = byFile.get(node.getSourceFile().fileName);
+    if (issues) {
+      report(
+        issues.filter(
+          (d) =>
+            within(node, d.pos) &&
+            (!shallow || !node.forEachChild((child) => within(child, d.pos) || undefined)),
+        ),
+      );
+    }
   };
 }
 

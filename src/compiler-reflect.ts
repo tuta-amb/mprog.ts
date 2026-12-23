@@ -73,22 +73,39 @@ export function reflect(
   spelling?: string,
   application?: ReflectionSite,
 ): ReflectedType {
-  const cache = new Map<number, ReflectedType>();
-  function view(t: Type, recipe: () => TypeRecipe | undefined, syntax?: string): ReflectedType {
-    const seen = cache.get(t.id);
-    if (seen) {
-      return seen;
+  interface Facts {
+    name?: string;
+    kind?: ReflectedKind;
+    symbols?: readonly NativeSymbol[];
+  }
+  interface Access {
+    readonly id: number;
+    readonly view: ReflectedType;
+    readonly parent?: Access;
+  }
+  const facts = new Map<number, Facts>();
+  function view(
+    t: Type,
+    parent: Access | undefined,
+    recipe: () => TypeRecipe | undefined,
+  ): ReflectedType {
+    // Descriptors and member arrays memoize each access. Only a back edge
+    // on this path can reuse a witness. Siblings with the same native ID
+    // share inspection data, never a recipe or a remap proof.
+    for (let step = parent; step; step = step.parent) {
+      if (step.id === t.id) {
+        return step.view;
+      }
     }
-    let name: string | undefined;
-    let kind: ReflectedKind | undefined;
+    const data: Facts = facts.get(t.id) ?? {};
+    facts.set(t.id, data);
     let finite: boolean | undefined;
-    let symbols: readonly NativeSymbol[] | undefined;
     let fields: readonly ReflectedField[] | undefined;
     let members: readonly ReflectedType[] | undefined;
 
     function properties() {
-      symbols ??= c.getPropertiesOfType(t);
-      return symbols;
+      data.symbols ??= c.getPropertiesOfType(t);
+      return data.symbols;
     }
     function descriptor(p: NativeSymbol): ReflectedField {
       let key: string | null | undefined = null;
@@ -104,13 +121,13 @@ export function reflect(
           // This exact symbol carries native substitutions and symbol keys.
           if (!child) {
             const type = c.getTypeOfSymbol(p);
-            child = view(type, () => {
+            child = view(type, access, () => {
               const name = this.name;
-              const parent =
+              const projection =
                 name === undefined
                   ? undefined
                   : projectionRecipe(recipe(), name, JSON.stringify(name));
-              return parent ?? namedRecipe(c, type, site, application, recipe, p, "field");
+              return projection ?? namedRecipe(c, type, site, application, recipe, p, "field");
             });
           }
           return child;
@@ -124,15 +141,15 @@ export function reflect(
     const r: ReflectedType = Object.freeze({
       reify: recipe,
       get name() {
-        name ??= c.typeToString(t, site, TypeFormatFlags.NoTruncation);
-        return name;
+        data.name ??= c.typeToString(t, site, TypeFormatFlags.NoTruncation);
+        return data.name;
       },
       get syntax() {
-        return syntax ?? this.name;
+        return parent ? this.name : (spelling ?? this.name);
       },
       get kind() {
-        kind ??= classify(c, t);
-        return kind;
+        data.kind ??= classify(c, t);
+        return data.kind;
       },
       get value() {
         return t.isLiteralType() ? t.value : undefined;
@@ -170,7 +187,7 @@ export function reflect(
           }
           members = Object.freeze(
             parts.map((v, i) =>
-              view(v, () => {
+              view(v, access, () => {
                 if (isTypeReference(t) && (c.isTupleType(t) || c.isArrayType(t))) {
                   return (
                     projectionRecipe(recipe(), i, c.isTupleType(t) ? String(i) : "number") ??
@@ -193,15 +210,12 @@ export function reflect(
         return members;
       },
     });
-    cache.set(t.id, r);
+    const access: Access = { id: t.id, view: r, parent };
     return r;
   }
-  return view(
-    root,
-    () =>
-      application && ast.isCallExpression(site)
-        ? applicationRecipe(c, root, site, application)
-        : closedRecipe(c, root),
-    spelling,
+  return view(root, undefined, () =>
+    application && ast.isCallExpression(site)
+      ? applicationRecipe(c, root, site, application)
+      : closedRecipe(c, root),
   );
 }

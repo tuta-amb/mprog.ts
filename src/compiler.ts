@@ -23,6 +23,7 @@ import {
 } from "./compiler-callable.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
+import { checkDependencies } from "./compiler-evidence.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import { NativeObservations } from "./compiler-observations.ts";
 import {
@@ -484,23 +485,52 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       },
     ) {
       const rootsByFile = new Map(plans.map((p) => [p.file, p.roots]));
-      const files = live.flatMap(({ file, parsed }) => {
+      // An imported declaration can supply the only suppressed diagnostic,
+      // even when its own file contains no marked import or generated text.
+      const files = live.map(({ file, parsed }) => {
         const roots = rootsByFile.get(file) ?? [];
-        if (only ? file !== only.file : !revised.has(file) && roots.length === 0) {
-          return [];
-        }
-        return [
-          {
-            source: parsed,
-            contains: (position: number) =>
-              only
-                ? only.ranges.some((r) => r.start <= position && position < r.end)
-                : ledger.depth(file, position) > 0 ||
-                  roots.some(({ node }) => node.getStart() <= position && position < node.end),
-          },
-        ];
+        return {
+          source: parsed,
+          contains: (position: number) =>
+            only
+              ? file === only.file &&
+                only.ranges.some((r) => r.start <= position && position < r.end)
+              : (revised.has(file) && ledger.depth(file, position) > 0) ||
+                roots.some(({ node }) => node.getStart() <= position && position < node.end),
+        };
       });
-      return verifyBoundaries(files, checkedOverlay, diagnostics);
+      const check = verifyBoundaries(files, checkedOverlay, diagnostics);
+      if (!check) {
+        return;
+      }
+      const applications = new Set(plans.flatMap((plan) => [...plan.calls.keys()]));
+      const dependencies = checkDependencies(
+        checker,
+        files.map((f) => f.source),
+        check,
+        applications,
+        at,
+      );
+      for (const plan of plans) {
+        for (const { query } of plan.typeQueries) {
+          dependencies.visit(query);
+        }
+        for (const { node, imp } of plan.calls.values()) {
+          const parameters = modules.get(imp.module)?.parameters[imp.name];
+          node.typeArguments?.forEach(dependencies.visit);
+          const signature = checker.getResolvedSignature(node);
+          for (const type of checker.getTypeArgumentsForResolvedSignature(signature)) {
+            dependencies.nativeType(type, node);
+          }
+          for (const [i, arg] of node.arguments.entries()) {
+            if (parameters?.[i]?.mode === "syntax") {
+              dependencies.visit(arg);
+              dependencies.nativeType(checker.getTypeAtLocation(arg), arg);
+            }
+          }
+        }
+      }
+      return { check, dependencies };
     }
     const proof = pending.at(-1);
     const plans = live
@@ -517,7 +547,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           .getSemanticDiagnostics(abs(proof.file))
           .filter((d) => start <= d.pos && d.pos < end),
       );
-      attest([], { file: proof.file, ranges: [{ start, end }] });
+      const evidence = attest([], { file: proof.file, ranges: [{ start, end }] });
       const checked = source && checkedResultOperand(source, proof.boundary, checker);
       if (!checked) {
         const location = ledger.origin(proof.file, start);
@@ -525,6 +555,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
         );
       }
+      evidence?.dependencies.visit(checked.operand);
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
         { start: proof.operand.end, end, text: proof.suffix },
@@ -598,7 +629,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     } else {
       diagnostics(program.getSemanticDiagnostics());
     }
-    const verifyAlias = attest(plans, active);
+    const verifyAlias = attest(plans, active)?.check;
     for (const plan of plans) {
       observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
     }
