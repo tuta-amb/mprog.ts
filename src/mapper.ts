@@ -2,6 +2,7 @@
  * TypeScript 7.1 content mapper. This process sees *text*, never a capability
  * to invoke a macro. In particular do not use the executable module loader here.
  */
+import { SpanMapFeature, SpanMapKind } from "typescript/ast";
 import {
   createMessageConnection,
   ErrorCodes,
@@ -17,7 +18,7 @@ type SourceSegment = [
   virtualLength: number,
   sourceStart: number,
   sourceLength: number,
-  kind: 0,
+  kind: SpanMapKind,
   features?: number,
 ];
 interface VirtualFile {
@@ -87,15 +88,36 @@ function isolateEffects(
  */
 export function transformMacro(source: string): Transform {
   const projected = projectMacro(source);
-  const implementation = (projection = projected, companions = ""): VirtualFile => ({
-    extension: ".ts",
-    text: projection.text + companions,
-    // Every listed span is copied text, not a guess at a source location.
-    // Omit synthetic glue entirely so the host cannot edit it.
-    mappings: projection.spans
+  const implementation = (projection = projected, companions = ""): VirtualFile => {
+    const hovered = new Set(projection.hoverAliases.map((alias) => alias.generatedCopy));
+    const mappings: SourceSegment[] = projection.spans
       .filter((s) => s.length > 0)
-      .map((s) => [s.generatedStart, s.length, s.sourceStart, s.length, 0]),
-  });
+      .map((s): SourceSegment => {
+        const segment: SourceSegment = [
+          s.generatedStart,
+          s.length,
+          s.sourceStart,
+          s.length,
+          SpanMapKind.Verbatim,
+        ];
+        if (hovered.has(s.generatedStart)) {
+          segment.push(SpanMapFeature.All & ~SpanMapFeature.Hover);
+        }
+        return segment;
+      });
+    for (const alias of projection.hoverAliases) {
+      mappings.push([
+        alias.generatedStart,
+        alias.generatedLength,
+        alias.sourceStart,
+        alias.sourceLength,
+        SpanMapKind.Alias,
+        SpanMapFeature.Hover,
+      ]);
+    }
+    mappings.sort((a, b) => a[0] - b[0]);
+    return { extension: ".ts", text: projection.text + companions, mappings };
+  };
   const diagnostics = projected.diagnostics.map((d) => ({
     code: 1001,
     messageText: d.message,

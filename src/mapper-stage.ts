@@ -7,6 +7,14 @@ import type { CheckedCallee, Projection } from "./projection.ts";
 
 export const HOST_VIEW = "$mprog$host";
 export const CALLER_VIEW = "$mprog$caller";
+export function isEditorCompanion(name: string): boolean {
+  return (
+    name === HOST_VIEW ||
+    name === CALLER_VIEW ||
+    name === `${HOST_VIEW}$at` ||
+    name === `${CALLER_VIEW}$at`
+  );
+}
 
 export function editorSites(
   file: ast.SourceFile,
@@ -89,11 +97,13 @@ export function editorSites(
         const name = authored(n.exprName);
         const member = name && view(n.exprName, name.stage);
         if (range && name && member) {
+          const hoverMember = member + (n.typeArguments?.length ? "$at" : "");
           sites.push({
             ...range,
             kind: "typeQuery",
             nameStart: name.start,
-            view: `.${member}${n.typeArguments?.length ? "$at" : ""}`,
+            view: `.${hoverMember}`,
+            hoverMember,
           });
         }
       }
@@ -119,6 +129,7 @@ export function editorSites(
         sites.push({
           ...range,
           view: `${n.getText()}.${member}`,
+          hoverMember: member,
           kind: shorthand ? "shorthand" : "expression",
         });
       }
