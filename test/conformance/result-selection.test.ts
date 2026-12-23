@@ -225,6 +225,38 @@ test("a restoration witness that would change another native instantiation is no
   assert.equal(built.status, 1, built.stdout + built.stderr);
   assert.match(built.stderr, /cannot certify.*selected native method/iu);
 });
+for (const retain of [false, true]) {
+  test(`an authored directive ${retain ? "does not disturb valid" : "cannot authorize missing"} native restoration evidence`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": operations(retain),
+      "main.ts": `${prefix}
+      drop(state="active"); const bin=[variants.active]; const first=keep(variants[state]);
+      // @ts-ignore Ordinary assignment is legal, but a compiler proof must not use this directive.
+      bin[0]=first;
+      let selected=first; selected=bin[0]; console.log(selected.read(10));`,
+    });
+    const built = app.build();
+    assert.equal(built.status, retain ? 0 : 1, built.stdout + built.stderr);
+    if (retain) {
+      assert.equal(app.app().stdout.trim(), "12");
+    } else {
+      assert.match(built.stderr, /main\.ts:\d+:\d+:.*selected native method/iu);
+    }
+  });
+}
+test("an unrelated suppressed assignment does not invalidate a definite native restoration", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts": `${prefix}
+      // @ts-expect-error unrelated to the receiver or its restoration
+      const noise:number="noise";
+      drop(state="active"); const first=keep(variants[state]);
+      let selected=first; selected=variants.active; console.log(selected.read(10));`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  assert.equal(app.app().stdout.trim(), "12");
+});
 test("restoration inside surviving syntax is checked only after the child settles", (t) => {
   const app = buildFixture(t, {
     "ops.tmacro": operations(false),

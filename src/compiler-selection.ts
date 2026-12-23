@@ -1,7 +1,15 @@
 import * as ast from "typescript/ast";
-import { type Checker, SignatureKind, type Snapshot, SymbolFlags } from "typescript/sync";
+import {
+  type Checker,
+  type Diagnostic,
+  type Program,
+  SignatureKind,
+  type Snapshot,
+  SymbolFlags,
+} from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { inspectCapture, typeFacts } from "./capture-evidence.ts";
+import { unsuppressedText } from "./compiler-proof.ts";
 import { firstProject } from "./native-project.ts";
 
 export type Consumer = ast.CallExpression | ast.NewExpression | ast.TaggedTemplateExpression;
@@ -145,6 +153,35 @@ function blankSeal(views: Map<string, string>, cast: ast.AsExpression) {
 type Native = ReturnType<typeof firstProject>;
 type Open = (views: ReadonlyMap<string, string>) => Snapshot;
 
+/** A proof must not manufacture or hide a native error. Existing ordinary
+ * suppressions outside the proof are allowed: compare diagnostics and their
+ * related declarations at the same real offsets instead of demanding zero
+ * errors from the whole unsuppressed application. */
+function sameDiagnostics(
+  before: readonly Diagnostic[],
+  after: readonly Diagnostic[],
+  offset: (file: string, n: number) => number,
+) {
+  if (before.length !== after.length) {
+    return false;
+  }
+  const key = (d: Diagnostic, moved: boolean): string =>
+    JSON.stringify([
+      d.fileName,
+      d.fileName && moved ? offset(d.fileName, d.pos) : d.pos,
+      d.fileName && moved ? offset(d.fileName, d.end) : d.end,
+      d.source,
+      d.category,
+      d.code,
+      d.text,
+      d.messageChain?.map((x) => key(x, moved)),
+      d.relatedInformation?.map((x) => key(x, moved)),
+    ]);
+  const first = before.map((d) => key(d, true)).sort();
+  const second = after.map((d) => key(d, false)).sort();
+  return first.every((value, index) => value === second[index]);
+}
+
 /** Mutable flow may silently collapse two structurally identical object types
  * to the first declaration. A *fresh check-only unique symbol* on the expected
  * owner must be a definite native property at the actual read. Neither JS nor
@@ -180,11 +217,17 @@ function definiteOwner(
   const next = `${file.text.slice(0, start) + field + file.text.slice(start)}\ndeclare const ${key}: unique symbol;\n`;
   using tagged = open(new Map(views).set(file.fileName, next));
   const proof = firstProject(tagged);
-  if (proof.program.getSemanticDiagnostics().length) {
-    return false;
-  }
   const offset = (path: string, n: number) =>
     n + (path === file.fileName && n >= start ? field.length : 0);
+  if (
+    !sameDiagnostics(
+      base.program.getSemanticDiagnostics(),
+      proof.program.getSemanticDiagnostics(),
+      offset,
+    )
+  ) {
+    return false;
+  }
   const sf = proof.program.getSourceFile(call.getSourceFile().fileName);
   const checked = sf && containingCall(sf, call, (n) => offset(sf.fileName, n));
   if (!checked) {
@@ -386,6 +429,7 @@ export class NativeSelections {
     file: string,
     source: ast.SourceFile,
     checker: Checker,
+    program: Program,
     open: (views: ReadonlyMap<string, string>) => Snapshot,
   ) {
     if (!this.#calls.size) {
@@ -409,8 +453,21 @@ export class NativeSelections {
       node.forEachChild(visit);
     };
     visit(source);
+    if (!groups.size) {
+      return;
+    }
+    const clean = new Map<string, string>();
+    for (const name of this.#sources ?? []) {
+      const sf = program.getSourceFile(name);
+      const text = sf && unsuppressedText(sf);
+      if (text !== undefined) {
+        clean.set(name, text);
+      }
+    }
+    using unmasked = clean.size ? open(clean) : undefined;
+    const originalErrors = unmasked ? firstProject(unmasked).program.getSemanticDiagnostics() : [];
     for (const [cast, group] of groups) {
-      const views = new Map<string, string>();
+      const views = new Map(clean);
       blankSeal(views, cast);
       using baseline = open(views);
       for (const { call, expected } of group) {
@@ -483,7 +540,9 @@ export class NativeSelections {
             !proof.checker.isUnknownSignature(sig) &&
             this.#original(d, d.getSourceFile() === sf ? backward(d.getStart()) : d.getStart()) ===
               expected &&
-            !proof.program.getSemanticDiagnostics().length &&
+            sameDiagnostics(originalErrors, proof.program.getSemanticDiagnostics(), (f, n) =>
+              f === source.fileName ? forward(n) : n,
+            ) &&
             at &&
             this.#sources &&
             definiteOwner(proof, at, d, flowViews, open, this.#sources)

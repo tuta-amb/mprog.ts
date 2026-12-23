@@ -906,7 +906,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     for (const { file, parsed } of live) {
       observations.verify(file, parsed, checker);
-      observations.selections.verify(file, parsed, checker, checkedOverlay);
+      observations.selections.verify(file, parsed, checker, program, checkedOverlay);
     }
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
