@@ -20,6 +20,7 @@ export function verifyImportConditions(
   expectedUrl: string,
   customConditions: readonly string[],
   at: string,
+  verifyOwner?: (conditions: readonly string[]) => void,
 ): string | null | undefined {
   function fail(reason: string): never {
     throw new Error(`${at}: native ESM import: ${reason}`);
@@ -72,6 +73,7 @@ export function verifyImportConditions(
   if (url !== expectedUrl) {
     return fail("Node selected a different executable identity");
   }
+  verifyOwner?.(observed.conditions);
   return observed.format;
 }
 
@@ -85,11 +87,19 @@ export function verifyConditionalResolution(
   declaration: string,
   customConditions: readonly string[],
   at: string,
+  verifyOwner?: (conditions: readonly string[]) => void,
 ): string {
   function fail(reason: string): never {
     throw new Error(`${at}: ordinary conditional package: ${reason}`);
   }
-  const format = verifyImportConditions(specifier, importer, expectedUrl, customConditions, at);
+  const format = verifyImportConditions(
+    specifier,
+    importer,
+    expectedUrl,
+    customConditions,
+    at,
+    verifyOwner,
+  );
   const parsed = new URL(expectedUrl);
   if (
     parsed.protocol !== "file:" ||

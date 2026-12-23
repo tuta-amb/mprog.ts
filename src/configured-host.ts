@@ -363,7 +363,7 @@ export function createConfiguredMacroRegistry(
       return { failure: error instanceof Error ? error.message : String(error) };
     }
   }
-  const loader = new ConfiguredHostLoader(session.api, p);
+  const loader = new ConfiguredHostLoader(session);
   const registry = createMacroRegistry(definitions, (key) => {
     const root = units.get(key);
     if (!root || !meta) {

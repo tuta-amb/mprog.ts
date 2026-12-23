@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { type API, type EmitOutput, ModuleKind, type Project, SymbolFlags } from "typescript/sync";
 import { verifyConditionalResolution, verifyImportConditions } from "./configured-conditions.ts";
-import { isMacroSource, sameFile } from "./configured-native.ts";
+import { type ConfiguredSession, isMacroSource, sameFile } from "./configured-native.ts";
 
 export interface RuntimeReference {
   readonly at: string;
@@ -277,7 +277,11 @@ function directExport(api: API, path: string, text: string, name: string, at: st
  * a missing/incompatible actual executable before unrelated builders can run.
  * The final emitted importer and its post-publication scope are proved again.
  * Never initialize the package in either check. */
-export function admitConditionalImports(api: API, p: Project, edges: readonly RuntimeEdge[]): void {
+export function admitConditionalImports(
+  session: ConfiguredSession,
+  edges: readonly RuntimeEdge[],
+): void {
+  const { api, base: p } = session;
   const checked = new Map<string, string>();
   for (const { ref } of edges) {
     const url = resolveESM(ref.specifier, ref.origin, ref.at);
@@ -288,6 +292,7 @@ export function admitConditionalImports(api: API, p: Project, edges: readonly Ru
       ref.target,
       p.parsedCommandLine.options.customConditions ?? [],
       ref.at,
+      (actual) => session.verifyImportProfile(ref.specifier, ref.origin, actual, ref.at),
     );
     const path = fileURLToPath(url);
     let text = checked.get(path);
@@ -304,6 +309,8 @@ export function admitConditionalImports(api: API, p: Project, edges: readonly Ru
  * not just packages with mapped type signatures. Ordinary @types packages
  * need not share a physical directory with the executable they describe. */
 function packageProfile(
+  session: ConfiguredSession,
+  typedOrigin: string,
   specifier: string,
   importer: string,
   url: string,
@@ -311,20 +318,31 @@ function packageProfile(
   at: string,
   declaration?: string,
 ) {
+  const verify = (actual: readonly string[]) =>
+    session.verifyImportProfile(specifier, typedOrigin, actual, at);
   if (declaration !== undefined) {
-    return verifyConditionalResolution(specifier, importer, url, declaration, conditions, at);
+    return verifyConditionalResolution(
+      specifier,
+      importer,
+      url,
+      declaration,
+      conditions,
+      at,
+      verify,
+    );
   }
-  verifyImportConditions(specifier, importer, url, conditions, at);
+  verifyImportConditions(specifier, importer, url, conditions, at, verify);
   return findPackageJSON(specifier, pathToFileURL(importer));
 }
 
 export function verifyRuntimeImports(
-  api: API,
+  session: ConfiguredSession,
   p: Project,
   emit: EmitOutput,
   edges: readonly RuntimeEdge[],
   removedPaths: readonly string[],
 ): RuntimeProof[] {
+  const api = session.api;
   const outputs = new Map([...emit.outputFiles].map(([name, file]) => [resolve(name), file.text]));
   const removed = new Set(removedPaths.map((name) => resolve(name)));
   const checkedSyntax = new Map<string, string>();
@@ -454,6 +472,8 @@ export function verifyRuntimeImports(
       }
       for (const parent of [importer, ref.origin]) {
         const metadata = packageProfile(
+          session,
+          ref.origin,
           specifier,
           parent,
           url,
@@ -500,7 +520,7 @@ export function verifyRuntimeImports(
 
 /** Run in a fresh, nonexecuting Node proof process at publication cutoff.
  * A stale resolver cache cannot renew a proof after a package export edit. */
-export function verifyRuntimeProof(proof: RuntimeProof): void {
+export function verifyRuntimeProof(proof: RuntimeProof, session: ConfiguredSession): void {
   for (const before of proof.observations) {
     if (revision(before.path) !== before.revision) {
       fail(proof.at, `runtime metadata or executable changed at ${before.path}; retry the build`);
@@ -518,6 +538,8 @@ export function verifyRuntimeProof(proof: RuntimeProof): void {
       [proof.specifier, proof.importer],
     ]) {
       packageProfile(
+        session,
+        proof.origin,
         specifier,
         importer,
         proof.url,

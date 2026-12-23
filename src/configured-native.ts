@@ -10,6 +10,7 @@ import {
   type Snapshot,
   sortAndDeduplicateDiagnostics,
 } from "typescript/sync";
+import { nativeConditionOwners } from "./configured-condition-owner.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { projectInputMask } from "./project-input-mask.ts";
 
@@ -153,6 +154,20 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
   const base = select(snapshot);
   const roots = base.program.getRootFileNames();
   const ordinaryRoots = roots.filter((n) => !isMacroSource(requireSourceFile(base.program, n)));
+  function originalConfig(): Record<string, unknown> {
+    const cfg = base.program.getConfigSourceFile(config);
+    if (!cfg) {
+      throw new Error(`No native config source: ${config}`);
+    }
+    const decoded = api.parseConfigFileTextToJson(config, cfg.text);
+    if (decoded.error) {
+      reportDiagnostics([decoded.error], api);
+    }
+    if (!decoded.config || typeof decoded.config !== "object") {
+      throw new Error(`TypeScript did not return a config object: ${config}`);
+    }
+    return decoded.config as Record<string, unknown>;
+  }
   let applicationConfig: string | undefined;
   function open(
     overlays: readonly (readonly [string, string])[],
@@ -175,19 +190,8 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
     }
     if (view === "application" && ordinaryRoots.length !== roots.length) {
       if (!applicationConfig) {
-        const cfg = base.program.getConfigSourceFile(config);
-        if (!cfg) {
-          throw new Error(`No native config source: ${config}`);
-        }
-        const decoded = api.parseConfigFileTextToJson(config, cfg.text);
-        if (decoded.error) {
-          reportDiagnostics([decoded.error], api);
-        }
-        if (!decoded.config || typeof decoded.config !== "object") {
-          throw new Error(`TypeScript did not return a config object: ${config}`);
-        }
         applicationConfig = JSON.stringify({
-          ...decoded.config,
+          ...originalConfig(),
           files: ordinaryRoots,
           include: [],
         });
@@ -197,11 +201,32 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
     return snapshot.update({ ensurePrograms: true, fileSystem: createFileSystemLayer(rows) });
   }
   const owned = lifetime.move();
+  const verifyImportProfile = nativeConditionOwners(base, (customConditions) => {
+    const parsed = originalConfig();
+    const compilerOptions = parsed.compilerOptions;
+    const text = JSON.stringify({
+      ...parsed,
+      compilerOptions: {
+        ...(compilerOptions && typeof compilerOptions === "object" ? compilerOptions : {}),
+        customConditions,
+      },
+    });
+    const revision = owned.use(
+      snapshot.update({
+        ensurePrograms: true,
+        fileSystem: createFileSystemLayer([[config, text]]),
+      }),
+    );
+    const profile = select(revision);
+    reportDiagnostics(profile.parsedCommandLine.errors, profile.program);
+    return profile;
+  });
   return {
     api,
     config,
     base,
     ordinaryRoots,
+    verifyImportProfile,
     open,
     select,
     [Symbol.dispose]: () => owned.dispose(),

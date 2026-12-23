@@ -17,7 +17,7 @@ import * as ts from "typescript/ast";
 import { type API, ModuleKind, type Project } from "typescript/sync";
 import { verifyImportConditions } from "./configured-conditions.ts";
 import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
-import { isMarked, sameFile } from "./configured-native.ts";
+import { type ConfiguredSession, isMarked, sameFile } from "./configured-native.ts";
 
 export interface HostObservation {
   readonly path: string;
@@ -79,7 +79,7 @@ function nodeResolve(specifier: string, importer: string, at: string): string {
 }
 export function verifyHostObservations(
   evidence: HostExecutableEvidence,
-  customConditions: readonly string[],
+  session: ConfiguredSession,
 ): void {
   for (const entry of evidence.files) {
     if (revision(entry.path) !== entry.revision) {
@@ -95,8 +95,16 @@ export function verifyHostObservations(
         entry.specifier,
         entry.importer,
         entry.url,
-        customConditions,
+        session.base.parsedCommandLine.options.customConditions ?? [],
         entry.importer,
+        (actual) =>
+          session.verifyImportProfile(
+            entry.specifier,
+            entry.importer,
+            actual,
+            entry.importer,
+            false,
+          ),
       );
     }
   }
@@ -199,13 +207,15 @@ export class ConfiguredHostLoader implements Disposable {
   readonly #files = new Map<string, string | null>();
   readonly #resolutions = new Map<string, HostResolution>();
   readonly #modules = new Map<string, PlannedModule>();
+  readonly #session: ConfiguredSession;
   readonly #api: API;
   readonly #project: Project;
   #hooks: ModuleHooks | undefined;
   #bytes = 0;
-  constructor(api: API, project: Project) {
-    this.#api = api;
-    this.#project = project;
+  constructor(session: ConfiguredSession) {
+    this.#session = session;
+    this.#api = session.api;
+    this.#project = session.base;
   }
 
   #observe(path: string) {
@@ -256,7 +266,7 @@ export class ConfiguredHostLoader implements Disposable {
       throw new Error(`${path}: native package scope is not the verified physical scope`);
     }
   }
-  #resolve(specifier: string, importer: string, at: string) {
+  #resolve(specifier: string, importer: string, at: string, typed = false) {
     const url = nodeResolve(specifier, importer, at);
     if (!isBuiltin(url)) {
       // One physical package may contain distinct, individually well-typed
@@ -268,6 +278,7 @@ export class ConfiguredHostLoader implements Disposable {
         url,
         this.#project.parsedCommandLine.options.customConditions ?? [],
         at,
+        (actual) => this.#session.verifyImportProfile(specifier, importer, actual, at, typed),
       );
     }
     const key = JSON.stringify([specifier, importer]);
@@ -344,7 +355,7 @@ export class ConfiguredHostLoader implements Disposable {
       }
       return this.#local(target, at);
     }
-    const url = this.#resolve(spec.text, origin, at);
+    const url = this.#resolve(spec.text, origin, at, true);
     if (!url.startsWith("file:")) {
       return reject(at, "direct ordinary package binding needs a file-backed ESM namespace");
     }
@@ -518,10 +529,7 @@ export class ConfiguredHostLoader implements Disposable {
         if (!planned) {
           return reject(at, "ordinary dependency was not certified before initialization");
         }
-        verifyHostObservations(
-          this.observations(),
-          this.#project.parsedCommandLine.options.customConditions ?? [],
-        );
+        verifyHostObservations(this.observations(), this.#session);
         if (!this.#hooks) {
           this.#hooks = registerHooks({
             resolve: (specifier, context, next) => {

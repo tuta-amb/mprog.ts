@@ -454,12 +454,6 @@ async function execute(message: unknown) {
       );
       // This fresh process has its own native ESM resolver cache. Do not open
       // another subprocess or execute the candidate to recheck runtime links.
-      if (message.candidate?.runtimeProofs?.length) {
-        const { verifyRuntimeProof } = await import("./configured-runtime.ts");
-        for (const proof of message.candidate.runtimeProofs) {
-          verifyRuntimeProof(proof);
-        }
-      }
       reply = {
         v: 1,
         kind: "configured-plan",

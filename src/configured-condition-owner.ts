@@ -1,0 +1,168 @@
+/** Compare native dependency ownership without interpreting package exports.
+ * Node and TS need not implicitly enable the same intrinsic conditions. */
+import { dirname } from "node:path";
+import * as ts from "typescript/ast";
+import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
+import { ModuleKind, type Project } from "typescript/sync";
+
+function moduleName(n: ts.Node): n is ts.StringLiteralLikeNode {
+  return ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
+}
+
+export function dependencies(p: Project, sf: ts.SourceFile) {
+  const edges: { offset: number; identity: string; checked: string | undefined }[] = [];
+  const add = (offset: number, name: string, resolution: unknown, target: string | undefined) => {
+    // A package ID may redirect the checker even when the resolver's physical path
+    // is unchanged. Comparing only one of these can certify the wrong declaration.
+    const checked = target ? p.program.getSourceFile(target)?.fileName : undefined;
+    edges.push({ offset, identity: JSON.stringify([name, resolution, checked]), checked });
+  };
+  for (const spec of sf.imports) {
+    if (moduleName(spec)) {
+      const target = p.program.getResolvedModuleFromModuleSpecifier(spec);
+      add(spec.getStart(), spec.text, target, target?.resolvedFileName);
+    }
+  }
+  for (const directive of sf.typeReferenceDirectives) {
+    const target = p.program.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
+      directive,
+      sf.fileName,
+    );
+    add(directive.pos, directive.fileName, target, target?.resolvedFileName);
+  }
+  for (const ref of sf.referencedFiles) {
+    const target = toRootedFilePath(
+      ref.fileName,
+      toRootedDirectoryPath(dirname(sf.fileName), undefined),
+    );
+    add(ref.pos, ref.fileName, target, target);
+  }
+  return edges;
+}
+
+/** A declaration facade can retain its own path while one of its public type
+ * dependencies selects a different physical package edition. Follow only the
+ * native graph reachable from this actual typed import, never every module in
+ * the project or every export in a package manifest. */
+export function nativeConditionOwners(base: Project, open: (conditions: string[]) => Project) {
+  const configured = base.parsedCommandLine.options.customConditions ?? [];
+  const profiles = new Map<string, { project: Project; checked: Set<string> }>();
+  return function verify(
+    specifier: string,
+    importer: string,
+    observed: readonly string[],
+    at: string,
+    required = true,
+  ): void {
+    // A relative file edge is independent of conditional package dispatch.
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      return;
+    }
+    function fail(reason: string): never {
+      throw new Error(
+        `${at}: native Node condition profile changes the checked declaration dependency: ${reason}`,
+      );
+    }
+    const owner = base.program.getSourceFile(importer);
+    const sf =
+      owner?.supplementalSourceFileNames?.length === 1
+        ? base.program.getSourceFile(owner.supplementalSourceFileNames[0])
+        : owner;
+    if (!sf) {
+      // Runtime-only transitive JS may have no authored TS counterpart. Its
+      // bytes, native loader URL and statically linked closure are separate
+      // obligations; this is never a substitute for a demanded typed edge.
+      if (required) {
+        fail(`no original native source for ${importer}`);
+      }
+      return;
+    }
+    function imports(p: Project, file: ts.SourceFile) {
+      return file.imports
+        .filter(moduleName)
+        .filter(
+          (spec) =>
+            spec.text === specifier &&
+            (ts.isImportDeclaration(spec.parent) || ts.isExportDeclaration(spec.parent)) &&
+            p.program.getModeForUsageLocation(file.fileName, spec) !== ModuleKind.CommonJS,
+        );
+    }
+    const authored = imports(base, sf);
+    if (!authored.length) {
+      if (required) {
+        fail(`no checked ESM import of ${specifier} from ${importer}`);
+      }
+      return;
+    }
+    // Import vs require is the native mode of each individual specifier,
+    // not a custom global label to impose on a declaration's require edges.
+    const conditions = [
+      ...new Set([...configured, ...observed.filter((name) => name !== "import")]),
+    ].sort();
+    const key = JSON.stringify(conditions);
+    let profile = profiles.get(key);
+    if (!profile) {
+      profile = { project: open(conditions), checked: new Set() };
+      profiles.set(key, profile);
+    }
+    const next = profile.project;
+    const comparable = next.program.getSourceFile(sf.fileName);
+    if (!comparable || comparable.fileName !== sf.fileName) {
+      fail(importer);
+    }
+    const alternate = imports(next, comparable);
+    if (alternate.length !== authored.length) {
+      fail(`${specifier} from ${importer}`);
+    }
+    const pending: string[] = [];
+    for (const [i, spec] of authored.entries()) {
+      const a = base.program.getResolvedModuleFromModuleSpecifier(spec);
+      const b = next.program.getResolvedModuleFromModuleSpecifier(alternate[i]);
+      const file = a && base.program.getSourceFile(a.resolvedFileName);
+      const other = b && next.program.getSourceFile(b.resolvedFileName);
+      if (
+        !file ||
+        !other ||
+        a?.resolvedFileName !== b?.resolvedFileName ||
+        file.fileName !== other.fileName
+      ) {
+        fail(
+          `${specifier} resolves to ${file?.fileName ?? "(none)"} in the configured project and ${other?.fileName ?? "(none)"} with Node's conditions`,
+        );
+      }
+      pending.push(file.fileName);
+    }
+    const visited = new Set<string>();
+    while (pending.length) {
+      const name = pending.pop();
+      if (!name || profile.checked.has(name) || visited.has(name)) {
+        continue;
+      }
+      visited.add(name);
+      const a = base.program.getSourceFile(name);
+      const b = next.program.getSourceFile(name);
+      if (!a || !b || a.fileName !== b.fileName || a.originalText !== b.originalText) {
+        fail(name);
+      }
+      const edges = dependencies(base, a);
+      const other = dependencies(next, b);
+      if (edges.length !== other.length) {
+        fail(name);
+      }
+      for (const [i, edge] of edges.entries()) {
+        if (edge.identity !== other[i].identity) {
+          fail(
+            `${name} now references a different native dependency (${edge.checked ?? "(unresolved)"} → ${other[i].checked ?? "(unresolved)"})`,
+          );
+        }
+        if (edge.checked) {
+          pending.push(edge.checked);
+        }
+      }
+    }
+    // A failed proof cannot seed the cache for a second attempt.
+    for (const name of visited) {
+      profile.checked.add(name);
+    }
+  };
+}

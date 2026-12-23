@@ -66,7 +66,7 @@ function runtimeTests() {
     assert.deepEqual(p.program.getSemanticDiagnostics(), []);
     const emitted = p.program.emitToString();
     const edge = { ref, caller: main, alias: "$mprog$ref1" };
-    verifyRuntimeImports(session.api, p, emitted, [edge], []);
+    verifyRuntimeImports(session, p, emitted, [edge], []);
     // Run the checked expansion with native CLI publication, not a TS evaluator.
     f.write("src/app/main.ts", ordinary + finalText(specifier));
     ok(f.native());
@@ -87,7 +87,7 @@ function runtimeTests() {
     assert.throws(
       () =>
         verifyRuntimeImports(
-          session.api,
+          session,
           p,
           { ...emitted, outputFiles: lost },
           [edge],
@@ -123,13 +123,13 @@ function runtimeTests() {
     using good = session.open([[main, finalText(specifier)]], "application");
     const p = session.select(good);
     assert.deepEqual(p.program.getSemanticDiagnostics(), []);
-    const [proof] = verifyRuntimeImports(session.api, p, p.program.emitToString(), [edge], []);
-    verifyRuntimeProof(proof);
+    const [proof] = verifyRuntimeImports(session, p, p.program.emitToString(), [edge], []);
+    verifyRuntimeProof(proof, session);
     using bad = session.open([[main, finalText("dual-runtime/b")]], "application");
     const changed = session.select(bad);
     assert.deepEqual(changed.program.getSemanticDiagnostics(), []);
     assert.throws(
-      () => verifyRuntimeImports(session.api, changed, changed.program.emitToString(), [edge], []),
+      () => verifyRuntimeImports(session, changed, changed.program.emitToString(), [edge], []),
       /specifier|executable identity|subpath/u,
     );
     f.write("src/main.ts", finalText(specifier));
@@ -149,13 +149,16 @@ function runtimeTests() {
       "node_modules/dual-runtime/a.js",
       'throw new Error("must not run at build time"); export function answer(){return 42;}',
     );
-    verifyRuntimeImports(session.api, p, p.program.emitToString(), [edge], []);
+    verifyRuntimeImports(session, p, p.program.emitToString(), [edge], []);
     // A declaration promises answer(), but changing executable bytes invalidates
     // this proof independently of the untouched native declaration graph.
     f.write("node_modules/dual-runtime/a.js", "export function wrong(){return 42;}");
-    assert.throws(() => verifyRuntimeProof(proof), /runtime metadata or executable changed/u);
     assert.throws(
-      () => verifyRuntimeImports(session.api, p, p.program.emitToString(), [edge], []),
+      () => verifyRuntimeProof(proof, session),
+      /runtime metadata or executable changed/u,
+    );
+    assert.throws(
+      () => verifyRuntimeImports(session, p, p.program.emitToString(), [edge], []),
       /named ESM export/u,
     );
   });
@@ -188,7 +191,7 @@ function runtimeTests() {
     // Actual Node ESM resolution from the emitted importer differs.
     const edge = { ref, caller: main, alias: "$mprog$ref1" };
     assert.throws(
-      () => verifyRuntimeImports(session.api, p, p.program.emitToString(), [edge], []),
+      () => verifyRuntimeImports(session, p, p.program.emitToString(), [edge], []),
       /different physical package executable/u,
     );
   });
@@ -213,7 +216,7 @@ function runtimeTests() {
     const p = session.select(final);
     assert.deepEqual(p.program.getSemanticDiagnostics(), []);
     const emitted = p.program.emitToString();
-    const verify = () => verifyRuntimeImports(session.api, p, emitted, [edge], []);
+    const verify = () => verifyRuntimeImports(session, p, emitted, [edge], []);
     assert.equal(verify().length, 1);
     for (const invalid of [
       "export function answer(){return +;}",
@@ -261,7 +264,7 @@ function runtimeTests() {
     const emitted = p.program.emitToString();
     assert.ok([...emitted.outputFiles].some(([path]) => path.endsWith("/out/package.json")));
     const edge = { ref, caller: main, alias: "$mprog$ref1" };
-    verifyRuntimeImports(session.api, p, emitted, [edge], []);
+    verifyRuntimeImports(session, p, emitted, [edge], []);
     f.write("src/main.ts", metadata + finalText(specifier));
     ok(f.native());
     const child = f.node(
@@ -276,7 +279,7 @@ function runtimeTests() {
     assert.throws(
       () =>
         verifyRuntimeImports(
-          session.api,
+          session,
           p,
           { ...emitted, outputFiles: lost },
           [edge],

@@ -84,7 +84,7 @@ function verify(
       const args=JSON.parse(process.argv[1]);
       const parent=new URL(args[6]);
       let before; try {before=import.meta.resolve(args[0],parent)} catch {}
-      console.log(verifyConditionalResolution(...args));
+      console.log(verifyConditionalResolution(...args.slice(0,6)));
       if(before!==import.meta.resolve(args[0],parent)) throw Error("native resolution changed");
       console.log(import.meta.resolve(args[0],new URL(args[6])));`,
       JSON.stringify([

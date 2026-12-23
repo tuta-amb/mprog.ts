@@ -33,7 +33,7 @@ export async function evaluateConfigured(
         `${graph.conditional[0].ref.at}: an ordinary conditional package requires a verifiable JavaScript output plan.`,
       );
     }
-    admitConditionalImports(session.api, session.base, graph.conditional);
+    admitConditionalImports(session, graph.conditional);
   }
   using registry = createConfiguredMacroRegistry(session, graph.definitions);
   let runtimeProofs: RuntimeProof[] | undefined;
@@ -59,7 +59,7 @@ export async function evaluateConfigured(
       }
       const conditional = graph.conditional.length ? verifyConditionalOwners(session, p, emit) : [];
       runtimeProofs = verifyRuntimeImports(
-        session.api,
+        session,
         p,
         emit,
         [...edges, ...conditional],

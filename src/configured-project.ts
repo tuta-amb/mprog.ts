@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute } from "node:path";
+import { isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
-import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { EmitOutput, Project } from "typescript/sync";
+import { dependencies } from "./configured-condition-owner.ts";
 import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
 import { type HostExecutableEvidence, verifyHostObservations } from "./configured-host-loader.ts";
 import {
@@ -23,7 +23,7 @@ import {
   verifyApplicationEdges,
   verifyPublicConditionalUses,
 } from "./configured-ordinary.ts";
-import type { RuntimeEdge, RuntimeProof } from "./configured-runtime.ts";
+import { type RuntimeEdge, type RuntimeProof, verifyRuntimeProof } from "./configured-runtime.ts";
 import { checkProjectOutputRoot, readProjectOwnership } from "./project-ownership.ts";
 
 interface Request {
@@ -85,41 +85,6 @@ function source(p: Project, path: string): ts.SourceFile {
     throw new Error(`TypeScript did not load a member of the selected project: ${path}`);
   }
   return sf;
-}
-
-function moduleName(n: ts.Node): n is ts.StringLiteralLikeNode {
-  return ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
-}
-
-function dependencies(p: Project, sf: ts.SourceFile) {
-  const edges: { offset: number; identity: string }[] = [];
-  const add = (offset: number, name: string, resolution: unknown, target: string | undefined) => {
-    // A package ID may redirect the checker even when the resolver's physical path
-    // is unchanged. Comparing only one of these can certify the wrong declaration.
-    const checked = target && p.program.getSourceFile(target)?.fileName;
-    edges.push({ offset, identity: JSON.stringify([name, resolution, checked]) });
-  };
-  for (const spec of sf.imports) {
-    if (moduleName(spec)) {
-      const target = p.program.getResolvedModuleFromModuleSpecifier(spec);
-      add(spec.getStart(), spec.text, target, target?.resolvedFileName);
-    }
-  }
-  for (const directive of sf.typeReferenceDirectives) {
-    const target = p.program.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
-      directive,
-      sf.fileName,
-    );
-    add(directive.pos, directive.fileName, target, target?.resolvedFileName);
-  }
-  for (const ref of sf.referencedFiles) {
-    const target = toRootedFilePath(
-      ref.fileName,
-      toRootedDirectoryPath(dirname(sf.fileName), undefined),
-    );
-    add(ref.pos, ref.fileName, target, target);
-  }
-  return edges;
 }
 
 /** Compare native ownership, resolved edges and ambient contributions on either
@@ -564,7 +529,10 @@ export function planConfigured(
   if (candidate?.hostExecutable) {
     // Reopen the actual selected config in this fresh planner. No condition
     // profile supplied by the candidate itself can certify its runnable code.
-    verifyHostObservations(candidate.hostExecutable, cfg.options.customConditions ?? []);
+    verifyHostObservations(candidate.hostExecutable, session);
+  }
+  for (const proof of candidate?.runtimeProofs ?? []) {
+    verifyRuntimeProof(proof, session);
   }
   return { kind: "ready", files, ...observation, outDir, noEmit, declarationOnly, expanded };
 }
