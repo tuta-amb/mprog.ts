@@ -1041,3 +1041,60 @@ test("native global and module augmentations publish types even with no exports"
     [],
   );
 });
+
+test("an anonymous default factory publishes its actual native return without a synthetic source name", async () => {
+  const body = `export default function<T>(value:T){return new class{readonly field=value;};}`;
+  const client =
+    'import create,{answer} from "./main.js";const v:"ok"=create("ok" as const).field;const n:number=answer;';
+  const source = `export const answer=two();\r\n/* 🌱 */ ${body}`;
+  const ordinary = declarations(
+    { "main.ts": `declare function two():number;\n${source}` },
+    ({ program, checker }) => {
+      const file = requireSourceFile(program, absolute("main.ts"));
+      const declaration = file.statements.find((n) => ast.isFunctionDeclaration(n) && !n.name);
+      assert.ok(declaration && ast.isFunctionDeclaration(declaration));
+      const module = checker.getSymbolAtLocation(file);
+      assert.ok(module);
+      const symbol = checker.getSymbolOfDeclaration(declaration);
+      assert.ok(checker.getExportsOfModule(module).some((s) => s.id === symbol.id));
+    },
+  );
+  assert.deepEqual(consume(ordinary, client), []);
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("two") + source,
+      "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), client), []);
+});
+
+test("an anonymous default factory cannot disguise a changed synthetic native return field", async () => {
+  const state = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;\r\n/* 🌱 */';
+  const body = "export default function(){return new class{readonly field=snap;};}";
+  const client = 'import create from "./main.js";const v:"active"=create().field;';
+  assert.deepEqual(
+    consume(
+      declarations({ "main.ts": "declare function drop(v:string):number;" + state + body }),
+      client,
+    ),
+    [],
+  );
+  assert.ok(
+    consume(
+      declarations({ "main.ts": state.replace('drop(mode="active");', "0;") + body }),
+      client,
+    ).some((d) => d.code === 2322),
+  );
+  const build = (preserve: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "main.ts": marked("drop") + state + body,
+        "ops.tmacro": `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${preserve ? "(~{v},0)" : "0"}};}`,
+      },
+    });
+  await assert.rejects(build(false), /main\.ts:\d+:\d+:.*changed.*published/iu);
+  assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+});

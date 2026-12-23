@@ -212,6 +212,36 @@ export function publishedTypes(
       return symbol && owners.get(unalias(facade.checker, symbol).id)?.name;
     }
 
+    // A nameless default factory can still own a native synthesized return
+    // member. The emitted `default` token has an exact source-map edge; both
+    // declarations must also be actual module exports in their own checker.
+    function anonymousDefault(n: ast.Node): ast.Node | undefined {
+      if (
+        n.parent !== sourceFile ||
+        !(ast.isFunctionDeclaration(n) || ast.isClassDeclaration(n)) ||
+        n.name
+      ) {
+        return;
+      }
+      const token = n.modifiers?.find((m) => m.kind === ast.SyntaxKind.DefaultKeyword);
+      const d = token && exact(token)?.parent;
+      if (
+        !d ||
+        d.kind !== n.kind ||
+        d.parent !== source ||
+        !(ast.isFunctionDeclaration(d) || ast.isClassDeclaration(d)) ||
+        d.name ||
+        !exported.has(checker.getSymbolOfDeclaration(d).id)
+      ) {
+        return;
+      }
+      const module = facade.checker.getSymbolAtLocation(sourceFile);
+      const symbol = facade.checker.getSymbolOfDeclaration(n);
+      return module && facade.checker.getExportsOfModule(module).some((s) => s.id === symbol.id)
+        ? d
+        : undefined;
+    }
+
     let valid = true;
     function visit(n: ast.Node, parent?: Fragment) {
       const name = nameOf(n);
@@ -223,17 +253,19 @@ export function publishedTypes(
         ("type" in n && !!n.type) ||
         ("initializer" in n && !!n.initializer);
       let scope = parent;
-      if (name) {
-        const at = exact(name);
+      const anonymous = name ? undefined : anonymousDefault(n);
+      if (name || anonymous) {
+        const at = name && exact(name);
         const mapped = at && namedTypeSite(at) ? at : undefined;
         const def =
-          ast.isVariableDeclaration(n) && ast.isIdentifier(name) && name.text === temporary
+          ast.isVariableDeclaration(n) && name && ast.isIdentifier(name) && name.text === temporary
             ? originalDefault
             : undefined;
         const owner =
           mapped ??
           def ??
-          (!parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
+          anonymous ??
+          (name && !parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
         if (owner) {
           scope = {
             owner,
@@ -245,7 +277,7 @@ export function publishedTypes(
               start: n.getStart(),
               end: n.end,
             },
-            guarded: typed && !mapped && !def,
+            guarded: typed && !mapped && !def && !anonymous,
           };
           fragments.push(scope);
           if (typed && mapped) {
