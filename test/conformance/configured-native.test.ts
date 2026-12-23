@@ -5,6 +5,7 @@ import { test } from "node:test";
 import * as ts from "typescript/ast";
 import { toRootedFilePath } from "typescript/path";
 import { openConfiguredProject, resolveMacroImport } from "../../src/configured-native.ts";
+import { discoverApplication } from "../../src/configured-project.ts";
 import {
   config,
   diskProject,
@@ -118,4 +119,61 @@ test("native session: final application projection cuts mapped roots; it never d
     toRootedFilePath(model, undefined),
   );
   assert.equal(host.base.program.getSourceFile(app)?.originalText, before.originalText);
+});
+
+test("native application discovery: a build dependency's own marked call is never an application root", (t) => {
+  const f = diskProject(t);
+  const macro = f.write(
+    "src/first.tmacro",
+    'import type {Quote} from "mprog.ts/meta"; import type {Stage} from "./build-step.js"; export function one():Quote<number>{const n:Stage=1; return quote {~{n}};}',
+  );
+  f.write("src/second.tmacro", authored);
+  const build = f.write(
+    "src/build-step.ts",
+    'import {pick} from "./second.tmacro" ' +
+      marked +
+      "; export const privateAnswer=pick(1); export type Stage=number;",
+  );
+  const main = f.write(
+    "src/main.ts",
+    'import {one} from "./first.tmacro" ' + marked + "; export const answer=one();",
+  );
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  using host = openConfiguredProject(f.cfg, []);
+  assert.deepEqual(host.base.program.getSemanticDiagnostics(), []);
+  assert.ok(host.base.program.getSourceFile(build));
+  const graph = discoverApplication(host);
+  assert.deepEqual([...graph.applications], [toRootedFilePath(main, undefined)]);
+  assert.ok(!graph.sources.has(toRootedFilePath(build, undefined)));
+  assert.equal(
+    graph.definitions.get(toRootedFilePath(macro, undefined)),
+    host.base.program.getSourceFile(macro)?.originalText,
+  );
+});
+
+test("native application discovery: cutting a marked edge cannot drop an ambient provider; explicitly retaining it repairs the same source", (t) => {
+  const f = diskProject(t);
+  const configFiles = ["src/app.ts"];
+  f.write("src/augment.d.ts", "export {}; declare global { interface Selected { other: number } }");
+  f.write("src/make.tmacro", 'import type {} from "./augment.js"; ' + authored);
+  f.write(
+    "src/app.ts",
+    'import {pick} from "./make.tmacro" ' +
+      marked +
+      "; declare global { interface Selected { base: number } } const local=null! as keyof Selected; export const result:unknown=[pick(1),local];",
+  );
+  f.write("tsconfig.json", config(configFiles));
+  {
+    using host = openConfiguredProject(f.cfg, []);
+    assert.deepEqual(host.base.program.getSemanticDiagnostics(), []);
+    assert.throws(() => discoverApplication(host), /augment\.d\.ts.*ambient/u);
+  }
+  f.write("tsconfig.json", config([...configFiles, "src/augment.d.ts"]));
+  {
+    using reordered = openConfiguredProject(f.cfg, []);
+    assert.throws(() => discoverApplication(reordered), /reorder native ambient/u);
+  }
+  f.write("tsconfig.json", config(["src/augment.d.ts", ...configFiles]));
+  using kept = openConfiguredProject(f.cfg, []);
+  assert.doesNotThrow(() => discoverApplication(kept));
 });

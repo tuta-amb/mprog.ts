@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { Project } from "typescript/sync";
 import {
+  type ConfiguredSession,
   reportDiagnostics as diagnostics,
   location,
   isMacroSource as macro,
@@ -148,7 +149,11 @@ function verifyApplicationEdges(p: Project): void {
 
 /** Compare a native authoring graph with its native ordinary-root view. Dropped module
  * augmentations can change the overload of unexported code without changing .d.ts or diagnostics. */
-function verifyCuts(all: Project, app: Project): void {
+interface EdgeCut {
+  readonly source: string;
+  readonly removed: ReadonlySet<number>;
+}
+function verifyCuts(all: Project, app: Project, cuts?: ReadonlyMap<string, EdgeCut>): void {
   const original = new Set(all.program.getSourceFileNames());
   const retained = new Set(app.program.getSourceFileNames());
   for (const n of retained) {
@@ -157,8 +162,9 @@ function verifyCuts(all: Project, app: Project): void {
     }
     const before = source(all, n);
     const after = source(app, n);
+    const cut = cuts?.get(n);
     if (
-      before.originalText !== after.originalText ||
+      (cut?.source ?? before.originalText) !== after.originalText ||
       !sameFile(before.fileName, after.fileName) ||
       JSON.stringify(all.program.getSourceFileMetadata(n)) !==
         JSON.stringify(app.program.getSourceFileMetadata(n))
@@ -167,7 +173,7 @@ function verifyCuts(all: Project, app: Project): void {
         `${n}: a retained source changed identity while cutting build-only dependencies.`,
       );
     }
-    const edges = dependencies(all, before);
+    const edges = dependencies(all, before).filter((edge) => !cut?.removed.has(edge.offset));
     const current = dependencies(app, after);
     const changed = edges.find((edge, i) => edge.identity !== current[i]?.identity);
     if (changed || edges.length !== current.length) {
@@ -208,6 +214,75 @@ function verifyCuts(all: Project, app: Project): void {
       "Cutting build-only dependencies would reorder native ambient declarations, potentially changing overloads.",
     );
   }
+}
+
+/** Ask TypeScript which ordinary sources the application retains. The temporary view
+ * erases only identified import declarations, retaining module status. Its unresolved identifiers are never type evidence or emitted artifacts. */
+export function discoverApplication(session: ConfiguredSession) {
+  const native = session.base;
+  const cuts = new Map<string, EdgeCut>();
+  const definitions = new Map<string, string>();
+  for (const name of native.program.getSourceFileNames()) {
+    const sf = source(native, name);
+    if (
+      sf.canonicalSourceFileName ||
+      native.program.getSourceFileMetadata(name)?.isDefaultLibrary
+    ) {
+      continue;
+    }
+    if (macro(sf)) {
+      definitions.set(sf.fileName, sf.originalText);
+      continue;
+    }
+    const imports = sf.statements.filter(ts.isImportDeclaration).filter(marked);
+    if (!imports.length) {
+      continue;
+    }
+    let text = sf.originalText;
+    const removed = new Set<number>();
+    for (const stmt of imports.toReversed()) {
+      resolveMacroImport(native, stmt);
+      const start = stmt.getStart();
+      // Discovery is not source mapping. The only diagnostic positions compared
+      // below are those in the original selected project, never in this view.
+      text = text.slice(0, start) + "export {};" + text.slice(stmt.end);
+      removed.add(stmt.moduleSpecifier.getStart());
+    }
+    cuts.set(sf.fileName, { source: text, removed });
+  }
+  const sources = new Map<string, string>();
+  const applications = new Set<string>();
+  if (session.ordinaryRoots.length) {
+    using discovered = session.open(
+      [...cuts].map(([path, cut]) => [path, cut.source]),
+      "application",
+    );
+    const app = session.select(discovered);
+    verifyCuts(native, app, cuts);
+    // A retained unmarked edge to a compile-only source cannot be ignored in
+    // this initial linked profile. No discovery view is ever an emit input.
+    verifyApplicationEdges(app);
+    for (const name of app.program.getSourceFileNames()) {
+      const metadata = app.program.getSourceFileMetadata(name);
+      if (metadata?.isDefaultLibrary) {
+        continue;
+      }
+      const sf = source(native, name);
+      sources.set(sf.fileName, sf.originalText);
+      const editable =
+        !sf.isDeclarationFile &&
+        !metadata?.isFromExternalLibrary &&
+        (sf.scriptKind === ts.ScriptKind.TS || sf.scriptKind === ts.ScriptKind.TSX);
+      if (editable) {
+        applications.add(sf.fileName);
+      } else if (cuts.has(sf.fileName)) {
+        throw new Error(
+          `${sf.fileName}: a marked call must belong to an editable TypeScript application source.`,
+        );
+      }
+    }
+  }
+  return { sources, applications, definitions };
 }
 
 /** Includes every native input (not only roots), its original revision, the effective config
