@@ -101,3 +101,52 @@ test("unrelated suppressions in both files and an intentional any preserve valid
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout.trim(), "42 7");
 });
+
+const selectedExports = {
+  "data.ts": `export const current: {x: number} = {x: 42};
+  // @ts-expect-error suppressed initializer, not an intentional any
+  export const old: {x: number} = {x: "oops"};`,
+  "model.ts": 'export {current, old as selected} from "./data.js";',
+};
+
+for (const [label, key, setup] of [
+  ["literal", '"selected"', ""],
+  ["const key", "key", 'const key = "selected";'],
+  ["finite native union", "key", 'const key = Math.random() > 0.5 ? "current" : "selected";'],
+] as const) {
+  test(`native preflight follows the bound export of an indexed syntax operand: ${label}`, (t) => {
+    const app = buildFixture(
+      t,
+      project(
+        `import * as model from "./model.js"; ${setup}
+      console.log(row(model[${key}]).x);`,
+        selectedExports,
+      ),
+    );
+    const built = app.build();
+    assert.equal(
+      built.status,
+      1,
+      `refused to publish a number that is really a string: ${built.stdout}`,
+    );
+    assert.match(built.stderr, /data\.ts\(3,\d+\): error TS2322/u);
+    assert.doesNotMatch(built.stdout, /initialized|entered/u);
+  });
+}
+
+test("valid dot, literal and finite computed selections do not depend on unrelated suppressed exports", (t) => {
+  const app = buildFixture(
+    t,
+    project(
+      `import * as model from "./model.js"; const key="current";
+    console.log(row(model.current).x, row(model["current"]).x, row(model[key]).x);`,
+      selectedExports,
+    ),
+  );
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(built.stdout.match(/row entered/gu)?.length, 3);
+  const ran = app.app();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), "42 42 42");
+});

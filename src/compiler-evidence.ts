@@ -97,6 +97,17 @@ export function checkDependencies(
       if (ast.isExportDeclaration(owner) && owner.moduleSpecifier) {
         check(owner.moduleSpecifier);
       }
+    } else if (ast.isElementAccessExpression(node)) {
+      // An element expression has no declaration symbol of its own. Ask TS for
+      // the member(s) named by its already-resolved key type; do not evaluate JS
+      // keys or guess the contents of an arbitrary string/number index.
+      const receiver = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+      const key = checker.getTypeAtLocation(node.argumentExpression);
+      for (const part of key.isUnionType() ? key.getTypes() : [key]) {
+        if (part.isStringLiteralType() || part.isNumberLiteralType()) {
+          binding(checker.getPropertyOfType(receiver, String(part.value)));
+        }
+      }
     } else if (ast.isIdentifier(node)) {
       const parent = node.parent;
       binding(
