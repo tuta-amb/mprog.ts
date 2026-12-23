@@ -28,6 +28,13 @@ export interface VerbatimSpan {
   length: number;
   stage: number;
 }
+interface HoverAlias {
+  readonly sourceStart: number;
+  readonly sourceLength: number;
+  readonly generatedCopy: number;
+  readonly generatedStart: number;
+  readonly generatedLength: number;
+}
 export interface Projection {
   /** Exact native placeholder for each original splice, not its relocated operand. */
   holeSites: ReadonlyMap<number, number>;
@@ -35,6 +42,7 @@ export interface Projection {
   /** End of projected implementation, immediately before synthetic declarations. */
   implementationEnd: number;
   spans: VerbatimSpan[];
+  hoverAliases: HoverAlias[];
   diagnostics: ProjectionDiagnostic[];
   quotes: QuoteRegion[];
   /** A witness checked in build scope, and where its placeholder actually occurs. */
@@ -81,6 +89,7 @@ export interface CheckedCallee extends Range {
   readonly stage?: number;
   readonly kind?: "expression" | "typeQuery" | "shorthand";
   readonly nameStart?: number;
+  readonly hoverMember?: string;
 }
 export function projectMacro(source: string, callees: readonly CheckedCallee[] = []): Projection {
   const { roots, quotes, diagnostics, names } = readMacro(source);
@@ -88,6 +97,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   const holeSites = new Map<number, number>();
   const p = helperPrefix(source, names);
   const spans: VerbatimSpan[] = [];
+  const hoverAliases: HoverAlias[] = [];
   let text = "";
   function verbatim(lo: number, hi: number, stage: number) {
     if (hi <= lo) {
@@ -107,19 +117,28 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
         continue;
       }
       verbatim(pos, call.start, stage);
-      if (call.kind === "typeQuery") {
-        // Retain the identifier token for native navigation. The original
-        // typeof keyword describes the host type, not the caller's alias.
-        verbatim(call.nameStart ?? call.start, call.end, stage);
-        text += call.view;
-      } else {
-        if (call.kind === "shorthand") {
-          text += source.slice(call.start, call.end) + ":";
-        }
-        text += "(";
-        verbatim(call.start, call.end, stage);
-        text += ` as unknown as ${call.view})`;
+      const nameStart = call.nameStart ?? call.start;
+      if (call.kind === "shorthand") {
+        text += `${source.slice(call.start, call.end)}:`;
       }
+      if (call.kind !== "typeQuery") {
+        text += "(";
+      }
+      const generatedCopy = text.length;
+      verbatim(nameStart, call.end, stage);
+      // This non-verbatim alias is hover-only. Exact edits, definitions and
+      // completion continue to use the authored identifier copied above.
+      const tail = call.kind === "typeQuery" ? call.view : ` as unknown as ${call.view}`;
+      if (call.hoverMember) {
+        hoverAliases.push({
+          sourceStart: nameStart,
+          sourceLength: call.end - nameStart,
+          generatedCopy,
+          generatedStart: text.length + tail.length - call.hoverMember.length,
+          generatedLength: call.hoverMember.length,
+        });
+      }
+      text += tail + (call.kind === "typeQuery" ? "" : ")");
       pos = call.end;
     }
     verbatim(pos, hi, stage);
@@ -206,7 +225,16 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   body(0, source.length, roots, 0);
   const implementationEnd = text.length;
   text += declarations(p);
-  return { text, implementationEnd, spans, quotes, diagnostics, relocated, holeSites };
+  return {
+    text,
+    implementationEnd,
+    spans,
+    hoverAliases,
+    quotes,
+    diagnostics,
+    relocated,
+    holeSites,
+  };
 }
 
 /**

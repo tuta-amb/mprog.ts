@@ -89,11 +89,13 @@ export function editorSites(
         const name = authored(n.exprName);
         const member = name && view(n.exprName, name.stage);
         if (range && name && member) {
+          const hoverMember = member + (n.typeArguments?.length ? "$at" : "");
           sites.push({
             ...range,
             kind: "typeQuery",
             nameStart: name.start,
-            view: `.${member}${n.typeArguments?.length ? "$at" : ""}`,
+            view: `.${hoverMember}`,
+            hoverMember,
           });
         }
       }
@@ -119,6 +121,7 @@ export function editorSites(
         sites.push({
           ...range,
           view: `${n.getText()}.${member}`,
+          hoverMember: member,
           kind: shorthand ? "shorthand" : "expression",
         });
       }

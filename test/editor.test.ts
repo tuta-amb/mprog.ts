@@ -545,14 +545,33 @@ test("a marked imported macro has a genuine build-stage signature, not its appli
   await editor.open(uri, outer, "tmacro");
   assert.deepEqual(await editor.diagnostics(uri), []);
   assert.deepEqual(await editor.diagnostics(callerUri), []);
+  const member = caller.replace("answer();", "answer.");
+  await editor.change(callerUri, member, 2);
+  const valueMembers = await editor.completions(callerUri, pos(member, member.length));
+  assert.ok(valueMembers.items.some((item) => item.label === "name"));
+  assert.ok(valueMembers.items.every((item) => !item.label.includes("$mprog$")));
+  await editor.change(callerUri, caller, 3);
   const reference = outer.indexOf("selected<number>");
+  const hover = await editor.hover(uri, pos(outer, reference + 3));
+  assert.match(JSON.stringify(hover?.contents), /Quote<T>/u);
+  assert.deepEqual(hover?.range, {
+    start: pos(outer, reference),
+    end: pos(outer, reference + "selected".length),
+  });
   const defs = await editor.definitions(uri, pos(outer, reference + 3));
   const locations = Array.isArray(defs) ? defs : [defs].filter(Boolean);
   assert.ok(
     locations.some((d) => d && refersToFile(d.uri, fileURLToPath(new URL("child.tmacro", uri)))),
   );
+  const partial = outer.replace("selected<number>(quote {41})", "sele<number>(quote {41})");
+  await editor.change(uri, partial, 2);
+  const completion = await editor.completions(uri, pos(partial, reference + "sele".length));
+  assert.equal(
+    accept(partial, completion, "selected", reference, reference + "sele".length),
+    outer,
+  );
   const bad = outer.replace("selected<number>(quote {41})", "selected<number>(41)");
-  await editor.change(uri, bad, 2);
+  await editor.change(uri, bad, 3);
   const start = bad.indexOf("(41)") + 1;
   assert.ok(
     (await editor.diagnostics(uri)).some(
@@ -561,5 +580,52 @@ test("a marked imported macro has a genuine build-stage signature, not its appli
     "the true builder signature rejects raw data in a Quote parameter",
   );
   assert.equal(await readFile(file, "utf8"), outer);
+  assert.equal(didExecute(), false);
+});
+
+test("same-module builder calls and residual quotes use native opposite signatures", {
+  timeout: 30000,
+}, async (t) => {
+  const source = [
+    'import type { Quote } from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function local(n: Quote<number>): Quote<number> { return n; }",
+    "export function answer(): Quote<number> {",
+    "  const saved: Quote<number> = local(quote {3});",
+    "  return quote { /* 🦊 */ local(~{saved}) };",
+    "}",
+  ].join("\r\n");
+  const caller =
+    'import { answer } from "./definition.tmacro" with {type:"macro"};\nexport const n: number = answer();';
+  const { editor, uri, callerUri, didExecute } = await project(t, source, caller);
+  await editor.open(uri, source, "tmacro");
+  assert.deepEqual(await editor.diagnostics(uri), []);
+  assert.deepEqual(await editor.diagnostics(callerUri), []);
+  const at = source.lastIndexOf("local(");
+  const hover = await editor.hover(uri, pos(source, at + 2));
+  assert.match(JSON.stringify(hover?.contents), /\(n: number\) => number/u);
+  assert.deepEqual(hover?.range, { start: pos(source, at), end: pos(source, at + "local".length) });
+  const definitions = await editor.definitions(uri, pos(source, at + 2));
+  const locations = Array.isArray(definitions) ? definitions : [definitions].filter(Boolean);
+  const original = source.indexOf("function local") + "function ".length;
+  assert.ok(
+    locations.some(
+      (d) =>
+        d &&
+        refersToFile(d.uri, fileURLToPath(uri)) &&
+        d.range.start.line === pos(source, original).line,
+    ),
+  );
+  const bad = source.replace("local(~{saved})", 'local("bad")');
+  await editor.change(uri, bad, 2);
+  const badAt = bad.indexOf('"bad"');
+  assert.ok(
+    (await editor.diagnostics(uri)).some(
+      (d) =>
+        d.code === 2345 &&
+        d.range.start.line === pos(bad, badAt).line &&
+        d.range.start.character === pos(bad, badAt).character,
+    ),
+  );
   assert.equal(didExecute(), false);
 });

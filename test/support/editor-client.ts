@@ -328,6 +328,12 @@ export async function openEditor(
         position,
       });
     },
+    async hover(uri: string, position: Position) {
+      return await rpc.sendRequest<{ contents: Documentation; range?: Range } | null>(
+        "textDocument/hover",
+        { textDocument: { uri }, position },
+      );
+    },
     async signatureHelp(uri: string, position: Position) {
       return await rpc.sendRequest<SignatureHelp | null>("textDocument/signatureHelp", {
         textDocument: { uri },
