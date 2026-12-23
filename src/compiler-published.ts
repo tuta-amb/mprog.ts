@@ -281,7 +281,7 @@ export function publishedTypes(
     }
 
     let valid = true;
-    function visit(n: ast.Node, parent?: Fragment) {
+    function visit(n: ast.Node, parent?: Fragment, typeOwner?: Fragment) {
       const name = nameOf(n);
       // Private class state emitted with no type is not observable. A literal
       // may be published as an initializer rather than a type annotation.
@@ -326,21 +326,30 @@ export function publishedTypes(
               start: printed.getStart(),
               end: printed.end,
             },
-            guarded: typed && !mapped && !def && !anonymous,
+            guarded: false,
           };
           fragments.push(scope);
+          if (typed && !mapped && !def && !anonymous) {
+            (typeOwner ?? scope).guarded = true;
+          }
           if (typed && mapped) {
             names.add(mapped);
           }
         } else if (typed) {
           if (scope) {
-            scope.guarded = true;
+            (typeOwner ?? scope).guarded = true;
           } else {
             valid = false;
           }
         }
       }
-      n.forEachChild((child) => visit(child, scope));
+      // A serialized type belongs to its published binding. A member deep
+      // inside can map first to a source object, then to the checked seal of
+      // that same object. Keep checking the whole owning declaration, rather
+      // than requiring an incidental member token to remain its source.
+      n.forEachChild((child) =>
+        visit(child, scope, typeOwner ?? ("type" in n && n.type === child ? scope : undefined)),
+      );
     }
     visit(sourceFile);
     return valid ? { names, fragments } : undefined;

@@ -1300,3 +1300,78 @@ test("used private helpers still preserve their published, captured or ordinary 
     [],
   );
 });
+
+function publishedVariableType(files: Files, file: string, name: string) {
+  return withNative(files, file, ({ program }) => {
+    const source = requireSourceFile(program, absolute(file));
+    for (const s of source.statements) {
+      if (!ast.isVariableStatement(s)) {
+        continue;
+      }
+      for (const d of s.declarationList.declarations) {
+        if (ast.isIdentifier(d.name) && d.name.text === name && d.type) {
+          return d.type.getText();
+        }
+      }
+    }
+    throw new Error(`Missing ${name} in native declaration ${file}`);
+  });
+}
+
+test("an exported nested record keeps its native method and declaration after a genuine structural seal", async (t) => {
+  const body = `const cold={read(n:number):number{return n+10}},hot={read(n:number):number{return n+20}};
+    const variants={cool:{pipeline:{selected:{exec:cold}},backup:hot},hot:{pipeline:{selected:{exec:hot}},backup:cold}};
+    let state:"cool"|"hot"="cool";drop(state="hot");const chosen=id(variants[state]);export const pipeline=chosen.pipeline;`;
+  const entry =
+    'import {pipeline as tree} from "./model.js";const route=tree.selected;export const value=route.exec.read(5); console.log(value);';
+  const native = (retain: boolean) =>
+    declarations(
+      {
+        "main.ts": entry,
+        "model.ts":
+          "declare function id<T>(x:T):T;declare function drop<T>(x:T):number;" +
+          (retain ? body : body.replace('drop(state="hot");', "0;")),
+      },
+      ({ program, checker }) => {
+        const file = requireSourceFile(program, absolute("main.ts"));
+        const selected = (n: ast.Node): ast.CallExpression | undefined =>
+          ast.isCallExpression(n) && n.expression.getText() === "route.exec.read"
+            ? n
+            : n.forEachChild(selected);
+        const call = selected(file);
+        assert.ok(call);
+        const d = checker.getResolvedSignature(call).declaration?.resolve();
+        assert.ok(d && ast.isMethodDeclaration(d));
+        assert.match(d.getText(), retain ? /n\+20/u : /n\+10/u);
+      },
+    );
+  const before = native(true);
+  const dropped = native(false);
+  assert.equal(
+    publishedVariableType(before, "model.d.ts", "pipeline"),
+    publishedVariableType(dropped, "model.d.ts", "pipeline"),
+  );
+  const files = (retain: boolean) => ({
+    "main.ts": entry,
+    "model.ts": marked("drop, id") + body,
+    "ops.tmacro": `${meta} export function id<T>(v:Quote<T>):Quote<T>{return v;} export function drop<T>(v:Quote<T>):Quote<number>{return quote{${retain ? "(~{v},0)" : "0"}};}`,
+  });
+  await assert.rejects(
+    compileProject({ entry: "main.ts", files: files(false) }),
+    /main\.ts:\d+:\d+:.*selected native method/u,
+  );
+  const built = await compileProject({ entry: "main.ts", files: files(true) });
+  const after = declarations(built.expanded);
+  assert.equal(
+    publishedVariableType(before, "model.d.ts", "pipeline"),
+    publishedVariableType(after, "model.d.ts", "pipeline"),
+  );
+  const client =
+    'import {pipeline} from "./model.js"; const k:number=pipeline.selected.exec.read(5);\n// @ts-expect-error Wrong argument must remain invalid.\npipeline.selected.exec.read("bad");';
+  assert.deepEqual(consume(before, client), []);
+  assert.deepEqual(consume(after, client), []);
+  const run = buildFixture(t, files(true));
+  const compiled = run.build();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.equal(run.app().stdout.trim(), "25");
+});
