@@ -84,7 +84,11 @@ imports and type-only uses of a mapped signature are not yet supported. Ordinary
 TypeScript imports from regular packages are unaffected. A runtime dependency carried
 by a quote is checked under the same Node conditions as the build; use that profile
 when launching the emitted application. Discarded quoted imports do not impose a
-runtime dependency.
+runtime dependency. Node can enable built-in conditions such as `node-addons` or
+`module-sync` that TypeScript hasn't selected. If they choose a different
+declaration for a value you use, set the matching TypeScript `customConditions`
+or launch Node with that condition disabled. Unrelated package exports do not
+need to agree.
 
 ## Choose what runs when
 

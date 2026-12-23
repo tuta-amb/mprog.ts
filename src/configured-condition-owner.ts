@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import { ModuleKind, type Project } from "typescript/sync";
+import { ambientContributors, verifySelectedDeclarations } from "./configured-ambient-profile.ts";
 
 function moduleName(n: ts.Node): n is ts.StringLiteralLikeNode {
   return ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
@@ -40,13 +41,68 @@ export function dependencies(p: Project, sf: ts.SourceFile) {
   return edges;
 }
 
+/** A changed explicit or ambient edge is a reason to inspect the selected
+ * declarations, not a reason to reject every exported name in the module. */
+function graphChanged(
+  base: Project,
+  next: Project,
+  roots: readonly string[],
+  checked: Set<string>,
+) {
+  const pending = [...roots];
+  const seen = new Set<string>();
+  while (pending.length) {
+    const name = pending.pop();
+    if (!name || checked.has(name) || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const a = base.program.getSourceFile(name);
+    const b = next.program.getSourceFile(name);
+    if (!a || !b || a.fileName !== b.fileName || a.originalText !== b.originalText) {
+      return true;
+    }
+    const old = dependencies(base, a);
+    const now = dependencies(next, b);
+    if (old.length !== now.length || old.some((edge, i) => edge.identity !== now[i].identity)) {
+      return true;
+    }
+    for (const edge of old) {
+      if (edge.checked) {
+        pending.push(edge.checked);
+      }
+    }
+  }
+  // Never cache an incomplete proof, including after a caught lookup failure.
+  for (const name of seen) {
+    checked.add(name);
+  }
+  return false;
+}
+function ambientChanged(base: Project, next: Project, checked: Set<string>) {
+  const before = ambientContributors(base);
+  const after = ambientContributors(next);
+  return (
+    before.length !== after.length ||
+    before.some((name, i) => name !== after[i]) ||
+    graphChanged(
+      base,
+      next,
+      before.filter((n) => !base.program.getSourceFileMetadata(n)?.isDefaultLibrary),
+      checked,
+    )
+  );
+}
 /** A declaration facade can retain its own path while one of its public type
  * dependencies selects a different physical package edition. Follow only the
  * native graph reachable from this actual typed import, never every module in
  * the project or every export in a package manifest. */
 export function nativeConditionOwners(base: Project, open: (conditions: string[]) => Project) {
   const configured = base.parsedCommandLine.options.customConditions ?? [];
-  const profiles = new Map<string, { project: Project; checked: Set<string> }>();
+  const profiles = new Map<
+    string,
+    { project: Project; checked: Set<string>; ambient: boolean; declarations: Set<string> }
+  >();
   return function verify(
     specifier: string,
     importer: string,
@@ -102,7 +158,14 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
     const key = JSON.stringify(conditions);
     let profile = profiles.get(key);
     if (!profile) {
-      profile = { project: open(conditions), checked: new Set() };
+      const project = open(conditions);
+      const checked = new Set<string>();
+      profile = {
+        project,
+        checked,
+        ambient: ambientChanged(base, project, checked),
+        declarations: new Set(),
+      };
       profiles.set(key, profile);
     }
     const next = profile.project;
@@ -114,7 +177,6 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
     if (alternate.length !== authored.length) {
       fail(`${specifier} from ${importer}`);
     }
-    const pending: string[] = [];
     for (const [i, spec] of authored.entries()) {
       const a = base.program.getResolvedModuleFromModuleSpecifier(spec);
       const b = next.program.getResolvedModuleFromModuleSpecifier(alternate[i]);
@@ -130,39 +192,9 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
           `${specifier} resolves to ${file?.fileName ?? "(none)"} in the configured project and ${other?.fileName ?? "(none)"} with Node's conditions`,
         );
       }
-      pending.push(file.fileName);
-    }
-    const visited = new Set<string>();
-    while (pending.length) {
-      const name = pending.pop();
-      if (!name || profile.checked.has(name) || visited.has(name)) {
-        continue;
+      if (profile.ambient || graphChanged(base, next, [file.fileName], profile.checked)) {
+        verifySelectedDeclarations(base, next, spec, alternate[i], profile.declarations, fail);
       }
-      visited.add(name);
-      const a = base.program.getSourceFile(name);
-      const b = next.program.getSourceFile(name);
-      if (!a || !b || a.fileName !== b.fileName || a.originalText !== b.originalText) {
-        fail(name);
-      }
-      const edges = dependencies(base, a);
-      const other = dependencies(next, b);
-      if (edges.length !== other.length) {
-        fail(name);
-      }
-      for (const [i, edge] of edges.entries()) {
-        if (edge.identity !== other[i].identity) {
-          fail(
-            `${name} now references a different native dependency (${edge.checked ?? "(unresolved)"} → ${other[i].checked ?? "(unresolved)"})`,
-          );
-        }
-        if (edge.checked) {
-          pending.push(edge.checked);
-        }
-      }
-    }
-    // A failed proof cannot seed the cache for a second attempt.
-    for (const name of visited) {
-      profile.checked.add(name);
     }
   };
 }

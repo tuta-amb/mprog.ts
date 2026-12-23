@@ -162,3 +162,100 @@ test("an ordinary mapped declaration cannot certify the Node intrinsic edition o
   assert.equal(marks(), before);
   assert.deepEqual(tree(f.path("out")), previous);
 });
+
+test("only the selected public declaration pays for a changed global type supplier", (t) => {
+  const { f, output, marks, build } = project(t, "node-addons");
+  f.write("tsconfig.json", config(["src/app.mts", "src/globals.mts"]));
+  f.write("src/globals.mts", 'import type {} from "edition";export {};');
+  f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};export const answer=choose();',
+  );
+  for (const [name, n] of [
+    ["flagged", 42],
+    ["plain", 13],
+  ] as const) {
+    f.write(
+      `node_modules/edition/${name}.d.ts`,
+      `declare global { type GlobalEdition=${n}; } export declare function branch():${n};`,
+    );
+  }
+  f.write("node_modules/facade/package.json", {
+    name: "facade",
+    version: "1.0.0",
+    type: "module",
+    exports: { types: "./index.d.ts", import: "./index.mjs" },
+  });
+  f.write(
+    "node_modules/facade/index.d.ts",
+    'export declare function branch():GlobalEdition;export declare function stable():13;export type Other=typeof import("edition").branch;',
+  );
+  f.write(
+    "node_modules/facade/index.mjs",
+    'import {branch as selected} from "edition";export function branch(){return selected()} export function stable(){return 13}',
+  );
+  const use = (name: string) =>
+    f.write(
+      "src/make.tmacro",
+      `import type {Quote} from "mprog.ts/meta";import {${name} as selected} from "facade";export function choose():Quote<13>{return quote{selected()};}`,
+    );
+  use("stable");
+  ok(f.native("--noEmit"));
+  ok(f.native("--noEmit", "--customConditions", "node-addons"));
+  ok(build());
+  assert.equal(marks(), "");
+  assert.equal(output(), "13");
+  const previous = tree(f.path("out"));
+  const before = marks();
+  use("branch");
+  ok(f.native("--noEmit"));
+  rejected(f.native("--noEmit", "--customConditions", "node-addons"), /TS2322/u);
+  const wrong = build();
+  if (wrong.status === 0) {
+    assert.fail(`global supplier gave a 13-typed quote the runtime value ${output()}`);
+  }
+  rejected(
+    wrong,
+    /condition.*(?:owner|declaration|depend)|(?:owner|declaration|depend).*condition/iu,
+  );
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
+});
+
+test("fresh planning rechecks intrinsic TS ownership even when the executable URL and all bytes stay fixed", (t) => {
+  const { f, configure, marks } = project(t, "node-addons");
+  configure();
+  f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};export const answer=choose();',
+  );
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch} from "edition";export function choose():Quote<number>{return quote{branch()};}',
+  );
+  f.write("node_modules/edition/package.json", {
+    name: "edition",
+    type: "module",
+    exports: {
+      ".": {
+        "node-addons": { types: "./flagged.d.ts", import: "./plain.mjs" },
+        default: { types: "./plain.d.ts", import: "./plain.mjs" },
+      },
+    },
+  });
+  const worker = new URL("../../src/build-worker.ts", import.meta.url).href;
+  const r = f.node(
+    "--input-type=module",
+    "-e",
+    `import {runConfiguredBuild,runConfiguredPlan} from ${JSON.stringify(worker)};
+    const req={config:${JSON.stringify(f.cfg)},build:true,removedPaths:[]};
+    process.env.NODE_OPTIONS='--no-addons'; const initial=await runConfiguredPlan(req);
+    const candidate=await runConfiguredBuild({config:req.config,removedPaths:[],expectedRevision:initial.revision});
+    if((await runConfiguredPlan({...req,candidate})).kind!=='ready') throw Error('matching intrinsic profile must pass');
+    delete process.env.NODE_OPTIONS;
+    try{await runConfiguredPlan({...req,candidate});console.log('unexpected success')}catch(e){console.log(String(e))}`,
+  );
+  assert.match(ok(r), /condition.*(?:owner|declaration|depend)/iu);
+  assert.equal(marks(), "");
+  assert.deepEqual(tree(f.path("out")), {});
+});

@@ -533,6 +533,15 @@ export function verifyRuntimeProof(proof: RuntimeProof, session: ConfiguredSessi
     fail(proof.at, "runtime executable identity changed; retry the build");
   }
   if (proof.conditional) {
+    const configured = [
+      ...new Set(session.base.parsedCommandLine.options.customConditions ?? []),
+    ].sort();
+    if (JSON.stringify(configured) !== JSON.stringify(proof.conditional.conditions.toSorted())) {
+      fail(
+        proof.at,
+        "the selected native config changed its runtime condition profile; retry the build",
+      );
+    }
     for (const [specifier, importer] of [
       [proof.originalSpecifier, proof.origin],
       [proof.specifier, proof.importer],

@@ -452,8 +452,6 @@ async function execute(message: unknown) {
         },
         message.candidate,
       );
-      // This fresh process has its own native ESM resolver cache. Do not open
-      // another subprocess or execute the candidate to recheck runtime links.
       reply = {
         v: 1,
         kind: "configured-plan",

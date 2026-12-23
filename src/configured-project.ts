@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import * as ts from "typescript/ast";
 import type { EmitOutput, Project } from "typescript/sync";
+import { ambientContributors } from "./configured-ambient-profile.ts";
 import { dependencies } from "./configured-condition-owner.ts";
 import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
 import { type HostExecutableEvidence, verifyHostObservations } from "./configured-host-loader.ts";
@@ -120,23 +121,11 @@ function verifyCuts(all: Project, app: Project, cuts?: ReadonlyMap<string, EdgeC
       );
     }
   }
-  function ambientOrder(p: Project, names: ReadonlySet<ts.RootedFilePath>) {
-    return [...names].filter((n) => {
-      const sf = source(p, n);
-      return (
-        !sf.canonicalSourceFileName &&
-        !macro(sf) &&
-        (sf.moduleAugmentations.length ||
-          sf.ambientModuleNames.length ||
-          (!sf.externalModuleIndicator && !sf.commonJsModuleIndicator))
-      );
-    });
-  }
   // Triple-slash edges are already closed by TypeScript. The relevant effect is
   // the target's contribution, not the presence of a reference in a dropped
   // bridge. Keeping the same augmentation as an ordinary root is a valid repair.
-  const before = ambientOrder(all, original);
-  const after = ambientOrder(app, retained);
+  const before = ambientContributors(all, macro);
+  const after = ambientContributors(app, macro);
   const prior = new Set(before);
   const next = new Set(after);
   const difference = before.find((n) => !next.has(n)) ?? after.find((n) => !prior.has(n));
@@ -531,6 +520,8 @@ export function planConfigured(
     // profile supplied by the candidate itself can certify its runnable code.
     verifyHostObservations(candidate.hostExecutable, session);
   }
+  // Recheck both the fresh native ESM identity and the actual selected TS
+  // declaration profile before returning a plan; never replay a builder.
   for (const proof of candidate?.runtimeProofs ?? []) {
     verifyRuntimeProof(proof, session);
   }
