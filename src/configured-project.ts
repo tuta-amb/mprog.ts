@@ -33,7 +33,7 @@ interface Plan {
   readonly expanded: string | undefined;
 }
 
-function checkProject(p: Project): void {
+function checkStructure(p: Project): void {
   const program = p.program;
   diagnostics(
     [
@@ -42,11 +42,31 @@ function checkProject(p: Project): void {
       ...program.getProgramDiagnostics(),
       ...program.getGlobalDiagnostics(),
       ...program.getSyntacticDiagnostics(),
-      ...program.getSemanticDiagnostics(),
-      ...program.getDeclarationDiagnostics(),
     ],
     program,
   );
+}
+
+function checkTypes(p: Project, deferredApplications?: ReadonlySet<string>): void {
+  const ds = [...p.program.getSemanticDiagnostics(), ...p.program.getDeclarationDiagnostics()];
+  // Exactly the editable caller files are checked by the real demand loop after
+  // it has inserted native assertion-factory annotations. No diagnostic is
+  // suppressed in that checked view; external declarations and macro bodies
+  // cannot get an exemption from being inspected during admission.
+  diagnostics(
+    deferredApplications
+      ? ds.filter(
+          (d) =>
+            !d.fileName ||
+            !deferredApplications.has(p.program.getSourceFile(d.fileName)?.fileName ?? d.fileName),
+        )
+      : ds,
+    p.program,
+  );
+}
+function checkProject(p: Project): void {
+  checkStructure(p);
+  checkTypes(p);
 }
 
 function source(p: Project, path: string): ts.SourceFile {
@@ -350,7 +370,7 @@ export function planConfigured(
       ...p.program.getSourceFileNames(),
     ]);
   }
-  checkProject(p);
+  checkStructure(p);
   const roots = p.program.getRootFileNames();
   const ordinary = session.ordinaryRoots;
   const files = new Map<string, string>();
@@ -398,6 +418,7 @@ export function planConfigured(
   });
   const graph = potential && discoverApplication(session);
   const active = graph && [...graph.applications].some((n) => hasMarked(source(p, n)));
+  checkTypes(p, active && graph ? graph.applications : undefined);
   const observation =
     active || (r.build && !noEmit)
       ? observeConfiguredProject(p)

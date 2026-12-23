@@ -265,3 +265,44 @@ test("configured publication plans an evaluated candidate without executing it a
   f.write("src/make.tmacro", authored.replace("+1", "+2"));
   assert.throws(() => planConfigured(r, candidate), /revision|changed during/u);
 });
+
+test("configured admission leaves the assertion-factory annotation to the checked caller loop, never unrelated errors", async (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.ts"]));
+  f.write(
+    "src/assert.tmacro",
+    'import type {Quote} from "mprog.ts/meta"; export function make(): Quote<(x:unknown)=>asserts x is string> {return quote {((x:unknown):asserts x is string=>{if(typeof x!=="string")throw Error("bad");})};}',
+  );
+  const authored =
+    'import {make} from "./assert.tmacro" ' +
+    marked +
+    "; const check=make(); export function run(x:unknown){check(x);return x.toUpperCase();}";
+  const main = f.write("src/main.ts", authored);
+  let calls = 0;
+  async function run() {
+    const admission = planConfigured({ config: f.cfg, removedPaths: [], build: false });
+    assert.equal(admission.kind, "expansion");
+    using session = openConfiguredProject(f.cfg, []);
+    assert.ok(session.base.program.getSemanticDiagnostics().some((d) => d.code === 2775));
+    const graph = discoverApplication(session);
+    return await compileProject({
+      session,
+      graph,
+      prepareModule: () => ({
+        shim: "unused",
+        typeParams: { make: [] },
+        parameters: { make: [] },
+        invoke: () => {
+          calls++;
+          return '((x:unknown):asserts x is string=>{if(typeof x!=="string")throw Error("bad");})';
+        },
+      }),
+    });
+  }
+  const result = await run();
+  assert.match(result.expanded[toRootedFilePath(main, undefined)], /const check:\s*\(/u);
+  assert.equal(calls, 1);
+  f.write("src/main.ts", authored + "\nconst unrelated: string=3;");
+  await assert.rejects(run(), /TS2322/u);
+  assert.equal(calls, 1);
+});

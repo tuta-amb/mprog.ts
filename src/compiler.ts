@@ -439,6 +439,7 @@ export async function compileProject(
   const anchor = (node: ast.Node, at?: number) => ledger.declarationId(node, at);
   let rounds = 0;
   let erased = false;
+  let authoredDeclarationsChecked = false;
   while (true) {
     const entries: [string, string][] = [...sources]
       .filter(([k]) => !native || revised.has(k))
@@ -696,6 +697,12 @@ export async function compileProject(
       );
     } else {
       diagnostics(program.getSemanticDiagnostics());
+    }
+    if (native && !authoredDeclarationsChecked) {
+      // A configured emit can have declaration diagnostics in otherwise valid
+      // source. G08 annotations are already in this view, no builder has run.
+      diagnostics(program.getDeclarationDiagnostics());
+      authoredDeclarationsChecked = true;
     }
     const verifyAlias = attest(plans, active)?.check;
     for (const plan of plans) {
