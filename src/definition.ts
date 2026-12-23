@@ -186,6 +186,19 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
         text: "",
       });
     } else if (
+      project.configured &&
+      ast.isImportDeclaration(stmt) &&
+      stmt.importClause &&
+      ast.isTypeOnlyImportDeclaration(stmt.importClause)
+    ) {
+      // Native configured checking already resolved the actual ordinary type
+      // dependency. Explicit import type has no runtime loader or side effect.
+      imports.push({
+        start: map.closestSource(stmt.getStart()),
+        end: map.closestSource(stmt.end),
+        text: "",
+      });
+    } else if (
       ast.isImportDeclaration(stmt) ||
       ast.isImportEqualsDeclaration(stmt) ||
       (ast.isExportDeclaration(stmt) && stmt.moduleSpecifier)
@@ -216,7 +229,13 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   diagnostics.push(...semantics.diagnostics, ...host.diagnostics);
   let contract: MacroShim | undefined;
   try {
-    contract = checkMacroContract(file, checker, meta, program);
+    contract = checkMacroContract(
+      file,
+      checker,
+      meta,
+      program,
+      project.configured ? projection.implementationEnd : undefined,
+    );
   } catch (error) {
     if (!(error instanceof MacroContractError)) {
       throw error;

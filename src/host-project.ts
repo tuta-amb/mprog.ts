@@ -3,7 +3,14 @@
  * (a Quote result), not the application's erased signature. Nothing executes. */
 import { posix } from "node:path";
 import * as ts from "typescript/ast";
-import { API, ModuleKind, ModuleResolutionKind } from "typescript/sync";
+import {
+  API,
+  type Checker,
+  ModuleKind,
+  ModuleResolutionKind,
+  type Program,
+  type Signature,
+} from "typescript/sync";
 import { loadMetaDeclarations } from "./ambient.ts";
 import type { ResidualCallee } from "./capture-types.ts";
 import { planResidualViews } from "./host-residual.ts";
@@ -11,6 +18,7 @@ import { planResidualViews } from "./host-residual.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { type Projection, projectMacro } from "./projection.ts";
+import type { SourceMap } from "./staging.ts";
 
 const ROOT = "/__macro/source";
 const PKG = "/__macro/node_modules/mprog.ts";
@@ -32,11 +40,43 @@ export function hostSources(definitions: ReadonlyMap<string, string>) {
     }),
   );
 }
+/** Additional evidence from native configured mapped source; closed projects
+ * continue to use their own checked builder and caller declarations. */
+export interface ConfiguredHostEvidence {
+  declaration(identifier: ts.Identifier): ts.FunctionDeclaration | undefined;
+  unwrap(expression: ts.Expression): ts.Identifier | undefined;
+  range(
+    expression: ts.Expression,
+    map: SourceMap,
+  ):
+    | {
+        from: { start: number; stage: number };
+        to: { start: number; stage: number };
+      }
+    | undefined;
+  signature(
+    builder: ts.FunctionDeclaration,
+    selected: Signature,
+    stage: "build" | "caller",
+  ): boolean;
+}
+export interface HostProject extends Disposable {
+  readonly root: HostSource;
+  readonly program: Program;
+  readonly checker: Checker;
+  readonly meta: ts.SourceFile;
+  readonly metaSource: string;
+  readonly reachable: readonly HostSource[];
+  readonly configured?: ConfiguredHostEvidence;
+  sourceOf(file: ts.SourceFile): HostSource | undefined;
+  imported(specifier: ts.StringLiteral): HostSource | undefined;
+}
+
 function openGraph(
   sources: ReadonlyMap<string, HostSource>,
   entry: string,
   shims: ReadonlyMap<string, string> = new Map(),
-) {
+): HostProject {
   const root = sources.get(entry);
   if (!root) {
     throw new Error(`Unknown macro module: ${entry}`);
@@ -117,7 +157,6 @@ function openGraph(
     [Symbol.dispose]: () => owned.dispose(),
   };
 }
-export type HostProject = ReturnType<typeof openGraph>;
 export function openHostProject(
   sources: ReadonlyMap<string, HostSource>,
   entry: string,

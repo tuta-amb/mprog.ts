@@ -337,6 +337,32 @@ export function observeConfiguredProject(p: Project) {
 
 /** Plan only. TypeScript owns config semantics, source membership, resolution and emit;
  * no filesystem output is allowed until the caller accepts the complete checked plan. */
+function validateProfile(session: ConfiguredSession): void {
+  const cfg = session.base.parsedCommandLine;
+  if (cfg.projectReferences?.length) {
+    throw new Error(`${session.config}: project references and solution builds are not supported.`);
+  }
+  for (const option of ["noCheck", "composite", "incremental"] as const) {
+    if (cfg.options[option]) {
+      throw new Error(`${session.config}: ${option} is not supported for checked macro projects.`);
+    }
+  }
+}
+
+/** Reopen the worker's own nonexecuting native graph and match the supervised
+ * request before constructing a registry that could run authored code. */
+export function checkedWorkerGraph(session: ConfiguredSession, expectedRevision: string) {
+  validateProfile(session);
+  checkStructure(session.base);
+  const { revision } = observeConfiguredProject(session.base);
+  if (revision !== expectedRevision) {
+    throw new Error("The native project revision changed before the worker started; retry.");
+  }
+  const graph = discoverApplication(session);
+  checkTypes(session.base, graph.applications);
+  return { revision, graph };
+}
+
 export interface ConfiguredCandidate {
   readonly revision: string;
   readonly expanded: readonly (readonly [file: string, text: string])[];
@@ -352,14 +378,7 @@ export function planConfigured(
   using session = openConfiguredProject(r.config, r.removedPaths);
   const p = session.base;
   const cfg = p.parsedCommandLine;
-  if (cfg.projectReferences?.length) {
-    throw new Error(`${r.config}: project references and solution builds are not supported.`);
-  }
-  for (const option of ["noCheck", "composite", "incremental"] as const) {
-    if (cfg.options[option]) {
-      throw new Error(`${r.config}: ${option} is not supported for checked macro projects.`);
-    }
-  }
+  validateProfile(session);
   const { outDir, noEmit = false, emitDeclarationOnly: declarationOnly = false } = cfg.options;
   if (r.build && !noEmit) {
     if (!outDir) {

@@ -87,6 +87,33 @@ export function verifyResidual(
   n: ts.Identifier,
   start: number,
 ) {
+  if (project.configured) {
+    const target = builderReference(project, n);
+    if (!target) {
+      return;
+    }
+    let expr: ts.Node = n;
+    while (
+      (ts.isParenthesizedExpression(expr.parent) ||
+        (ts.isAsExpression(expr.parent) && project.configured.unwrap(expr.parent) === n)) &&
+      expr.parent.expression === expr
+    ) {
+      expr = expr.parent;
+    }
+    const call = expr.parent;
+    if (!ts.isCallExpression(call) || call.expression !== expr) {
+      return;
+    }
+    const sig = project.checker.getResolvedSignature(call);
+    const lines = unit.source.slice(0, start).split(/\r\n|[\r\n\u2028\u2029]/u);
+    const at = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
+    if (!sig || !project.configured.signature(target.declaration, sig, "caller")) {
+      throw new Error(
+        `${at}: unable to certify the native caller signature of this generated macro reference`,
+      );
+    }
+    return { start, end: start + n.getWidth(), target: target.id, at };
+  }
   const site = unit.callees?.get(start);
   if (!site) {
     return;
