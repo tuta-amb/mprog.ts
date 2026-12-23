@@ -2,6 +2,7 @@
  * boundary, not a sandbox. Only the supervisor can publish checked artifacts. */
 import { type ChildProcess, execFile, fork } from "node:child_process";
 import { addAbortListener } from "node:events";
+import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { CompileResult, CompilerOptions } from "./api.ts";
@@ -9,6 +10,7 @@ import type { ConfiguredPlan, ExpansionNeeded } from "./configured-project.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import {
   type BuildSite,
+  type ConfiguredDiscoveryRun,
   type ConfiguredPlanRun,
   type ConfiguredRun,
   createPhaseReporter,
@@ -31,11 +33,13 @@ type Terminal = Exclude<Reply, { kind: "phase" }>;
 type ClosedResult = Extract<Terminal, { kind: "result" }>;
 type ConfiguredResult = Extract<Terminal, { kind: "configured-result" }>;
 type PlanResult = Extract<Terminal, { kind: "configured-plan" }>;
-type BuildResult = ClosedResult | ConfiguredResult | PlanResult;
+type DiscoveryResult = Extract<Terminal, { kind: "configured-discovery" }>;
+type BuildResult = ClosedResult | ConfiguredResult | PlanResult | DiscoveryResult;
 const resultKind: Record<Request["kind"], BuildResult["kind"]> = {
   run: "result",
   "run-configured": "configured-result",
   "plan-configured": "configured-plan",
+  "discover-configured": "configured-discovery",
 };
 const invalidRequest: Record<Request["kind"], string> = {
   run: "Expected string project sources and maxRounds between 1 and 1024",
@@ -43,6 +47,7 @@ const invalidRequest: Record<Request["kind"], string> = {
     "Expected an absolute configured project, unique owned paths, a revision and maxRounds between 1 and 1024",
   "plan-configured":
     "Expected a selected configured project, unique owned paths and an optional checked source candidate",
+  "discover-configured": "Expected an absolute source file for native default-project discovery",
 };
 
 function terminal(reply: Terminal): BuildResult {
@@ -180,6 +185,16 @@ export async function runConfiguredPlan({
   };
 }
 
+/** Ask the stock native project service to resolve this lexical file's default
+ * configured project before the supervisor reads its ownership record. */
+export async function discoverConfiguredProject(
+  entry: string,
+  controls: WorkerControls = {},
+): Promise<string> {
+  const reply = await supervise({ v: 1, kind: "discover-configured", entry }, controls, true);
+  return reply.config;
+}
+
 function supervise(
   request: Run,
   controls: WorkerControls,
@@ -195,14 +210,19 @@ function supervise(
   controls: WorkerControls,
   logToStderr: boolean,
 ): Promise<PlanResult>;
+function supervise(
+  request: ConfiguredDiscoveryRun,
+  controls: WorkerControls,
+  logToStderr: boolean,
+): Promise<DiscoveryResult>;
 async function supervise(
   request: Request,
   { timeoutMs = DEFAULT_TIMEOUT_MS, signal }: WorkerControls,
   logToStderr: boolean,
 ): Promise<BuildResult> {
   const kind = request.kind;
-  const configured = request.kind !== "run";
-  const entry = configured ? request.config : request.entry;
+  const configured = kind === "run-configured" || kind === "plan-configured";
+  const entry = "config" in request ? request.config : request.entry;
   const expected = resultKind[kind];
   if (process.env[workerMarker] === "1") {
     throw new Error(
@@ -272,13 +292,19 @@ async function supervise(
       return;
     }
     if (msg.kind === "phase") {
-      if (request.kind === "plan-configured") {
-        stop(new Error(`${where()}: invalid macro progress from a configured planner`));
+      if (request.kind === "plan-configured" || request.kind === "discover-configured") {
+        stop(new Error(`${where()}: invalid macro progress from a nonexecuting project worker`));
       } else {
         site = msg.site;
       }
     } else if (msg.kind !== "failure" && msg.kind !== expected) {
       stop(new Error(`${where()}: invalid build worker result profile`));
+    } else if (
+      msg.kind === "configured-discovery" &&
+      request.kind === "discover-configured" &&
+      msg.entry !== request.entry
+    ) {
+      stop(new Error(`${where()}: configured discovery returned a different source file`));
     } else if (
       msg.kind === "configured-plan" &&
       request.kind === "plan-configured" &&
@@ -395,7 +421,25 @@ async function execute(message: unknown) {
   }
   let reply: Terminal;
   try {
-    if (message.kind === "plan-configured") {
+    if (message.kind === "discover-configured") {
+      const entry = message.entry;
+      if (!statSync(entry, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`${entry}: source file does not exist.`);
+      }
+      // This is the same default-project mechanism the native editor uses. A
+      // nearer excluding config can lead to an inferred project even when a
+      // distant explicit project includes the file; don't guess a parent.
+      const { API } = await import("typescript/sync");
+      using api = new API({ runExternalCode: true });
+      using snapshot = api.createSnapshot({ openFiles: [entry], ensurePrograms: true });
+      const selected = snapshot.getDefaultProjectForFile(entry);
+      if (!selected?.configFileName || !selected.program.getSourceFile(entry)) {
+        throw new Error(
+          `${entry}: no native configured default project. Specify -p <config> or --root <directory> for closed input.`,
+        );
+      }
+      reply = { v: 1, kind: "configured-discovery", entry, config: selected.configFileName };
+    } else if (message.kind === "plan-configured") {
       const { planConfigured } = await import("./configured-project.ts");
       const plan = planConfigured(
         {

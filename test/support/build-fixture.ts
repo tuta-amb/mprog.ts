@@ -31,8 +31,8 @@ export function buildFixture(t: TestContext, sources: Readonly<Record<string, st
   }
   return {
     root: dir,
-    build: (env?: NodeJS.ProcessEnv) => run([cli, "build", "main.ts"], env),
-    expand: () => run([cli, "expand", "main.ts"]),
+    build: (env?: NodeJS.ProcessEnv) => run([cli, "build", "main.ts", "--root", "."], env),
+    expand: () => run([cli, "expand", "main.ts", "--root", "."]),
     app: () => run(["dist/main.js"]),
   };
 }

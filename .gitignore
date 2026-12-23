@@ -5,6 +5,7 @@ out/
 *.vsix
 .ts-macros-cache/
 .DS_Store
+.mprog/
 .mprog-build-*/
 .mprog-previous-dist-*/
 # Workspace-local, explicitly trusted Helix settings (see editors/helix).

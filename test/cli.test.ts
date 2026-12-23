@@ -59,15 +59,15 @@ test("compiles a user-defined macro from disk; check and expand do not write", (
     join(cwd, "main.ts"),
     'import { twice as times } from "./times.tmacro" with { type: "macro" };\nexport const answer = times(times(3));',
   );
-  const check = run(cwd, "check", "main.ts");
+  const check = run(cwd, "check", "main.ts", "--root", ".");
   assert.equal(check.status, 0, check.stderr);
   assert.equal(existsSync(join(cwd, "dist")), false);
-  const expanded = run(cwd, "expand", "main.ts");
+  const expanded = run(cwd, "expand", "main.ts", "--root", ".");
   assert.equal(expanded.status, 0, expanded.stderr);
   assert.match(expanded.stdout, /answer/);
   assert.doesNotMatch(expanded.stdout, /\.tmacro|quote\s*\{/);
   assert.equal(existsSync(join(cwd, "dist")), false);
-  const built = run(cwd, "build", "main.ts", "--out-dir", "result");
+  const built = run(cwd, "build", "main.ts", "--root", ".", "--out-dir", "result");
   assert.equal(built.status, 0, built.stderr);
   const output = readFileSync(join(cwd, "result/main.js"), "utf8");
   assert.doesNotMatch(output, /\.tmacro|Reflect\.Quote|type:\s*"macro"/);
@@ -85,7 +85,7 @@ test("build leaves existing output untouched on a type error", (t) => {
   mkdirSync(join(cwd, "dist"));
   writeFileSync(join(cwd, "dist/main.js"), "before");
   writeFileSync(join(cwd, "main.ts"), 'export const n: number = "incorrect";');
-  const r = run(cwd, "build", "main.ts");
+  const r = run(cwd, "build", "main.ts", "--root", ".");
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /2322|not assignable/);
   assert.doesNotMatch(r.stderr, /\n\s+at /);
@@ -96,7 +96,7 @@ test("refuses symlink output directories and does not follow linked source trees
   const external = project(t);
   writeFileSync(join(cwd, "main.ts"), "export const n = 1;");
   symlinkSync(external, join(cwd, "dist"), "dir");
-  const r = run(cwd, "build", "main.ts");
+  const r = run(cwd, "build", "main.ts", "--root", ".");
   assert.notEqual(r.status, 0);
   assert.equal(existsSync(join(external, "main.js")), false);
 });
@@ -108,7 +108,7 @@ test("the real validator project narrows unknown and checks each array member at
   for (const name of ["macros.tmacro", "main.ts"]) {
     writeFileSync(join(cwd, name), readFileSync(join(fixture, name)));
   }
-  const built = run(cwd, "build", "main.ts");
+  const built = run(cwd, "build", "main.ts", "--root", ".");
   assert.equal(built.status, 0, built.stderr);
   const js = readFileSync(join(cwd, "dist/main.js"), "utf8");
   assert.doesNotMatch(js, /\.tmacro|getTypeArg|plusOne|Reflect\.Quote|~\{/);

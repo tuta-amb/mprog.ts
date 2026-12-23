@@ -181,7 +181,7 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
       process.stdout.write(JSON.stringify(app.default));`;
       await writeFile(oracle, 'import {value} from "./select.mjs"; process.stdout.write(value);');
       await writeFile(launcher, apiSource);
-      const cliArgs = [join(installed, bin), "build", "app.ts"];
+      const cliArgs = [join(installed, bin), "build", "app.ts", "--root", "."];
       let buildId = 0;
       async function observation(job, cli) {
         if (!cli) {
@@ -245,7 +245,7 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
           join(dir, "sync.ts"),
           'import {moduleCondition,hostPid} from "./observe.tmacro" with {type:"macro"}; export default [moduleCondition(),hostPid()];',
         );
-        const job = run([...flags, join(installed, bin), "build", "sync.ts"], env);
+        const job = run([...flags, join(installed, bin), "build", "sync.ts", "--root", "."], env);
         const emitted = await import(pathToFileURL(join(dir, "dist/sync.js")).href);
         check(job, emitted.default, "off");
       });
@@ -293,12 +293,16 @@ export async function checkInstalledWorker(t, { consumer, installed, work, npm, 
       const logging =
         'declare const process:{getBuiltinModule(name:"node:fs"):{writeSync(fd:number,text:string):void}}; const fs=process.getBuiltinModule("node:fs"); fs.writeSync(1,"raw stdout\\n"); fs.writeSync(2,"raw stderr\\n");';
       function command(verb) {
-        const p = spawnSync(process.execPath, [join(installed, bin), verb, "app.ts"], {
-          cwd: dir,
-          encoding: "utf8",
-          timeout: 30_000,
-          windowsHide: true,
-        });
+        const p = spawnSync(
+          process.execPath,
+          [join(installed, bin), verb, "app.ts", "--root", "."],
+          {
+            cwd: dir,
+            encoding: "utf8",
+            timeout: 30_000,
+            windowsHide: true,
+          },
+        );
         assert.ifError(p.error);
         return p;
       }

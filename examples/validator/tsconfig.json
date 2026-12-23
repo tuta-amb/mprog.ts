@@ -1,5 +1,12 @@
 {
-  "compilerOptions": { "strict": true, "target": "es2023", "module": "nodenext", "noEmit": true },
+  "compilerOptions": {
+    "strict": true,
+    "target": "es2023",
+    "module": "nodenext",
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": []
+  },
   "contentMappers": [{ "package": "../..", "extensions": [".tmacro"] }],
   "include": ["main.ts", "*.tmacro"]
 }

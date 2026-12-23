@@ -37,11 +37,23 @@ npm run build
 node dist/cli.js expand examples/validator/main.ts
 ```
 
-`expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` emits JavaScript. **All three commands execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
+`expand` prints only checked TypeScript to stdout. Macro logs, including direct writes to stdout, go to stderr; a failed expansion prints no source. `check` validates without writing application output. `build` respects `noEmit` and `emitDeclarationOnly`; otherwise it publishes the native project output. **All three commands execute trusted macro code.** The separate TypeScript editor mapper reads and projects source without invoking builders.
 
-Each explicit build runs in a fresh, noninteractive Node process. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
+Each expansion runs in one fresh, noninteractive Node process. Configured native planning and publication checks use separate processes and never rerun builders. Stop a CLI build with Ctrl+C, set a whole-build deadline with `--timeout-ms 30000`, or pass `{ signal, timeoutMs }` to `compileProject`. The default deadline is 120 seconds; cancellation before publication leaves the last good outputs untouched. A deadline error identifies the last observed enclosing macro call when available, not necessarily the deepest active function.
 
 This is not a sandbox. Macros have the build user's permissions and must finish their own external tools before returning. A deliberately detached or unjoined process can outlive its builder and keep a captured log stream open. Compose builders directly rather than starting a second explicit build inside one. Workers inherit `NODE_OPTIONS` and preserve explicit Node `--conditions`/`-C` labels, along with the switches controlling the built-in `node-addons` and `module-sync` conditions. Launcher eval, debugger and loader arguments are not replayed. Node configuration files are not supported for worker launches.
+
+## Choose a project
+
+`mprog check -p ./tsconfig.json` checks **all** configured roots. `mprog build -p .` also publishes the application to `compilerOptions.outDir`. For `mprog expand src/app.ts` (or `build` / `check` with a source path), TypeScript selects the file’s default project, as in the editor. An inferred or excluded file is not silently compiled with another project’s settings. Choose a config explicitly, or use `mprog build standalone.ts --root .` for the closed-input profile. Only that profile accepts a CLI `--out-dir`. The in-memory `compileProject({ entry, files })` API stays closed.
+
+Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
+
+```json
+{ "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }] }
+```
+
+Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds and maps for transformed files currently give diagnostics rather than partial output. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 
 ## Choose what runs when
 
@@ -102,6 +114,6 @@ JavaScript, TypeScript, JSON and YAML use two spaces and a 100-column line width
 
 The package build replaces the repository’s generated `dist/` only after TypeScript compiles successfully. Keep hand-written files elsewhere. An unmarked pre-existing `dist/` is preserved at the path printed by the build; a symlink at `dist/` is refused. This does not change the application CLI’s output directory.
 
-The driver currently targets closed projects. Do not assume it can adopt an arbitrary monorepo configuration, infer every reflected type, safely execute third-party builders, or install a production editor extension. The [architecture](docs/design/architecture.md) explains the intended boundaries; the complete public language is in the [specification](docs/SPEC.md).
+The project profile does not implement every monorepo build mode, reflection cannot name every type, and third-party builders are not sandboxed. The [architecture](docs/design/architecture.md) explains the intended boundaries; the complete public language is in the [specification](docs/SPEC.md).
 
 Released into the public domain under the [Unlicense](LICENSE).

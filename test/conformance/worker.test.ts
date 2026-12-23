@@ -391,7 +391,7 @@ test("a real CLI wall deadline preserves the last good build and unrelated files
   writeFileSync(definition, `${meta} export function outer(): Quote<number> {return quote {42};}`);
   const opts = { cwd: dir, encoding: "utf8" as const, timeout: 25_000, windowsHide: true };
   const start = performance.now();
-  const good = spawnSync(process.execPath, [cli, "build", "main.ts"], opts);
+  const good = spawnSync(process.execPath, [cli, "build", "main.ts", "--root", "."], opts);
   // Account for a cold native compiler on slower hosted runners. Success below
   // requires proof that the actual initializer reached its blocking child.
   const timeoutMs = Math.min(22_000, Math.max(8000, Math.ceil((performance.now() - start) * 3)));
@@ -414,7 +414,7 @@ test("a real CLI wall deadline preserves the last good build and unrelated files
   writeFileSync(join(dir, "continue"), "");
   const job = spawn(
     process.execPath,
-    [cli, "build", "main.ts", "--timeout-ms", String(timeoutMs)],
+    [cli, "build", "main.ts", "--root", ".", "--timeout-ms", String(timeoutMs)],
     {
       cwd: dir,
       stdio: ["ignore", "pipe", "pipe"],

@@ -15,17 +15,17 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { runBuild } from "./build-worker.ts";
 import { DEFAULT_TIMEOUT_MS, validTimeout } from "./worker-protocol.ts";
 
-const HELP = `Usage: mprog <build|check|expand> <entry.ts> [options]
+const HELP = `Usage: mprog <build|check|expand> <source> [options]
        mprog <build|check> -p <config-or-directory>
        mprog expand <source> -p <config-or-directory>
 
-  build   Type-check, expand macros, and emit JavaScript under --out-dir
+  build   Check and expand the project, then publish its configured outputs
   check   Check macro definitions, invocations, and expanded code; write nothing
   expand  Print the fully expanded TypeScript entry to stdout; write nothing
 
-  -p, --project <path>    Select one native configured project
-  --root <directory>      Source root (default: directory containing entry)
-  --out-dir <directory>   Output directory within source root (default: dist)
+  -p, --project <path>    Select a project (otherwise use the source's native default)
+  --root <directory>      Use explicit closed inputs rooted here, without a tsconfig
+  --out-dir <directory>   Closed inputs only: output under --root (default: dist)
   --max-rounds <number>   Maximum expansion passes before reporting an error
   --timeout-ms <number>   Whole checked-build deadline (default: ${DEFAULT_TIMEOUT_MS} ms)
   -h, --help              Show this help
@@ -93,8 +93,27 @@ function options(argv: string[]) {
       timeoutMs,
     };
   }
+  const root = flags.get("--root");
+  if (!root) {
+    if (!entry || !/\.(?:[cm]?ts|tsx)$/u.test(entry) || /\.d\.[cm]?ts$/u.test(entry)) {
+      throw new UsageError("Specify a TypeScript application source or select a config with -p.");
+    }
+    if (flags.has("--out-dir")) {
+      throw new UsageError(
+        "Use compilerOptions.outDir for a project, or pass --root for closed inputs.",
+      );
+    }
+    return {
+      profile: "configured" as const,
+      command: command as Command,
+      project: undefined,
+      entry,
+      maxRounds,
+      timeoutMs,
+    };
+  }
   if (!entry?.endsWith(".ts") || entry.endsWith(".d.ts")) {
-    throw new UsageError("Specify a .ts entry file.");
+    throw new UsageError("Closed inputs require a .ts entry file.");
   }
   if (flags.has("--out-dir") && command !== "build") {
     throw new UsageError("--out-dir is only valid with build.");
@@ -104,7 +123,7 @@ function options(argv: string[]) {
     timeoutMs,
     command: command as Command,
     entry: resolve(entry),
-    root: resolve(flags.get("--root") ?? dirname(entry)),
+    root: resolve(root),
     outDir: flags.get("--out-dir") ?? "dist",
     maxRounds,
   };

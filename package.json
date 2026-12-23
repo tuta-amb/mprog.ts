@@ -68,7 +68,7 @@
     "test:conformance": "npm run build && node --test --test-concurrency=1 \"test/conformance/**/*.test.ts\"",
     "test:cli": "node --test --test-concurrency=1 test/cli.test.ts",
     "test:pack": "node --test --test-concurrency=1 test/pack.test.mjs",
-    "demo": "node src/cli.ts build examples/validator/main.ts && node examples/validator/dist/main.js",
+    "demo": "npm run build && node dist/cli.js build -p examples/validator && node examples/validator/dist/main.js",
     "prepack": "npm run build",
     "check:example": "npm run build && tsc -p examples/validator/tsconfig.json --runExternalCode --noEmit"
   },

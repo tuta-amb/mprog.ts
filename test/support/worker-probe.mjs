@@ -63,7 +63,7 @@ export function tryNested(dir, cli, api) {
   const options = { cwd: dir, encoding: "utf8", timeout: 15_000, windowsHide: true };
   // An ordinary helper process inherits the worker marker. Do not reach into
   // the compiler to fabricate it; the same code outside a build is allowed.
-  const check = spawnSync(process.execPath, [cli, "check", "nested.ts"], options);
+  const check = spawnSync(process.execPath, [cli, "check", "nested.ts", "--root", "."], options);
   const call = spawnSync(
     process.execPath,
     [

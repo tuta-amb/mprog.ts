@@ -119,6 +119,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   );
   const bin = join(installed, "dist", "cli.js");
   assert.equal(node([bin, "expand", source, "-p", configured], work), ordinary);
+  assert.equal(node([bin, "expand", source], work), ordinary);
   assert.equal(existsSync(join(configured, "out")), false);
   node([bin, "build", "-p", configured], work);
   assert.equal(
@@ -203,7 +204,8 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
         lib: ["ES2022"],
         skipLibCheck: false,
         module: "nodenext",
-        noEmit: true,
+        rootDir: ".",
+        outDir: "dist",
         types: [],
       },
       include: ["*.ts", "*.tmacro"],
@@ -214,7 +216,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
   // Only the shipped mapper is allowed to run. tsc itself is installed *here*,
   // as a locked runtime dependency of the tarball, never read from the checkout.
   const nativeTsc = join(consumer, "node_modules/typescript/bin/tsc");
-  node([nativeTsc, "-p", ".", "--runExternalCode", "--pretty", "false"], consumer);
+  node([nativeTsc, "-p", ".", "--runExternalCode", "--noEmit", "--pretty", "false"], consumer);
   await rm(join(consumer, "api.types.ts"));
   npm(["exec", "--offline", "--", "mprog", "build", "main.ts"], consumer);
   const emitted = await readFile(join(consumer, "dist/main.js"), "utf8");

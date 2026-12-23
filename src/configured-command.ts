@@ -1,6 +1,10 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { runConfiguredBuild, runConfiguredPlan } from "./build-worker.ts";
+import {
+  discoverConfiguredProject,
+  runConfiguredBuild,
+  runConfiguredPlan,
+} from "./build-worker.ts";
 import {
   checkProjectOutputRoot,
   publishProjectOutputs,
@@ -8,15 +12,20 @@ import {
 } from "./project-publication.ts";
 import { DEFAULT_TIMEOUT_MS } from "./worker-protocol.ts";
 
-export interface ConfiguredCommand {
+interface Command {
   readonly command: "check" | "build" | "expand";
-  readonly project: string;
-  readonly entry?: string;
   readonly maxRounds?: number;
   readonly timeoutMs?: number;
 }
 
-/** Only an explicit configured invocation uses the disk project host. */
+type ConfiguredCommand = Command &
+  (
+    | { readonly project: string; readonly entry?: string }
+    | { readonly project?: undefined; readonly entry: string }
+  );
+
+/** The selected lexical config is pinned once. All authoritative native work
+ * afterward uses its ownership mask, including membership of a positional file. */
 export async function runConfigured(
   request: ConfiguredCommand,
   signal: AbortSignal,
@@ -34,12 +43,19 @@ export async function runConfigured(
     return ms;
   }
   remaining();
-  const path = resolve(request.project);
-  const selected = statSync(path).isDirectory() ? join(path, "tsconfig.json") : path;
+  const entry = request.entry && resolve(request.entry);
+  function selectExplicit(path: string) {
+    const lexical = resolve(path);
+    return statSync(lexical).isDirectory() ? join(lexical, "tsconfig.json") : lexical;
+  }
+  const selected =
+    request.project !== undefined
+      ? selectExplicit(request.project)
+      : await discoverConfiguredProject(resolve(request.entry), { signal, timeoutMs: remaining() });
   const owner = readProjectOwnership(selected);
   const admission = {
     config: owner.config,
-    entry: request.entry && resolve(request.entry),
+    entry,
     build: request.command === "build",
     removedPaths: owner.removedPaths,
     signal,

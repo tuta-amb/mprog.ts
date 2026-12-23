@@ -555,7 +555,15 @@ test("G01/G02: the real CLI preserves ASI while compiling expression and stateme
   );
   const run = (...args: string[]) =>
     spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", timeout: 30_000 });
-  const build = run(join(repo, "src/cli.ts"), "build", "main.ts", "--out-dir", "result");
+  const build = run(
+    join(repo, "src/cli.ts"),
+    "build",
+    "main.ts",
+    "--root",
+    ".",
+    "--out-dir",
+    "result",
+  );
   assert.equal(build.status, 0, build.error?.message ?? build.stderr);
   const js = readFileSync(join(root, "result/main.js"), "utf8");
   assert.doesNotMatch(js, /mprog\.ts\/meta|reader\.tmacro/);
