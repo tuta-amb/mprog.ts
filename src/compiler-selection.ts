@@ -56,6 +56,17 @@ interface Insertion {
   readonly at: number;
   readonly text: string;
 }
+function receiverBase(value: ast.Expression) {
+  let n = value;
+  while (
+    ast.isParenthesizedExpression(n) ||
+    ast.isPropertyAccessExpression(n) ||
+    ast.isElementAccessExpression(n)
+  ) {
+    n = n.expression;
+  }
+  return n;
+}
 /** Ask native CFA which initializer or later assignment really reached the
  * read. Only split an unannotated standalone `let x = earlierLexicalName`.
  * This pure, distinct, already initialized lexical read cannot observe x's
@@ -69,9 +80,18 @@ function evolvingLets(call: Consumer, checker: Checker): Insertion[] {
   }
   const seen = new Set<ast.VariableDeclaration>();
   const edits: Insertion[] = [];
-  for (let d = variable(callee.expression, checker); d?.initializer && !seen.has(d); ) {
+  for (
+    let d = variable(receiverBase(callee.expression), checker);
+    d?.initializer && !seen.has(d);
+  ) {
     seen.add(d);
-    const source = variable(d.initializer, checker);
+    const kind = d.parent.flags & ast.NodeFlags.BlockScoped;
+    // Looking *through* a const property read only locates a possible let:
+    // never split a getter, computed index or other non-lexical initializer.
+    const source = variable(
+      kind === ast.NodeFlags.Const ? receiverBase(d.initializer) : d.initializer,
+      checker,
+    );
     const statement = d.parent.parent;
     if (
       !source ||
@@ -81,7 +101,6 @@ function evolvingLets(call: Consumer, checker: Checker): Insertion[] {
     ) {
       break;
     }
-    const kind = d.parent.flags & ast.NodeFlags.BlockScoped;
     if (kind === ast.NodeFlags.Let) {
       if (
         d.type ||
@@ -318,14 +337,114 @@ function definiteOwner(
   return true;
 }
 
+interface AuthoredSelection {
+  readonly origin: string;
+  readonly declaration: string;
+}
+interface InputSite {
+  readonly file: string;
+  readonly start: number;
+  readonly end: number;
+  readonly kind: ast.SyntaxKind;
+}
+
+// Coordinates are compared only in byte-identical reopens of the original
+// project. Neither a native type ID nor a checker escapes its snapshot.
+function coordinate(node: ast.Node) {
+  return JSON.stringify([node.getSourceFile().fileName, node.kind, node.getStart(), node.end]);
+}
+
+function outerType(node: ast.Node) {
+  let n = node;
+  while (ast.isParenthesizedTypeNode(n.parent)) {
+    n = n.parent;
+  }
+  return n;
+}
+
+/** Read the path of the actual native signature in the generated type, not
+ * the source spelling of the call (which may be through an alias). A return
+ * type, union or computed symbol isn't a simple property path. Unknown paths
+ * require an unsealed check; they are not proof of a deliberately other input. */
+function memberPath(d: ast.Node, type: ast.TypeNode, checker: Checker) {
+  let member = ast.isFunctionTypeNode(d) ? outerType(d).parent : d;
+  const path: string[] = [];
+  while (ast.isMethodSignatureDeclaration(member) || ast.isPropertySignatureDeclaration(member)) {
+    const symbol = checker.getSymbolAtLocation(member.name);
+    if (
+      !symbol ||
+      ast.isComputedPropertyName(member.name) ||
+      !ast.isTypeLiteralNode(member.parent)
+    ) {
+      return;
+    }
+    path.push(symbol.name);
+    const parent = outerType(member.parent);
+    if (parent === type) {
+      return path.reverse();
+    }
+    if (!ast.isPropertySignatureDeclaration(parent.parent) || parent.parent.type !== parent) {
+      return;
+    }
+    member = parent.parent;
+  }
+}
+
+/** Ask the original caller's checker about just the selected member of just
+ * the argument actually copied. Even a recursive type costs at most one
+ * lookup per step in this finite path. Never enumerate unrelated siblings. */
+function canSelect(site: InputSite, path: readonly string[], wanted: string, original: Native) {
+  const source = original.program.getSourceFile(site.file);
+  if (!source) {
+    return true;
+  }
+  for (
+    let n: ast.Node | undefined = ast.getTokenAtPosition(source, site.start);
+    n && n.getStart() === site.start;
+    n = n.parent
+  ) {
+    if (n.kind !== site.kind || n.end !== site.end) {
+      continue;
+    }
+    let type = original.checker.getTypeAtLocation(n);
+    for (const name of path) {
+      if (type.isUnionType() || type.isIntersectionType()) {
+        return true;
+      }
+      const next = original.checker.getTypeOfPropertyOfType(type, name);
+      if (!next || next.isErrorType()) {
+        return true;
+      }
+      type = next;
+    }
+    // A combined call signature can expose only the first constituent. It
+    // cannot prove that the other argument was deliberately selected.
+    if (type.isUnionType() || type.isIntersectionType()) {
+      return true;
+    }
+    const signatures = original.checker.getSignaturesOfType(type, SignatureKind.Call);
+    return (
+      !signatures.length ||
+      signatures.some((signature) => {
+        const decl = signature.declaration?.resolve();
+        return (
+          !decl || original.checker.isUnknownSignature(signature) || coordinate(decl) === wanted
+        );
+      })
+    );
+  }
+  return true;
+}
+
 /** Check selected native callables at *surviving* uses. An object result's
  * structural type may replace its authored method by a signature in an
  * erased TypeScript cast. Only an actually selected compiler-certified seal
  * needs a second native view; no source-level points-to graph is needed. */
 export class NativeSelections {
   readonly #ledger: CaptureLedger;
-  readonly #args = new Map<string, ReadonlySet<string>>();
-  readonly #calls = new Map<string, string>();
+  readonly #args = new Map<string, InputSite>();
+  readonly #calls = new Map<string, AuthoredSelection>();
+  #reopen?: () => Snapshot;
   #sources: readonly string[] | undefined;
   constructor(ledger: CaptureLedger) {
     this.#ledger = ledger;
@@ -341,37 +460,6 @@ export class NativeSelections {
     const b = this.#original(node, node.end - 1);
     return a && b ? JSON.stringify([a, b]) : undefined;
   }
-  recordArguments(calls: Iterable<ast.CallExpression>, checker: Checker) {
-    for (const call of calls) {
-      for (const arg of call.arguments) {
-        const key = this.#argument(arg);
-        if (!key || this.#ledger.declarationOrigin(arg)?.generation !== 0 || this.#args.has(key)) {
-          continue;
-        }
-        const type = checker.getTypeAtLocation(arg);
-        const objects = type.getSymbol()?.declarations;
-        const methods = new Set<string>();
-        this.#args.set(key, methods);
-        if (!objects?.some((h) => h.kind === ast.SyntaxKind.ObjectLiteralExpression)) {
-          continue;
-        }
-        for (const p of checker.getPropertiesOfType(type)) {
-          const prop = checker.getTypeOfPropertyOfType(type, p.name);
-          if (!prop) {
-            continue;
-          }
-          for (const sig of checker.getSignaturesOfType(prop, SignatureKind.Call)) {
-            const d = sig.declaration?.resolve();
-            const own = d && owner(d);
-            const id = d && this.#original(d);
-            if (id && own && objects.some((h) => h.resolve() === own)) {
-              methods.add(id);
-            }
-          }
-        }
-      }
-    }
-  }
   receiver(operand: ast.Expression) {
     for (let value = operand; ; value = value.expression) {
       if (ast.isAsExpression(value)) {
@@ -382,13 +470,20 @@ export class NativeSelections {
         }
       }
       const key = this.#argument(value);
-      const methods = key ? this.#args.get(key) : undefined;
-      if (methods || !ast.isParenthesizedExpression(value)) {
-        return methods?.size ? methods : undefined;
+      if (key && this.#args.has(key)) {
+        return key;
+      }
+      if (!ast.isParenthesizedExpression(value)) {
+        return;
       }
     }
   }
-  rememberProject(projectSources: () => readonly ast.SourceFile[], checker: Checker) {
+  rememberProject(
+    projectSources: () => readonly ast.SourceFile[],
+    markedCalls: () => readonly ast.CallExpression[],
+    checker: Checker,
+    reopen: () => Snapshot,
+  ) {
     if (this.#sources) {
       return;
     }
@@ -402,7 +497,7 @@ export class NativeSelections {
         const ref = d && owner(d) && this.#original(d);
         const key = ref && this.#original(node, position(node));
         if (ref && key) {
-          this.#calls.set(key, ref);
+          this.#calls.set(key, { origin: ref, declaration: coordinate(d) });
         }
       }
       node.forEachChild(visit);
@@ -412,15 +507,38 @@ export class NativeSelections {
         visit(source);
       }
     }
+    if (this.#calls.size) {
+      this.#reopen = reopen;
+      // All original marked applications, including discarded children, are
+      // present before the first builder. A later copy inherits this origin.
+      for (const call of markedCalls()) {
+        for (const arg of call.arguments) {
+          const key = this.#argument(arg);
+          if (key && this.#ledger.declarationOrigin(arg)?.generation === 0) {
+            this.#args.set(key, {
+              file: arg.getSourceFile().fileName,
+              start: arg.getStart(),
+              end: arg.end,
+              kind: arg.kind,
+            });
+          }
+        }
+      }
+    }
   }
-  #assertion(d: ast.Node) {
-    const methods = this.#ledger.sealedReceiver(d);
-    if (!methods) {
+  #assertion(d: ast.Node, checker: Checker, wanted: AuthoredSelection, original: () => Native) {
+    const key = this.#ledger.sealedReceiver(d);
+    if (!key) {
       return;
     }
     for (let n: ast.Node | undefined = d; n; n = n.parent) {
       if (ast.isAsExpression(n) && n.type.getStart() <= d.getStart() && d.end <= n.type.end) {
-        return { cast: n, methods };
+        const site = this.#args.get(key);
+        const path = memberPath(d, n.type, checker);
+        return {
+          cast: n,
+          check: !site || !path || canSelect(site, path, wanted.declaration, original()),
+        };
       }
     }
     throw new Error("Missing the native type of a certified result seal");
@@ -432,18 +550,22 @@ export class NativeSelections {
     program: Program,
     open: (views: ReadonlyMap<string, string>) => Snapshot,
   ) {
-    if (!this.#calls.size) {
+    const reopen = this.#reopen;
+    if (!reopen) {
       return;
     }
-    const groups = new Map<ast.AsExpression, { call: Consumer; expected: string }[]>();
+    using lifetime = new DisposableStack();
+    let authored: Native | undefined;
+    const original = () => (authored ??= firstProject(lifetime.use(reopen())));
+    const groups = new Map<ast.AsExpression, { call: Consumer; expected: AuthoredSelection }[]>();
     const visit = (node: ast.Node) => {
       if (isConsumer(node)) {
         const key = this.#original(node, position(node));
         const expected = key && this.#calls.get(key);
         if (expected) {
           const d = checker.getResolvedSignature(node).declaration?.resolve();
-          const seal = d && this.#assertion(d);
-          if (seal?.methods.has(expected)) {
+          const seal = d && this.#assertion(d, checker, expected, original);
+          if (seal?.check) {
             const group = groups.get(seal.cast) ?? [];
             group.push({ call: node, expected });
             groups.set(seal.cast, group);
@@ -487,17 +609,17 @@ export class NativeSelections {
             if (!d) {
               break;
             }
-            if (this.#original(d) === expected) {
+            if (this.#original(d) === expected.origin) {
               exact = !current.program
                 .getSemanticDiagnostics(source.fileName)
                 .some((diag) => target && target.getStart() <= diag.pos && diag.pos < target.end);
               break;
             }
-            const deeper = this.#assertion(d);
+            const deeper = this.#assertion(d, current.checker, expected, original);
             if (!deeper) {
               break;
             }
-            if (!deeper.methods.has(expected)) {
+            if (!deeper.check) {
               // The chosen child returned a different capture; the other
               // argument's authored method was never its obligation.
               exact = true;
@@ -539,7 +661,7 @@ export class NativeSelections {
             d &&
             !proof.checker.isUnknownSignature(sig) &&
             this.#original(d, d.getSourceFile() === sf ? backward(d.getStart()) : d.getStart()) ===
-              expected &&
+              expected.origin &&
             sameDiagnostics(originalErrors, proof.program.getSemanticDiagnostics(), (f, n) =>
               f === source.fileName ? forward(n) : n,
             ) &&

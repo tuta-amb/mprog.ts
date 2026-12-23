@@ -1041,3 +1041,262 @@ test("native global and module augmentations publish types even with no exports"
     [],
   );
 });
+
+function nativeMixinBases(emitted: Files) {
+  return withNative(emitted, "main.d.ts", ({ program, checker }) => {
+    const source = requireSourceFile(program, absolute("main.d.ts"));
+    return source.statements.filter(ast.isClassDeclaration).map((c) => {
+      const clause = c.heritageClauses?.find((h) => h.token === ast.SyntaxKind.ExtendsKeyword);
+      assert.ok(clause?.types[0] && ast.isExpressionWithTypeArguments(clause.types[0]));
+      const declaration = checker
+        .getSymbolAtLocation(clause.types[0].expression)
+        ?.valueDeclaration?.resolve();
+      assert.ok(declaration && ast.isVariableDeclaration(declaration) && declaration.type);
+      return { name: declaration.name.getText(), start: declaration.getStart() };
+    });
+  });
+}
+
+test("native mixed-in classes retain synthesized base types under their actual heritage bindings", async (t) => {
+  const body = `const base=<T>(v:T)=>class{get value(){return v;}};
+    export const Store_base="reserved" as const; export const answer=two();
+    export class Store extends base("ok" as const){} export class Other extends base(42 as const){}`;
+  const client =
+    'import {Store,Other,Store_base,answer} from "./main.js";const a:"ok"=new Store().value,b:42=new Other().value,c:"reserved"=Store_base,n:number=answer;';
+  const native = declarations({ "main.ts": "declare function two():number;" + body });
+  assert.deepEqual(consume(native, client), []);
+  assert.equal(new Set(nativeMixinBases(native).map((d) => d.start)).size, 2);
+  const files = {
+    "main.ts": marked("two") + body,
+    "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+  };
+  assert.deepEqual(
+    consume(declarations((await compileProject({ entry: "main.ts", files })).expanded), client),
+    [],
+  );
+  const fixture = buildFixture(t, {
+    ...files,
+    "main.ts":
+      files["main.ts"] + ";console.log(new Store().value,new Other().value,Store_base,answer);",
+  });
+  const built = fixture.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(fixture.app().stdout.trim(), "ok 42 reserved 2");
+});
+
+test("erasing a marked import may rename a native mixin helper without changing its base type", async () => {
+  const body =
+    'const mix=<T>(v:T)=>class{readonly value=v;};export class Store extends mix("ok" as const){}';
+  const use = "export const n=Store_base();" + body;
+  const native = declarations({
+    "lib.ts": "export declare function two():number;",
+    "main.ts": 'import {two as Store_base} from "./lib.js";' + use,
+  });
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("two as Store_base") + use,
+      "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+    },
+  });
+  const after = declarations(built.expanded);
+  assert.notEqual(nativeMixinBases(native)[0].name, nativeMixinBases(after)[0].name);
+  const client = 'import {Store,n} from "./main.js";const v:"ok"=new Store().value,k:number=n;';
+  assert.deepEqual(consume(native, client), []);
+  assert.deepEqual(consume(after, client), []);
+});
+
+test("a synthesized mixin base cannot publish a different inherited field after expansion", async () => {
+  const ref = "declare function drop(v:string):number;";
+  const state = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;';
+  const mix = "const mix=()=>class{readonly value=snap;};";
+  for (const [exp, client] of [
+    [
+      "export class Store extends mix(){}",
+      'import {Store} from "./main.js";const v:"active"=new Store().value;',
+    ],
+    [
+      "export default class extends mix(){}",
+      'import Store from "./main.js";const v:"active"=new Store().value;',
+    ],
+  ] as const) {
+    const body = state + mix + exp;
+    assert.deepEqual(consume(declarations({ "main.ts": ref + body }), client), []);
+    assert.ok(
+      consume(declarations({ "main.ts": body.replace('drop(mode="active");', "0;") }), client).some(
+        (d) => d.code === 2322,
+      ),
+    );
+    const build = (keep: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: {
+          "main.ts": marked("drop") + body,
+          "ops.tmacro": `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${keep ? "(~{v},0)" : "0"}};}`,
+        },
+      });
+    await assert.rejects(build(false), /main\.ts:\d+:\d+:.*changed.*published/iu);
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+});
+
+test("an anonymous default factory publishes its actual native return without a synthetic source name", async () => {
+  const body = `export default function<T>(value:T){return new class{readonly field=value;};}`;
+  const client =
+    'import create,{answer} from "./main.js";const v:"ok"=create("ok" as const).field;const n:number=answer;';
+  const source = `export const answer=two();\r\n/* 🌱 */ ${body}`;
+  const ordinary = declarations(
+    { "main.ts": `declare function two():number;\n${source}` },
+    ({ program, checker }) => {
+      const file = requireSourceFile(program, absolute("main.ts"));
+      const declaration = file.statements.find((n) => ast.isFunctionDeclaration(n) && !n.name);
+      assert.ok(declaration && ast.isFunctionDeclaration(declaration));
+      const module = checker.getSymbolAtLocation(file);
+      assert.ok(module);
+      const symbol = checker.getSymbolOfDeclaration(declaration);
+      assert.ok(checker.getExportsOfModule(module).some((s) => s.id === symbol.id));
+    },
+  );
+  assert.deepEqual(consume(ordinary, client), []);
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts": marked("two") + source,
+      "ops.tmacro": `${meta} export function two():Quote<number>{return quote{2};}`,
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), client), []);
+});
+
+test("an anonymous default factory cannot disguise a changed synthetic native return field", async () => {
+  const state = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;\r\n/* 🌱 */';
+  const body = "export default function(){return new class{readonly field=snap;};}";
+  const client = 'import create from "./main.js";const v:"active"=create().field;';
+  assert.deepEqual(
+    consume(
+      declarations({ "main.ts": "declare function drop(v:string):number;" + state + body }),
+      client,
+    ),
+    [],
+  );
+  assert.ok(
+    consume(
+      declarations({ "main.ts": state.replace('drop(mode="active");', "0;") + body }),
+      client,
+    ).some((d) => d.code === 2322),
+  );
+  const build = (preserve: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "main.ts": marked("drop") + state + body,
+        "ops.tmacro": `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${preserve ? "(~{v},0)" : "0"}};}`,
+      },
+    });
+  await assert.rejects(build(false), /main\.ts:\d+:\d+:.*changed.*published/iu);
+  assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+});
+
+const unreadState = 'let mode:"idle"|"active"="idle";drop(mode="active");const snap=mode;';
+// Match the empty module marker that replaces a marked import.
+const unreadRef = "export {};declare function drop(v:string):number;";
+const unreadMacro = (keep: boolean) =>
+  `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${keep ? "(~{v},0)" : "0"}};}`;
+const unreadBuild = (body: string, keep: boolean) =>
+  compileProject({
+    entry: "main.ts",
+    files: { "main.ts": marked("drop") + body, "ops.tmacro": unreadMacro(keep) },
+  });
+
+test("native-unread private helpers do not make their hidden inferred return public", async () => {
+  for (const [name, body] of [
+    ["unused", unreadState + "function unused(){return snap;}"],
+    ["unused", unreadState + "const unused=()=>snap;"],
+    ["unused", unreadState + "export class C{private unused(){return snap;}}"],
+    ["#unused", unreadState + "export class C{#unused(){return snap;}}"],
+    ["unused", `function unused(){${unreadState}return snap;}`],
+  ] as const) {
+    const source = body + "export const answer=42;";
+    const ordinary = declarations({ "main.ts": unreadRef + source }, ({ program }) => {
+      const file = requireSourceFile(program, absolute("main.ts"));
+      assert.ok(
+        program
+          .getSuggestionDiagnostics(file.fileName)
+          .some((d) => d.code === 6133 && file.text.slice(d.pos, d.end) === name),
+        name,
+      );
+    });
+    const bare = declarations({
+      "main.ts": `export {};${source.replace('drop(mode="active");', "0;")}`,
+    });
+    assert.deepEqual(bare, ordinary);
+    const built = await unreadBuild(source, false);
+    assert.deepEqual(declarations(built.expanded), ordinary);
+    assert.deepEqual(consume(ordinary, 'import {answer} from "./main.js";const n:42=answer;'), []);
+  }
+});
+
+test("used private helpers still preserve their published, captured or ordinary native consumer", async (t) => {
+  for (const [expose, client] of [
+    [
+      "function read(){return snap;}export type API=typeof read;",
+      'import type {API} from "./main.js";declare const f:API;const v:"active"=f();',
+    ],
+    [
+      "function read(){return snap;}export type View=ReturnType<typeof read>;",
+      'import type {View} from "./main.js";declare const x:View;const v:"active"=x;',
+    ],
+    [
+      "const read=()=>snap;export function get(){return read;}",
+      'import {get} from "./main.js";const v:"active"=get()();',
+    ],
+    [
+      "export class C{private static read(){return snap;}static get(){return ()=>this.read();}}",
+      'import {C} from "./main.js";const v:"active"=C.get()();',
+    ],
+  ] as const) {
+    const body = unreadState + expose;
+    assert.deepEqual(consume(declarations({ "main.ts": unreadRef + body }), client), []);
+    assert.ok(
+      consume(declarations({ "main.ts": body.replace('drop(mode="active");', "0;") }), client).some(
+        (d) => d.code === 2322,
+      ),
+    );
+    await assert.rejects(unreadBuild(body, false), /changed.*(?:public|return|type)/iu);
+    assert.deepEqual(consume(declarations((await unreadBuild(body, true)).expanded), client), []);
+  }
+  // An unread class *name* says nothing about the side effects of its static
+  // block. This method genuinely escapes without an explicit class read.
+  const staticEscape =
+    unreadState +
+    `const store:{read?:()=>string}={};class Unused {private static read(){return snap;}static{store.read=this.read;}}console.log(store.read?.());export const answer=42;`;
+  declarations({ "main.ts": unreadRef + staticEscape }, ({ program }) => {
+    const source = requireSourceFile(program, absolute("main.ts"));
+    const suggestions = program.getSuggestionDiagnostics(source.fileName);
+    assert.ok(
+      suggestions.some((d) => d.code === 6196 && source.text.slice(d.pos, d.end) === "Unused"),
+    );
+    assert.ok(
+      !suggestions.some((d) => d.code === 6133 && source.text.slice(d.pos, d.end) === "read"),
+    );
+  });
+  await assert.rejects(unreadBuild(staticEscape, false), /changed.*(?:return|type)/iu);
+  const retained = buildFixture(t, {
+    "main.ts": marked("drop") + staticEscape,
+    "ops.tmacro": unreadMacro(true),
+  });
+  const result = retained.build();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(retained.app().stdout.trim(), "active");
+  const selection =
+    unreadState +
+    'function read(){return snap;}declare function take(s:"active"):number;declare function take(s:"idle"):number;take(read());export const answer=42;';
+  await assert.rejects(unreadBuild(selection, false), /changed.*(?:public|return|type)|overload/iu);
+  assert.deepEqual(
+    consume(
+      declarations((await unreadBuild(selection, true)).expanded),
+      'import {answer} from "./main.js";const v:42=answer;',
+    ),
+    [],
+  );
+});

@@ -186,7 +186,39 @@ export function publishedTypes(
         }
       }
     };
-    function bound(name: ast.DeclarationName) {
+    const bases = new Map<ast.VariableDeclaration, ast.HeritageClause | null>();
+    function indexBase(n: ast.ClassDeclaration) {
+      const original = n.name ? exact(n.name)?.parent : anonymousDefault(n);
+      if (!original || !ast.isClassDeclaration(original)) {
+        return;
+      }
+      const clause = (d: ast.ClassDeclaration) =>
+        d.heritageClauses?.find(
+          (h) => h.token === ast.SyntaxKind.ExtendsKeyword && h.types.length === 1,
+        );
+      const owner = clause(original);
+      const base = clause(n)?.types[0];
+      if (!owner || !base || !ast.isExpressionWithTypeArguments(base)) {
+        return;
+      }
+      // A mixin expression can become a declaration-only const. Follow the
+      // emitted extends reference to its actual local declaration, not a
+      // generated suffix or a neighboring source-map segment.
+      const helper = facade.checker
+        .getSymbolAtLocation(base.expression)
+        ?.valueDeclaration?.resolve();
+      if (
+        helper &&
+        helper.getSourceFile() === sourceFile &&
+        ast.isVariableDeclaration(helper) &&
+        helper.type &&
+        !helper.initializer
+      ) {
+        const earlier = bases.get(helper);
+        bases.set(helper, earlier === undefined || earlier === owner ? owner : null);
+      }
+    }
+    function index() {
       if (!indexed) {
         indexed = true;
         const out = facade.checker.getSymbolAtLocation(sourceFile);
@@ -204,12 +236,48 @@ export function publishedTypes(
               pair(facade.checker.getSymbolAtLocation(n), checker.getSymbolAtLocation(at));
             }
           }
+          if (ast.isClassDeclaration(n)) {
+            indexBase(n);
+          }
           n.forEachChild(scan);
         };
         scan(sourceFile);
       }
+    }
+    function bound(name: ast.DeclarationName) {
+      index();
       const symbol = facade.checker.getSymbolAtLocation(name);
       return symbol && owners.get(unalias(facade.checker, symbol).id)?.name;
+    }
+
+    // A nameless default factory can still own a native synthesized return
+    // member. The emitted `default` token has an exact source-map edge; both
+    // declarations must also be actual module exports in their own checker.
+    function anonymousDefault(n: ast.Node): ast.Node | undefined {
+      if (
+        n.parent !== sourceFile ||
+        !(ast.isFunctionDeclaration(n) || ast.isClassDeclaration(n)) ||
+        n.name
+      ) {
+        return;
+      }
+      const token = n.modifiers?.find((m) => m.kind === ast.SyntaxKind.DefaultKeyword);
+      const d = token && exact(token)?.parent;
+      if (
+        !d ||
+        d.kind !== n.kind ||
+        d.parent !== source ||
+        !(ast.isFunctionDeclaration(d) || ast.isClassDeclaration(d)) ||
+        d.name ||
+        !exported.has(checker.getSymbolOfDeclaration(d).id)
+      ) {
+        return;
+      }
+      const module = facade.checker.getSymbolAtLocation(sourceFile);
+      const symbol = facade.checker.getSymbolOfDeclaration(n);
+      return module && facade.checker.getExportsOfModule(module).some((s) => s.id === symbol.id)
+        ? d
+        : undefined;
     }
 
     let valid = true;
@@ -223,17 +291,30 @@ export function publishedTypes(
         ("type" in n && !!n.type) ||
         ("initializer" in n && !!n.initializer);
       let scope = parent;
-      if (name) {
-        const at = exact(name);
+      const anonymous = name ? undefined : anonymousDefault(n);
+      if (name || anonymous) {
+        const at = name && exact(name);
         const mapped = at && namedTypeSite(at) ? at : undefined;
         const def =
-          ast.isVariableDeclaration(n) && ast.isIdentifier(name) && name.text === temporary
+          ast.isVariableDeclaration(n) && name && ast.isIdentifier(name) && name.text === temporary
             ? originalDefault
             : undefined;
-        const owner =
+        let owner: ast.Node | undefined =
           mapped ??
           def ??
-          (!parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
+          anonymous ??
+          (name && !parent && (typed || ast.isModuleDeclaration(n)) ? bound(name) : undefined);
+        let printed = n;
+        if (!owner && ast.isVariableDeclaration(n) && n.type) {
+          index();
+          const base = bases.get(n);
+          if (base) {
+            // The helper's chosen name is private. Its whole native base type,
+            // including constructors and inherited members, is public.
+            owner = base;
+            printed = n.type;
+          }
+        }
         if (owner) {
           scope = {
             owner,
@@ -241,11 +322,11 @@ export function publishedTypes(
               api,
               file,
               source: result.text,
-              kind: n.kind,
-              start: n.getStart(),
-              end: n.end,
+              kind: printed.kind,
+              start: printed.getStart(),
+              end: printed.end,
             },
-            guarded: typed && !mapped && !def,
+            guarded: typed && !mapped && !def && !anonymous,
           };
           fragments.push(scope);
           if (typed && mapped) {

@@ -588,7 +588,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           start: proof.operand.end,
           end,
           text: proof.suffix,
-          receiverMethods: observations.selections.receiver(checked.operand),
+          receiverOrigin: observations.selections.receiver(checked.operand),
         },
       ];
       let operand = checked.operand;
@@ -662,7 +662,12 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     const verifyAlias = attest(plans, active)?.check;
     if (p) {
-      observations.selections.rememberProject(() => live.map(({ parsed }) => parsed), checker);
+      observations.selections.rememberProject(
+        () => live.map(({ parsed }) => parsed),
+        () => plans.flatMap((plan) => [...plan.calls.keys()]),
+        checker,
+        () => open(entries),
+      );
     }
     // Baselines share one lazy proof-only emit snapshot. Only an originally
     // unanchored public type needs a second emission at the final boundary.
@@ -680,8 +685,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     };
     withPublication((read) => {
       for (const plan of plans) {
-        observations.selections.recordArguments(plan.calls.keys(), checker);
-        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read);
+        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read, program);
       }
     });
     if (p || plans.some((plan) => plan.typeQueries.length)) {
