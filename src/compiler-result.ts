@@ -121,29 +121,47 @@ function checkTypeBindings(
       )
     );
   }
-  // A method declared directly in an anonymous record is naturally printed
-  // as a method signature. This does not license substituting another object's
-  // method, or a function property with different native parameter variance.
-  function ownMethod(method: Type, owner: Type) {
+  // Check only callables declared *inside* this particular anonymous record.
+  // Native method parameters are bivariant; a function-valued property is
+  // not interchangeable with one, even when both signatures print alike.
+  function ownCallable(member: Type, owner: Type): "method" | "field" | undefined {
     const container = owner.getSymbol()?.declarations;
-    const members = method.getSymbol()?.declarations;
-    return (
-      !!members?.length &&
-      members.every((d) => {
-        if (
-          d.kind !== ast.SyntaxKind.MethodDeclaration &&
-          d.kind !== ast.SyntaxKind.MethodSignature
-        ) {
-          return false;
-        }
-        const parent = d.resolve()?.parent;
-        return (
-          !!parent &&
-          (ast.isObjectLiteralExpression(parent) || ast.isTypeLiteralNode(parent)) &&
-          container?.some((c) => c.resolve() === parent)
-        );
-      })
-    );
+    let kind: "method" | "field" | undefined;
+    for (const handle of member.getSymbol()?.declarations ?? []) {
+      const node = handle.resolve();
+      if (!node) {
+        return;
+      }
+      const method = ast.isMethodDeclaration(node) || ast.isMethodSignatureDeclaration(node);
+      const item = method ? node : node.parent;
+      if (
+        !method &&
+        !(
+          (ast.isArrowFunction(node) || ast.isFunctionExpression(node)) &&
+          ast.isPropertyAssignment(item) &&
+          item.initializer === node
+        ) &&
+        !(
+          ast.isFunctionTypeNode(node) &&
+          ast.isPropertySignatureDeclaration(item) &&
+          item.type === node
+        )
+      ) {
+        return;
+      }
+      if (
+        !(ast.isObjectLiteralExpression(item.parent) || ast.isTypeLiteralNode(item.parent)) ||
+        !container?.some((c) => c.resolve() === item.parent)
+      ) {
+        return;
+      }
+      const current = method ? "method" : "field";
+      if (kind && current !== kind) {
+        return;
+      }
+      kind = current;
+    }
+    return kind;
   }
   function same(a: Type, b: Type, containers?: readonly [Type, Type]): boolean {
     if (a.isErrorType() || b.isErrorType()) {
@@ -195,12 +213,11 @@ function checkTypeBindings(
     ) {
       return list(a.getTypes(), b.getTypes());
     }
-    if (
-      !(callableRoot && a === wanted && b === printed) &&
-      (!anonymous(a) || !anonymous(b)) &&
-      !(containers && ownMethod(a, containers[0]) && ownMethod(b, containers[1]))
-    ) {
-      return false;
+    if (!(callableRoot && a === wanted && b === printed) && (!anonymous(a) || !anonymous(b))) {
+      const member = containers && ownCallable(a, containers[0]);
+      if (!member || !containers || member !== ownCallable(b, containers[1])) {
+        return false;
+      }
     }
     const members = checker.getPropertiesOfType(a);
     if (

@@ -493,3 +493,30 @@ test("native assignability can hide a recovered member behind a sound-looking ro
   assert.deepEqual(inspect("// @ts-ignore\ntype Bad = {x: Missing};"), recovered);
   assert.deepEqual(inspect("type Bad = {x: Missing};"), { ...recovered, codes: [2304] });
 });
+
+test("native downstream declarations preserve literal widening and anonymous method variance", async () => {
+  const application = `
+    interface Base {score:number}
+    export const text = keep("value"), fixed = keep("value" as const);
+    export const box = keep({score:7, method(arg:Base){return arg.score}, field:(arg:Base)=>arg.score});
+  `;
+  const client = `import {text,fixed,box} from "./main.js";
+    let copy=text;copy="next";
+    let exact=fixed;
+    // @ts-expect-error An explicitly non-widening literal remains fixed across the package boundary.
+    exact="next";
+    type Narrow={score:number,bonus:number};
+    const method:typeof box.method=(v:Narrow)=>v.bonus;
+    // @ts-expect-error A function property is not a bivariant method.
+    const fn:typeof box.field=(v:Narrow)=>v.bonus;`;
+  const native = declarations({ "main.ts": "declare function keep<T>(value:T):T;" + application });
+  assert.deepEqual(consume(native, client), []);
+  const built = await compileProject({
+    entry: "main.ts",
+    files: {
+      "ops.tmacro": meta + "export function keep<T>(value:Quote<T>):Quote<T>{return value;}",
+      "main.ts": marked("keep") + application,
+    },
+  });
+  assert.deepEqual(consume(declarations(built.expanded), client), []);
+});
