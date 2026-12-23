@@ -33,6 +33,22 @@ function mapperSource(sf: ts.SourceFile) {
   return !!sf.contentMapper || !!sf.canonicalSourceFileName || mapperName(sf.fileName);
 }
 
+/** An authored/native-emitted resolution-mode is explicit even if the implied
+ * package mode changes. The compiler still determines its actual mode. */
+function explicitModuleMode(specifier: ts.Node) {
+  let usage = specifier.parent;
+  if (ts.isLiteralTypeNode(usage) && ts.isImportTypeNode(usage.parent)) {
+    usage = usage.parent;
+  }
+  return (
+    ts.isExternalModuleReference(usage) ||
+    ((ts.isImportDeclaration(usage) ||
+      ts.isExportDeclaration(usage) ||
+      ts.isImportTypeNode(usage)) &&
+      !!usage.attributes?.attributes.some((a) => a.name.text === "resolution-mode"))
+  );
+}
+
 function consumerOptions(application: Project): RawCompilerOptions {
   const o = application.program.getCompilerOptions();
   return {
@@ -106,12 +122,14 @@ export function verifyStandaloneDeclarations(
     if (mapperName(name) || (owner && mapperSource(owner))) {
       refuse(`native output ${name} belongs to a compiler-owned macro source`);
     }
+    if (owner) {
+      outputOwners.set(nativeKey(author, name), owner);
+    }
     if (declarationName(name)) {
       if (!owner || owner.isDeclarationFile) {
         refuse(`native declaration ${name} has no ordinary emitting source`);
       }
       roots.push(name);
-      outputOwners.set(nativeKey(author, name), owner);
     }
   }
   if (!roots.length) {
@@ -228,25 +246,60 @@ export function verifyStandaloneDeclarations(
       // the native emitter synthesized but whose provenance is not provable
       // must not certify a different ABI. Related package *subpaths* are not
       // equivalent spellings and do not enter this narrow check. A retained
-      // ordinary external edge must also keep its actual physical owner: two
-      // packages with the same native package ID need not declare the same API.
+      // ordinary edge must also keep its native physical owner (or the native
+      // producer of its prospective emitted file): an author's path alias or
+      // even a package ID is not evidence that two files declare the same API.
       const owner =
         outputOwners.get(nativeKey(author, sf.fileName)) ??
         authorFiles.get(physicalKey(author, sf.fileName));
       const sourceName = sf.fileName;
+      type Resolution = { resolvedFileName: string };
+      const modeChanged =
+        owner &&
+        author.getSourceFileMetadata(owner.fileName)?.impliedNodeFormat !==
+          metadata?.impliedNodeFormat;
+      function originalResolution(
+        specifier: string,
+        sameMode: Resolution | undefined,
+        explicitMode: boolean,
+        authored: () => readonly (Resolution | undefined)[],
+      ) {
+        if (sameMode && (!modeChanged || explicitMode)) {
+          return sameMode;
+        }
+        // Moving a declaration into a different package scope can change its
+        // implicit native import/require mode. A cache lookup under that new
+        // mode is not evidence that the author never had this edge. Consult
+        // the original native imports, not a reconstructed resolution rule.
+        // If the original owner selected several distinct targets, we cannot
+        // certify ambiguous provenance after such a move.
+        let result = sameMode;
+        for (const edge of authored()) {
+          if (!edge) {
+            continue;
+          }
+          if (
+            result &&
+            physicalKey(author, result.resolvedFileName) !==
+              physicalKey(author, edge.resolvedFileName)
+          ) {
+            refuse(
+              `${sourceName}: the public declaration edge ${specifier} has ambiguous original native declaration identity after a package mode change`,
+            );
+          }
+          result ??= edge;
+        }
+        return result;
+      }
       function verifyEdge(
         specifier: string,
-        original: { resolvedFileName: string } | undefined,
-        resolved: { resolvedFileName: string } | undefined,
+        original: Resolution | undefined,
+        resolved: Resolution | undefined,
         mappedSpelling: boolean,
       ) {
         const before = original && author.getSourceFile(original.resolvedFileName);
         const fromMapped = !!before && mapperSource(before);
-        if (
-          !mappedSpelling &&
-          !fromMapped &&
-          !(before && author.getSourceFileMetadata(before.fileName)?.isFromExternalLibrary)
-        ) {
+        if (!mappedSpelling && !original) {
           return;
         }
         const after = resolved && program.getSourceFile(resolved.resolvedFileName);
@@ -265,7 +318,7 @@ export function verifyStandaloneDeclarations(
           physicalKey(author, before.fileName) !== physicalKey(author, afterOwner.fileName)
         ) {
           refuse(
-            `${sourceName}: the public declaration edge ${specifier} has no preserved ordinary native declaration identity${fromMapped || mappedSpelling ? "; a mapped signature cannot be replaced by a fallback" : "; the physical package instance changed"}`,
+            `${sourceName}: the public declaration edge ${specifier} has no preserved ordinary native declaration identity${fromMapped || mappedSpelling ? "; a mapped signature cannot be replaced by a fallback" : "; the physical declaration owner changed"}`,
           );
         }
       }
@@ -277,10 +330,21 @@ export function verifyStandaloneDeclarations(
         verifyEdge(
           spec.text,
           owner &&
-            author.getResolvedModule(
-              owner.fileName,
+            originalResolution(
               spec.text,
-              program.getModeForUsageLocation(sf.fileName, spec),
+              author.getResolvedModule(
+                owner.fileName,
+                spec.text,
+                program.getModeForUsageLocation(sf.fileName, spec),
+              ),
+              explicitModuleMode(spec),
+              () =>
+                owner.imports.flatMap((edge) =>
+                  (ts.isStringLiteral(edge) || ts.isNoSubstitutionTemplateLiteral(edge)) &&
+                  edge.text === spec.text
+                    ? [author.getResolvedModuleFromModuleSpecifier(edge)]
+                    : [],
+                ),
             ),
           resolved,
           mappedModules.has(spec.text),
@@ -311,7 +375,23 @@ export function verifyStandaloneDeclarations(
         verifyEdge(
           ref.fileName,
           owner &&
-            author.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(ref, owner.fileName),
+            originalResolution(
+              ref.fileName,
+              author.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
+                ref,
+                owner.fileName,
+              ),
+              ref.resolutionMode !== undefined,
+              () =>
+                owner.typeReferenceDirectives
+                  .filter((edge) => edge.fileName === ref.fileName)
+                  .map((edge) =>
+                    author.getResolvedTypeReferenceDirectiveFromTypeReferenceDirective(
+                      edge,
+                      owner.fileName,
+                    ),
+                  ),
+            ),
           resolved,
           mappedTypeReferences.has(ref.fileName),
         );
