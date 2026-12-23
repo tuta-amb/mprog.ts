@@ -112,13 +112,30 @@ function checkTypeBindings(
     const declarations = type.getSymbol()?.declarations;
     return (
       declarations?.length &&
-      declarations.every(
-        (d) =>
+      declarations.every((d) => {
+        if (
           d.kind === ast.SyntaxKind.TypeLiteral ||
           d.kind === ast.SyntaxKind.FunctionType ||
           d.kind === ast.SyntaxKind.ConstructorType ||
-          d.kind === ast.SyntaxKind.ObjectLiteralExpression,
-      )
+          d.kind === ast.SyntaxKind.ObjectLiteralExpression
+        ) {
+          return true;
+        }
+        // A lambda authored inside this call has no external declaration to
+        // rebind. Check its actual native signature below; a same-shaped
+        // function or method from a different scope is not an inline lambda.
+        if (
+          ast.isCallExpression(site) &&
+          (d.kind === ast.SyntaxKind.ArrowFunction || d.kind === ast.SyntaxKind.FunctionExpression)
+        ) {
+          for (let node: ast.Node | undefined = d.resolve(); node; node = node.parent) {
+            if (node === site) {
+              return true;
+            }
+          }
+        }
+        return false;
+      })
     );
   }
   // Check only callables declared *inside* this particular anonymous record.

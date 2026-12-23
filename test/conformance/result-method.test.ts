@@ -32,3 +32,26 @@ test("matching method names do not make two private result declarations the same
   assert.notEqual(built.status, 0);
   assert.match(built.stderr, /declared result|nameable|cannot express/iu);
 });
+
+test("an inferred inline callable retains its checked generic and ordinary signatures", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": meta + "export function keep<T>(value:Quote<T>):Quote<T>{return value;}",
+    "main.ts":
+      input +
+      `export const plus=keep((n:number)=>n+1);
+    export const choose=keep(function choose<T extends string>(x:T, ...rest:T[]):T { return rest[0] ?? x; });
+    const leaf: "leaf"=choose("leaf");
+    if(false) {
+      // @ts-expect-error The macro didn't turn the result into Function or any.
+      plus("41");
+      // @ts-expect-error The native string constraint survives.
+      choose(42);
+    }
+    console.log(plus(41), leaf);`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "42 leaf");
+});

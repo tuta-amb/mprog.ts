@@ -499,8 +499,12 @@ test("native downstream declarations preserve literal widening and anonymous met
     interface Base {score:number}
     export const text = keep("value"), fixed = keep("value" as const);
     export const box = keep({score:7, method(arg:Base){return arg.score}, field:(arg:Base)=>arg.score});
+    export const twice = keep((value:number)=>value*2), echo = keep(function<T extends string>(v:T):T{return v});
   `;
-  const client = `import {text,fixed,box} from "./main.js";
+  const client = `import {text,fixed,box,twice,echo} from "./main.js";
+    const num:number=twice(21), literal:"leaf"=echo("leaf");
+    // @ts-expect-error A consumer must see the generic constraint, not a widened callable.
+    echo(num);
     let copy=text;copy="next";
     let exact=fixed;
     // @ts-expect-error An explicitly non-widening literal remains fixed across the package boundary.
