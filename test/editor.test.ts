@@ -513,3 +513,53 @@ test("a quoted imported macro has native alias completion, declaration and argum
     "neither editing nor navigation executes the build-time dependency",
   );
 });
+
+test("a marked imported macro has a genuine build-stage signature, not its application ABI", {
+  timeout: 30000,
+}, async (t) => {
+  const dependency = [
+    'import type { Quote } from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function child<T>(arg: Quote<T>): Quote<T> { return arg; }",
+  ].join("\r\n");
+  const outer = [
+    'import { child as selected } from "./child.tmacro" with { type: "macro" };',
+    'import type { Quote } from "mprog.ts/meta";',
+    "export function answer(): Quote<number> {",
+    "  const q: Quote<number> = /* 🦊 */ selected<number>(quote {41});",
+    "  const alias: typeof selected = selected;",
+    "  const specialize: typeof selected<number> = selected<number>;",
+    "  const length: typeof selected.length = selected.length;",
+    "  const pair = {selected};",
+    "  const paired: Quote<number> = pair.selected<number>(q);",
+    "  const q2: Quote<number> = specialize(alias<number>(q));",
+    "  const ordinary = (selected: (x: number) => number) => selected(1);",
+    "  return quote { selected<number>(~{q2}) + ~{ordinary(x => x) + length} + ~{paired} };",
+    "}",
+  ].join("\r\n");
+  const caller =
+    'import { answer } from "./definition.tmacro" with {type:"macro"};\nexport const n: number = answer();';
+  const { editor, uri, callerUri, file, didExecute } = await project(t, outer, caller, {
+    "child.tmacro": dependency,
+  });
+  await editor.open(uri, outer, "tmacro");
+  assert.deepEqual(await editor.diagnostics(uri), []);
+  assert.deepEqual(await editor.diagnostics(callerUri), []);
+  const reference = outer.indexOf("selected<number>");
+  const defs = await editor.definitions(uri, pos(outer, reference + 3));
+  const locations = Array.isArray(defs) ? defs : [defs].filter(Boolean);
+  assert.ok(
+    locations.some((d) => d && refersToFile(d.uri, fileURLToPath(new URL("child.tmacro", uri)))),
+  );
+  const bad = outer.replace("selected<number>(quote {41})", "selected<number>(41)");
+  await editor.change(uri, bad, 2);
+  const start = bad.indexOf("(41)") + 1;
+  assert.ok(
+    (await editor.diagnostics(uri)).some(
+      (d) => d.code === 2345 && d.range.start.line === pos(bad, start).line,
+    ),
+    "the true builder signature rejects raw data in a Quote parameter",
+  );
+  assert.equal(await readFile(file, "utf8"), outer);
+  assert.equal(didExecute(), false);
+});

@@ -87,24 +87,30 @@ function isolateEffects(
  */
 export function transformMacro(source: string): Transform {
   const projected = projectMacro(source);
-  const implementation: VirtualFile = {
+  const implementation = (projection = projected, companions = ""): VirtualFile => ({
     extension: ".ts",
-    text: projected.text,
+    text: projection.text + companions,
     // Every listed span is copied text, not a guess at a source location.
     // Omit synthetic glue entirely so the host cannot edit it.
-    mappings: projected.spans
+    mappings: projection.spans
       .filter((s) => s.length > 0)
       .map((s) => [s.generatedStart, s.length, s.sourceStart, s.length, 0]),
-  };
+  });
   const diagnostics = projected.diagnostics.map((d) => ({
     code: 1001,
     messageText: d.message,
     start: d.start,
     length: d.length,
   }));
-  const supplemental = [implementation];
+  const supplemental = [implementation()];
   try {
-    const { shim, names } = makeShim(projected.text.slice(0, projected.implementationEnd));
+    const { shim, names, editor } = makeShim(
+      projected.text.slice(0, projected.implementationEnd),
+      projected,
+    );
+    if (editor) {
+      supplemental[0] = implementation(projectMacro(source, editor.sites), editor.callerCompanions);
+    }
     const bindings: SourceSegment[] = [];
     for (const n of names) {
       const r = originalRange(projected, n.projectedStart, n.length);
@@ -139,7 +145,7 @@ export function transformMacro(source: string): Transform {
       extension: ".ts",
       text: "export {};",
       mappings: [],
-      supplemental: [isolateEffects(implementation, error.projectEffects)],
+      supplemental: [isolateEffects(implementation(), error.projectEffects)],
       diagnostics,
     };
   }

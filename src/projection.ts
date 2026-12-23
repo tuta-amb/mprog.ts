@@ -76,6 +76,11 @@ export {};
 export interface CheckedCallee extends Range {
   /** Private native type from the canonical caller shim, never emitted. */
   readonly view: string;
+  /** The ordinary host projection uses residual calls at stage 1+. The
+   * editor's dual-view projection can also certify the exact build stage. */
+  readonly stage?: number;
+  readonly kind?: "expression" | "typeQuery" | "shorthand";
+  readonly nameStart?: number;
 }
 export function projectMacro(source: string, callees: readonly CheckedCallee[] = []): Projection {
   const { roots, quotes, diagnostics, names } = readMacro(source);
@@ -93,17 +98,29 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   }
   function raw(lo: number, hi: number, stage: number) {
     let pos = lo;
-    if (stage > 0) {
-      for (const call of callees) {
-        if (call.start < pos || call.end > hi) {
-          continue;
+    for (const call of callees) {
+      if (
+        (call.stage === undefined ? stage === 0 : call.stage !== stage) ||
+        call.start < pos ||
+        call.end > hi
+      ) {
+        continue;
+      }
+      verbatim(pos, call.start, stage);
+      if (call.kind === "typeQuery") {
+        // Retain the identifier token for native navigation. The original
+        // typeof keyword describes the host type, not the caller's alias.
+        verbatim(call.nameStart ?? call.start, call.end, stage);
+        text += call.view;
+      } else {
+        if (call.kind === "shorthand") {
+          text += source.slice(call.start, call.end) + ":";
         }
-        verbatim(pos, call.start, stage);
         text += "(";
         verbatim(call.start, call.end, stage);
         text += ` as unknown as ${call.view})`;
-        pos = call.end;
       }
+      pos = call.end;
     }
     verbatim(pos, hi, stage);
   }
