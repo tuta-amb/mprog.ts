@@ -39,8 +39,12 @@
     "README.md",
     "docs/SPEC.md",
     "docs/design/architecture.md",
+    "docs/design/native-project.md",
     "docs/design/quality-gates.md",
-    "docs/design/spec-audit.md"
+    "docs/design/reflection.md",
+    "docs/design/result-abi.md",
+    "docs/design/spec-audit.md",
+    "docs/design/trusted-worker.md"
   ],
   "typescript": {
     "contentMapper": {
