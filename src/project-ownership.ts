@@ -130,7 +130,10 @@ function parse(bytes: Buffer, owner: string): Receipt {
   return r as Receipt;
 }
 export interface ProjectOwnership {
+  /** The native project's lexical config path; changing this can change extends and roots. */
   readonly config: string;
+  /** Physical identity used only for ownership, never as the native config path. */
+  readonly identity: string;
   readonly dir: string;
   readonly owner: string;
   readonly record: string;
@@ -140,9 +143,10 @@ export interface ProjectOwnership {
   readonly stamped: boolean;
 }
 export function readProjectOwnership(selected: string): ProjectOwnership {
-  const config = realpathSync.native(selected);
-  const dir = dirname(config);
-  const owner = digest(config);
+  const config = resolve(selected);
+  const identity = realpathSync.native(config);
+  const dir = dirname(identity);
+  const owner = digest(identity);
   const record = join(dir, ".mprog", `${owner}.json`);
   plainPath(dir, record);
   const bytes = readRegular(record);
@@ -177,13 +181,30 @@ export function readProjectOwnership(selected: string): ProjectOwnership {
       removedPaths.push(stamp);
     }
   }
-  return { config, dir, owner, record, receipt, token, removedPaths, stamped };
+  return { config, identity, dir, owner, record, receipt, token, removedPaths, stamped };
 }
 export function checkProjectOutputRoot(
   state: ProjectOwnership,
   outDir: string,
   inputs: Iterable<string> = [],
 ): string {
+  // A file or directory link can select a different native program at the same
+  // physical config. Until publication can establish equivalence, never let
+  // that lexical project reuse/prune the physical config's last generation.
+  if (state.config !== state.identity) {
+    let alias = relative(state.config, state.identity) !== "";
+    // Windows can return the same entry with different drive/path casing.
+    // Do not mistake a case-only link on a case-sensitive volume for casing.
+    for (let p = state.config; !alias && dirname(p) !== p; p = dirname(p)) {
+      alias = !!stat(p)?.isSymbolicLink();
+    }
+    if (alias) {
+      bad(
+        "Publishing through an aliased config path is not supported; use a real config in the intended project context",
+        state.config,
+      );
+    }
+  }
   const root = rootPath(state.dir, outDir);
   const old = state.receipt;
   if (old && old.root !== below(state.dir, root)) {

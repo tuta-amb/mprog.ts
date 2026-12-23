@@ -194,7 +194,7 @@ export async function publishProjectOutputs(
     lock(configLock);
     locks.push(configLock);
     const fresh = readProjectOwnership(ownership.config);
-    if (fresh.token !== ownership.token) {
+    if (fresh.record !== ownership.record || fresh.token !== ownership.token) {
       throw new Error("Project ownership changed during analysis");
     }
     checkProjectOutputRoot(fresh, root, inputs);
@@ -236,7 +236,7 @@ export async function publishProjectOutputs(
     // A second publisher or an ordinary editor may have changed a former output
     // while the native worker ran. Do not certify bytes by an old digest.
     const final = readProjectOwnership(ownership.config);
-    if (final.token !== fresh.token) {
+    if (final.record !== fresh.record || final.token !== fresh.token) {
       throw new Error("Project ownership changed before commit");
     }
     checkProjectOutputRoot(final, root, inputs);

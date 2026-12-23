@@ -112,3 +112,55 @@ test("native lookup: a managed package.json reached through an aliased dependenc
   }
   assert.equal(readFileSync(join(alias, "external.d.ts"), "utf8"), "export type Value=1;");
 });
+
+test("the canonical receipt never changes native config-relative resolution", async (t) => {
+  const f = diskProject(t);
+  const real = f.write("physical/project/tsconfig.json", {
+    extends: "../base.json",
+    files: ["main.ts"],
+  });
+  f.write("physical/base.json", { compilerOptions: { strict: false, types: [], noEmit: true } });
+  f.write("physical/project/main.ts", "export function id(x){return x}");
+  f.write("lexical/base.json", { compilerOptions: { strict: true, types: [], noEmit: true } });
+  bindDir(f.path("physical/project"), f.path("lexical/project"));
+  const alias = f.path("lexical/project/tsconfig.json");
+  function codes(config: string) {
+    using api = new API({ cwd: f.elsewhere });
+    using s = api.createSnapshot({ openProjects: [config], ensurePrograms: true });
+    const p = s.getConfiguredProject(config);
+    assert.ok(p);
+    return p.program.getSemanticDiagnostics().map((d) => d.code);
+  }
+  assert.deepEqual(codes(real), []);
+  assert.deepEqual(codes(alias), [7006], "native alias really does use a different inherited base");
+  const physical = readProjectOwnership(real);
+  await publishProjectOutputs(physical, {
+    outDir: f.path("physical/project/out"),
+    files: [[f.path("physical/project/out/value.js"), "1"]],
+    inputs: [real],
+    mode: "full",
+    revalidate() {},
+  });
+  const initial = readProjectOwnership(real);
+  const contextual = readProjectOwnership(alias);
+  assert.deepEqual(codes(contextual.config), [7006]);
+  assert.equal(
+    contextual.record,
+    initial.record,
+    "validation finds the canonical selected config's last generation",
+  );
+  assert.deepEqual(contextual.removedPaths, initial.removedPaths);
+  await assert.rejects(
+    publishProjectOutputs(contextual, {
+      outDir: f.path("lexical/project/out"),
+      files: [],
+      inputs: [alias],
+      mode: "full",
+      revalidate() {
+        assert.fail("must reject before revalidation");
+      },
+    }),
+    /alias|symbolic|symlink/iu,
+  );
+  assert.equal(readFileSync(f.path("physical/project/out/value.js"), "utf8"), "1");
+});
