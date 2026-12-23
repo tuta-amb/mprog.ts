@@ -23,7 +23,13 @@ export interface ResidualCallee {
   readonly target: ResidualTarget;
   readonly at: string;
 }
+export interface RuntimeOccurrence {
+  readonly start: number;
+  readonly end: number;
+  readonly ref: import("./configured-runtime.ts").RuntimeReference;
+}
 export interface RenderedExpression {
+  readonly runtimeImports?: readonly RuntimeOccurrence[];
   readonly types?: readonly import("./type-recipe.ts").TypeOccurrence[];
   readonly callees?: readonly ResidualCallee[];
   readonly text: string;

@@ -114,6 +114,11 @@ export function editorSites(
     }
     if (ast.isIdentifier(n) && !ast.isPartOfTypeNode(n)) {
       const p = n.parent;
+      // A type namespace prefix is not a value expression. Native
+      // isPartOfTypeNode can report false for the left side of A.B.
+      if (ast.isQualifiedName(p)) {
+        return;
+      }
       const shorthand = ast.isShorthandPropertyAssignment(p) && p.name === n;
       if (
         !shorthand &&

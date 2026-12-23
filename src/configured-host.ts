@@ -15,10 +15,10 @@ import {
 } from "./configured-native.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
 import { createMacroRegistry } from "./macro-module.ts";
-import { CALLER_VIEW, HOST_VIEW } from "./mapper-stage.ts";
+import { CALLER_VIEW, HOST_VIEW, isEditorCompanion } from "./mapper-stage.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { projectMacro } from "./projection.ts";
-import type { SourceMap } from "./staging.ts";
+import { SourceMap } from "./staging.ts";
 
 export function createConfiguredMacroRegistry(
   session: ConfiguredSession,
@@ -114,6 +114,9 @@ export function createConfiguredMacroRegistry(
   const aliases = new Map<number, ts.FunctionDeclaration>();
   const imports = new Map<ts.StringLiteral, HostSource>();
   for (const name of program.getSourceFileNames()) {
+    if (program.getSourceFileMetadata(name)?.isDefaultLibrary) {
+      continue;
+    }
     const f = requireSourceFile(program, name);
     for (const stmt of f.statements) {
       if (!ts.isImportDeclaration(stmt) || !isMarked(stmt)) {
@@ -146,6 +149,46 @@ export function createConfiguredMacroRegistry(
     // companion namespace. The value declaration must still be the body.
     const d = s.valueDeclaration?.resolve();
     return d && ts.isFunctionDeclaration(d) && sourceOf(d.getSourceFile()) ? d : undefined;
+  }
+
+  for (const unit of units.values()) {
+    const file = requireSourceFile(program, unit.path);
+    const map = new SourceMap(unit.projection.spans);
+    function authoredPrivate(name: ts.MemberName) {
+      if (!isEditorCompanion(name.text)) {
+        return;
+      }
+      const authored = map.fromGenerated(name.getStart());
+      if (authored) {
+        const lines = unit.source.slice(0, authored.start).split(/\r\n|[\r\n\u2028\u2029]/u);
+        throw new Error(
+          `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}: The mapper's private editor signature is not authored builder syntax`,
+        );
+      }
+    }
+    function visit(n: ts.Node) {
+      if (n.getStart() >= unit.projection.implementationEnd) {
+        return;
+      }
+      if (ts.isQualifiedName(n) && ts.isIdentifier(n.left) && declaration(n.left)) {
+        authoredPrivate(n.right);
+      }
+      if (
+        ts.isImportTypeNode(n) &&
+        ts.isLiteralTypeNode(n.argument) &&
+        ts.isStringLiteral(n.argument.literal) &&
+        n.qualifier &&
+        ts.isQualifiedName(n.qualifier)
+      ) {
+        const target = program.getResolvedModuleFromModuleSpecifier(n.argument.literal);
+        const resolved = target && program.getSourceFile(target.resolvedFileName);
+        if (resolved && units.has(resolved.fileName)) {
+          authoredPrivate(n.qualifier.right);
+        }
+      }
+      n.forEachChild(visit);
+    }
+    visit(file);
   }
 
   function unwrap(expression: ts.Expression): ts.Identifier | undefined {

@@ -44,12 +44,14 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import { ConfiguredImports } from "./configured-links.ts";
 import {
   type ConfiguredSession,
   location as configuredLocation,
   resolveMacroImport,
 } from "./configured-native.ts";
 import type { discoverApplication } from "./configured-project.ts";
+import type { RuntimeEdge } from "./configured-runtime.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
@@ -308,6 +310,7 @@ function inspect(
 interface ConfiguredExpansion extends Pick<CompilerOptions, "maxRounds" | "reportPhase"> {
   readonly session: ConfiguredSession;
   readonly graph: ReturnType<typeof discoverApplication>;
+  readonly finish?: (project: Project, imports: readonly RuntimeEdge[]) => void;
   readonly prepareModule: NonNullable<CompilerOptions["prepareModule"]>;
 }
 export async function compileProject(
@@ -428,6 +431,7 @@ export async function compileProject(
   // Distinct from the result's lifetime: certify an insertion before a nested
   // residual can shift its ranges. Any later transport is a ledger capture.
   let residualBatch: ReturnType<typeof linkResiduals>;
+  const runtimeImports = native && new ConfiguredImports();
   let typeBatch:
     | {
         file: string;
@@ -502,6 +506,16 @@ export async function compileProject(
     }
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
+    }
+    if (runtimeImports) {
+      runtimeImports.verify(project, ledger);
+      const dropped = runtimeImports.prune(project, ledger);
+      if (dropped.size) {
+        for (const [file, edits] of dropped) {
+          apply(file, edits);
+        }
+        continue;
+      }
     }
     if (residualBatch) {
       residualBatch.verify(checker, requireSourceFile(program, abs(residualBatch.file)), (file) =>
@@ -824,7 +838,7 @@ export async function compileProject(
         // incoming narrowing in the generated operand. Nothing here executes.
         const prefix = "((function(): boolean { return true; })() ? ";
         const original = { start: start + prefix.length, end: node.end + prefix.length };
-        const left = prefix + node.getText() + " : (";
+        const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
         const operandEnd = start + before.length + result.text.length;
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
@@ -841,7 +855,7 @@ export async function compileProject(
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           operand: { start: start + before.length, end: operandEnd },
           prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
-          suffix: (needsValueBoundary(node) ? "))" : ")") + ` as (${contract}))`,
+          suffix: `${needsValueBoundary(node) ? "))" : ")"} as (${contract}))`,
         };
         residualBatch = linkResiduals(
           p.file,
@@ -850,6 +864,20 @@ export async function compileProject(
           (file) => definitions.has(file),
           site.reservedNames,
         );
+        let runtimeText = "";
+        if (result.runtimeImports?.length) {
+          if (!runtimeImports) {
+            throw new Error("Transporting a runtime dependency requires a configured project.");
+          }
+          runtimeText = runtimeImports.stage(
+            project,
+            p.file,
+            result.text,
+            start + before.length,
+            result.runtimeImports,
+            site.reservedNames,
+          );
+        }
         if (result.types?.length) {
           typeBatch = {
             file: p.file,
@@ -876,9 +904,10 @@ export async function compileProject(
           },
         ]);
         pending.push(nextProof);
-        if (residualBatch) {
+        const imports = (residualBatch?.text ?? "") + runtimeText;
+        if (imports) {
           const end = p.source.length + (nextProof.end - node.end);
-          apply(p.file, [{ start: end, end, text: residualBatch.text }]);
+          apply(p.file, [{ start: end, end, text: imports }]);
         }
       } catch (e) {
         const original = ledger.origin(
@@ -939,6 +968,7 @@ export async function compileProject(
         js[key(relativeKey(path))] = file.text;
       }
     }
+    native?.finish?.(project, runtimeImports?.edges ?? []);
     return { expanded, js, rounds };
   }
 }

@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { runConfiguredBuild } from "./build-worker.ts";
 import { planConfigured } from "./configured-project.ts";
+import { revalidateRuntimeProofs } from "./configured-runtime-cutoff.ts";
 import {
   checkProjectOutputRoot,
   publishProjectOutputs,
@@ -11,6 +13,8 @@ export interface ConfiguredCommand {
   readonly command: "check" | "build" | "expand";
   readonly project: string;
   readonly entry?: string;
+  readonly maxRounds?: number;
+  readonly timeoutMs?: number;
 }
 
 /** Only an explicit configured invocation uses the disk project host. */
@@ -29,11 +33,28 @@ export async function runConfigured(
     verifyOutputRoot: (outDir: string, inputs: Iterable<string>) =>
       checkProjectOutputRoot(owner, outDir, inputs),
   };
-  const plan = planConfigured(admission);
-  if (plan.kind === "expansion") {
-    throw new Error(
-      "Configured macro expansion and runtime linking are not available in this profile yet.",
-    );
+  const initial = planConfigured(admission);
+  const candidate =
+    initial.kind === "expansion"
+      ? await runConfiguredBuild(
+          {
+            config: owner.config,
+            removedPaths: owner.removedPaths,
+            expectedRevision: initial.revision,
+            maxRounds: request.maxRounds,
+            timeoutMs: request.timeoutMs,
+            signal,
+          },
+          request.command === "expand",
+        )
+      : undefined;
+  const plan = candidate ? planConfigured(admission, candidate) : initial;
+  if (plan.kind !== "ready") {
+    throw new Error("The configured expansion did not produce a complete checked plan.");
+  }
+  const proofs = candidate?.runtimeProofs ?? [];
+  if (!admission.build || plan.noEmit) {
+    revalidateRuntimeProofs(proofs);
   }
   if (request.command === "expand") {
     if (plan.expanded === undefined) {
@@ -54,9 +75,9 @@ export async function runConfigured(
     inputs: plan.inputs,
     signal,
     revalidate: () => {
-      // Recheck this nonexecuting native view while the publisher holds its locks.
-      // A future executable expansion cannot run builders a second time here.
-      const fresh = planConfigured(admission);
+      // Re-open only the checked bytes, never replay authored initialization.
+      const fresh = planConfigured(admission, candidate);
+      revalidateRuntimeProofs(proofs);
       if (
         fresh.kind !== "ready" ||
         plan.revision !== fresh.revision ||

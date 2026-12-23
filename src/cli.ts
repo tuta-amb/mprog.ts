@@ -63,27 +63,6 @@ function options(argv: string[]) {
     }
     flags.set(arg, value);
   }
-  const project = flags.get("--project");
-  if (project) {
-    if (flags.has("--root") || flags.has("--out-dir")) {
-      throw new UsageError("Use compilerOptions.rootDir and outDir with --project.");
-    }
-    for (const flag of ["--max-rounds", "--timeout-ms"]) {
-      if (flags.has(flag)) {
-        throw new UsageError(`${flag} is not supported for configured projects yet.`);
-      }
-    }
-    if ((command === "expand") !== Boolean(entry)) {
-      throw new UsageError("With --project, only expand takes a source file, and requires one.");
-    }
-    return { profile: "configured" as const, command: command as Command, project, entry };
-  }
-  if (!entry?.endsWith(".ts") || entry.endsWith(".d.ts")) {
-    throw new UsageError("Specify a .ts entry file.");
-  }
-  if (flags.has("--out-dir") && command !== "build") {
-    throw new UsageError("--out-dir is only valid with build.");
-  }
   const maxRounds = flags.has("--max-rounds") ? Number(flags.get("--max-rounds")) : undefined;
   if (
     maxRounds !== undefined &&
@@ -96,6 +75,29 @@ function options(argv: string[]) {
     : DEFAULT_TIMEOUT_MS;
   if (!validTimeout(timeoutMs)) {
     throw new UsageError("--timeout-ms must be an integer between 1 and 2147483647.");
+  }
+  const project = flags.get("--project");
+  if (project) {
+    if (flags.has("--root") || flags.has("--out-dir")) {
+      throw new UsageError("Use compilerOptions.rootDir and outDir with --project.");
+    }
+    if ((command === "expand") !== Boolean(entry)) {
+      throw new UsageError("With --project, only expand takes a source file, and requires one.");
+    }
+    return {
+      profile: "configured" as const,
+      command: command as Command,
+      project,
+      entry,
+      maxRounds,
+      timeoutMs,
+    };
+  }
+  if (!entry?.endsWith(".ts") || entry.endsWith(".d.ts")) {
+    throw new UsageError("Specify a .ts entry file.");
+  }
+  if (flags.has("--out-dir") && command !== "build") {
+    throw new UsageError("--out-dir is only valid with build.");
   }
   return {
     profile: "closed" as const,

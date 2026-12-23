@@ -1,5 +1,7 @@
 /** Private to one installed version of the compiler. Native checker objects,
  * functions and application values never leave the worker. */
+import { isAbsolute } from "node:path";
+import type { RuntimeProof } from "./configured-runtime.ts";
 import type { DefinitionDiagnostic } from "./definition-diagnostic.ts";
 
 export interface BuildSite {
@@ -16,15 +18,43 @@ export interface Run {
   files: Files;
   maxRounds?: number;
 }
+
+/** A separate, native disk-project request. The supervisor has already checked
+ * the selected config and ownership; the worker must reopen that same revision. */
+export interface ConfiguredRun {
+  v: 1;
+  kind: "run-configured";
+  config: string;
+  removedPaths: readonly string[];
+  expectedRevision: string;
+  maxRounds?: number;
+}
+
+export type Request = Run | ConfiguredRun;
+
 export type Reply =
   | { v: 1; kind: "phase"; site: BuildSite | null }
   | { v: 1; kind: "result"; expanded: Files; js: Files; rounds: number }
+  | {
+      v: 1;
+      kind: "configured-result";
+      revision: string;
+      expanded: Files;
+      rounds: number;
+      runtimeProofs?: readonly RuntimeProof[];
+    }
   | { v: 1; kind: "failure"; message: string; diagnostics?: readonly DefinitionDiagnostic[] };
 
 const record = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const uint = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const absolutePath = (v: unknown): v is string =>
+  typeof v === "string" && !v.includes("\0") && isAbsolute(v);
+const revision = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/u.test(v);
+const rounds = (v: unknown) => v === undefined || (uint(v) && v > 0 && v <= 1024);
+const only = (v: Record<string, unknown>, keys: readonly string[]) =>
+  Object.keys(v).every((key) => keys.includes(key));
 function files(v: unknown): v is Files {
   if (!Array.isArray(v)) {
     return false;
@@ -51,8 +81,25 @@ export function isRun(v: unknown): v is Run {
     v.kind === "run" &&
     typeof v.entry === "string" &&
     files(v.files) &&
-    (v.maxRounds === undefined || (uint(v.maxRounds) && v.maxRounds > 0 && v.maxRounds <= 1024))
+    rounds(v.maxRounds)
   );
+}
+export function isConfiguredRun(v: unknown): v is ConfiguredRun {
+  return (
+    record(v) &&
+    v.v === 1 &&
+    v.kind === "run-configured" &&
+    absolutePath(v.config) &&
+    Array.isArray(v.removedPaths) &&
+    v.removedPaths.every(absolutePath) &&
+    new Set(v.removedPaths).size === v.removedPaths.length &&
+    revision(v.expectedRevision) &&
+    rounds(v.maxRounds) &&
+    only(v, ["v", "kind", "config", "removedPaths", "expectedRevision", "maxRounds"])
+  );
+}
+export function isRequest(v: unknown): v is Request {
+  return isRun(v) || isConfiguredRun(v);
 }
 function location(v: unknown) {
   return (
@@ -73,6 +120,70 @@ function diagnostic(v: unknown) {
     v.related.every(location)
   );
 }
+function executableURL(v: unknown) {
+  if (typeof v !== "string" || !URL.canParse(v)) {
+    return false;
+  }
+  const url = new URL(v);
+  return url.protocol === "file:" && !url.search && !url.hash;
+}
+
+function observedRevision(v: unknown) {
+  if (v === null) {
+    return true;
+  }
+  if (typeof v !== "string") {
+    return false;
+  }
+  try {
+    // The runtime proof includes physical identity as well as file bytes. It
+    // is the canonical [realpath, SHA-256] fingerprint, not the project hash.
+    const fingerprint: unknown = JSON.parse(v);
+    return (
+      Array.isArray(fingerprint) &&
+      fingerprint.length === 2 &&
+      absolutePath(fingerprint[0]) &&
+      revision(fingerprint[1])
+    );
+  } catch {
+    return false;
+  }
+}
+
+function observation(v: unknown): v is RuntimeProof["observations"][number] {
+  return (
+    record(v) &&
+    absolutePath(v.path) &&
+    observedRevision(v.revision) &&
+    only(v, ["path", "revision"])
+  );
+}
+
+function runtimeProof(v: unknown): v is RuntimeProof {
+  return (
+    record(v) &&
+    typeof v.at === "string" &&
+    absolutePath(v.importer) &&
+    absolutePath(v.origin) &&
+    typeof v.originalSpecifier === "string" &&
+    typeof v.specifier === "string" &&
+    executableURL(v.url) &&
+    typeof v.local === "boolean" &&
+    Array.isArray(v.observations) &&
+    v.observations.every(observation) &&
+    new Set(v.observations.map((item) => item.path)).size === v.observations.length &&
+    only(v, [
+      "at",
+      "importer",
+      "origin",
+      "originalSpecifier",
+      "specifier",
+      "url",
+      "local",
+      "observations",
+    ])
+  );
+}
 export function isReply(v: unknown): v is Reply {
   if (!record(v) || v.v !== 1) {
     return false;
@@ -80,6 +191,16 @@ export function isReply(v: unknown): v is Reply {
   switch (v.kind) {
     case "result":
       return uint(v.rounds) && files(v.expanded) && files(v.js);
+    case "configured-result":
+      return (
+        revision(v.revision) &&
+        uint(v.rounds) &&
+        files(v.expanded) &&
+        v.expanded.every(([name]) => absolutePath(name)) &&
+        (v.runtimeProofs === undefined ||
+          (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof))) &&
+        only(v, ["v", "kind", "revision", "expanded", "rounds", "runtimeProofs"])
+      );
     case "failure":
       return (
         typeof v.message === "string" &&
@@ -136,7 +257,7 @@ export function validTimeout(n: number) {
 /** Forward only explicitly supported resolution flags, not the parent entry
  * point, debugger, test runner, loader or eval source. NODE_OPTIONS is inherited
  * verbatim and interpreted by Node, not tokenized by this compiler. */
-export function workerArguments(argv: readonly string[]) {
+export function workerArguments(argv: readonly string[], configured = false) {
   const result: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -179,6 +300,10 @@ export function workerArguments(argv: readonly string[]) {
     }
     // Do not consume an argument for -p/--print: its optional source is a
     // non-option (already ignored here). A following switch still applies.
+  }
+  if (configured) {
+    // The configured linker needs Node's own parent-relative ESM resolver.
+    result.push("--experimental-import-meta-resolve");
   }
   return result;
 }

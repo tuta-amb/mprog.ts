@@ -116,6 +116,14 @@ export class CaptureLedger {
     return state;
   }
 
+  /** A duplicated capture deliberately gets a fresh binder birth. Its exact
+   * declaration evidence was instead replayed by verify() in this snapshot. */
+  hasCaptureAt(file: string, id: ts.Identifier): boolean {
+    return this.#file(file).sites.some(
+      (s) => s.kind === id.kind && s.start === id.getStart() && s.end === id.end,
+    );
+  }
+
   identity(file: string, offset: number): string {
     const point = at(this.#file(file).spans, offset);
     return point ? point.span.birth + ":" + (point.span.byte + point.within) : "empty:" + file;

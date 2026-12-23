@@ -32,7 +32,7 @@ test("the physical configured caller and real package builder share one program 
   const emitted = ready.files.get(toRootedFilePath(f.path("out/main.js"), undefined));
   assert.ok(emitted);
   assert.doesNotMatch(emitted, /stateful|\.tmacro|mprog\.ts/u);
-  const url = "data:text/javascript," + encodeURIComponent(emitted);
+  const url = `data:text/javascript,${encodeURIComponent(emitted)}`;
   assert.deepEqual(
     JSON.parse(
       ok(
@@ -50,5 +50,46 @@ test("the physical configured caller and real package builder share one program 
   await assert.rejects(
     evaluateConfigured(request, async () => {}),
     /revision|changed/u,
+  );
+});
+
+test("public configured commands isolate builder logs, preserve exact application output and never rerun a builder to publish", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.ts"], { lib: ["es2022", "dom"] }));
+  f.write(
+    "src/maker.tmacro",
+    'import type {Quote} from "mprog.ts/meta"; console.log("builder initialized"); export function one():Quote<number>{return quote {42};}',
+  );
+  const main = f.write(
+    "src/main.ts",
+    'import {one} from "./maker.tmacro" with {type:"macro"}; export const result=one();',
+  );
+  const expanded = f.mprog(
+    "expand",
+    main,
+    "-p",
+    f.cfg,
+    "--max-rounds",
+    "2",
+    "--timeout-ms",
+    "40000",
+  );
+  const source = ok(expanded);
+  assert.doesNotMatch(source, /builder initialized|\.tmacro/u);
+  assert.match(source, /42/u);
+  assert.equal(expanded.stderr.match(/builder initialized/gu)?.length, 1);
+  const built = f.mprog("build", "-p", f.cfg);
+  assert.equal(ok(built).match(/builder initialized/gu)?.length, 1);
+  const product = readFileSync(f.path("out/main.js"), "utf8");
+  assert.doesNotMatch(product, /mprog|\.tmacro/u);
+  assert.equal(
+    ok(
+      f.node(
+        "--input-type=module",
+        "-e",
+        `console.log((await import(${JSON.stringify(`data:text/javascript,${encodeURIComponent(product)}`)})).result)`,
+      ),
+    ).trim(),
+    "42",
   );
 });

@@ -8,11 +8,13 @@ import type { CompileResult, CompilerOptions } from "./api.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import {
   type BuildSite,
+  type ConfiguredRun,
   createPhaseReporter,
   DEFAULT_TIMEOUT_MS,
   isReply,
-  isRun,
+  isRequest,
   type Reply,
+  type Request,
   type Run,
   validTimeout,
   workerArguments,
@@ -23,7 +25,11 @@ const cleanupMs = 5000;
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Terminal = Exclude<Reply, { kind: "phase" }>;
-function terminal(reply: Terminal): CompileResult {
+type ClosedResult = Extract<Terminal, { kind: "result" }>;
+type ConfiguredResult = Extract<Terminal, { kind: "configured-result" }>;
+type BuildResult = ClosedResult | ConfiguredResult;
+
+function terminal(reply: Terminal): BuildResult {
   if (reply.kind === "failure") {
     if (reply.diagnostics) {
       // The child already formatted primary and related ranges against the
@@ -32,9 +38,7 @@ function terminal(reply: Terminal): CompileResult {
     }
     throw new Error(reply.message);
   }
-  const table = (pairs: [string, string][]): Record<string, string> =>
-    Object.assign(Object.create(null), Object.fromEntries(pairs));
-  return { js: table(reply.js), expanded: table(reply.expanded), rounds: reply.rounds };
+  return reply;
 }
 
 async function terminateTree(child: ChildProcess) {
@@ -76,10 +80,64 @@ async function terminateTree(child: ChildProcess) {
   }
 }
 
+type WorkerControls = Pick<CompilerOptions, "timeoutMs" | "signal">;
+
 export async function runBuild(
-  { entry, files, maxRounds, timeoutMs = DEFAULT_TIMEOUT_MS, signal }: CompilerOptions,
+  { entry, files, maxRounds, ...controls }: CompilerOptions,
   logToStderr = false,
 ): Promise<CompileResult> {
+  const reply = await supervise(
+    { v: 1, kind: "run", entry, files: Object.entries(files), maxRounds },
+    controls,
+    logToStderr,
+  );
+  const table = (pairs: [string, string][]): Record<string, string> =>
+    Object.assign(Object.create(null), Object.fromEntries(pairs));
+  return { js: table(reply.js), expanded: table(reply.expanded), rounds: reply.rounds };
+}
+
+/** Private configured entry, not part of the installed package's public API.
+ * Return checked source bytes only; the supervisor owns native emit and publication. */
+export async function runConfiguredBuild(
+  {
+    config,
+    removedPaths,
+    expectedRevision,
+    maxRounds,
+    ...controls
+  }: Omit<ConfiguredRun, "v" | "kind"> & WorkerControls,
+  logToStderr = false,
+) {
+  const reply = await supervise(
+    { v: 1, kind: "run-configured", config, removedPaths, expectedRevision, maxRounds },
+    controls,
+    logToStderr,
+  );
+  return {
+    revision: reply.revision,
+    expanded: reply.expanded,
+    rounds: reply.rounds,
+    runtimeProofs: reply.runtimeProofs,
+  };
+}
+
+function supervise(
+  request: Run,
+  controls: WorkerControls,
+  logToStderr: boolean,
+): Promise<ClosedResult>;
+function supervise(
+  request: ConfiguredRun,
+  controls: WorkerControls,
+  logToStderr: boolean,
+): Promise<ConfiguredResult>;
+async function supervise(
+  request: Request,
+  { timeoutMs = DEFAULT_TIMEOUT_MS, signal }: WorkerControls,
+  logToStderr: boolean,
+): Promise<BuildResult> {
+  const configured = request.kind === "run-configured";
+  const entry = configured ? request.config : request.entry;
   if (process.env[workerMarker] === "1") {
     throw new Error(
       "Nested explicit builds are not supported inside a macro worker; compose the builders directly.",
@@ -99,12 +157,15 @@ export async function runBuild(
     throw new Error(`${entry}: build aborted before starting`);
   }
   const deadline = performance.now() + timeoutMs;
-  const request: Run = { v: 1, kind: "run", entry, files: Object.entries(files), maxRounds };
-  if (!isRun(request)) {
-    throw new TypeError("Expected string project sources and maxRounds between 1 and 1024");
+  if (!isRequest(request)) {
+    throw new TypeError(
+      configured
+        ? "Expected an absolute configured project, unique owned paths, a revision and maxRounds between 1 and 1024"
+        : "Expected string project sources and maxRounds between 1 and 1024",
+    );
   }
   const child = fork(new URL(import.meta.url), [], {
-    execArgv: workerArguments(process.execArgv),
+    execArgv: workerArguments(process.execArgv, configured),
     env: { ...process.env, [workerMarker]: "1" },
     detached: process.platform !== "win32",
     stdio: ["ignore", logToStderr ? 2 : 1, 2, "ipc"],
@@ -150,6 +211,17 @@ export async function runBuild(
     }
     if (msg.kind === "phase") {
       site = msg.site;
+    } else if (
+      (msg.kind === "result" && request.kind !== "run") ||
+      (msg.kind === "configured-result" && request.kind !== "run-configured")
+    ) {
+      stop(new Error(`${where()}: invalid build worker result profile`));
+    } else if (
+      msg.kind === "configured-result" &&
+      request.kind === "run-configured" &&
+      msg.revision !== request.expectedRevision
+    ) {
+      stop(new Error(`${where()}: configured build worker returned a different project revision`));
     } else {
       reply = msg;
     }
@@ -249,26 +321,49 @@ function send(message: Reply): Promise<void> {
   });
 }
 async function execute(message: unknown) {
-  if (!isRun(message)) {
+  if (!isRequest(message)) {
     throw new Error("Invalid build worker request");
   }
   let reply: Terminal;
   try {
-    const { compileProject } = await import("./compiler.ts");
     const reportPhase = createPhaseReporter((site) => send({ v: 1, kind: "phase", site }));
-    const result = await compileProject({
-      entry: message.entry,
-      files: Object.fromEntries(message.files),
-      maxRounds: message.maxRounds,
-      reportPhase,
-    });
-    reply = {
-      v: 1,
-      kind: "result",
-      js: Object.entries(result.js),
-      expanded: Object.entries(result.expanded),
-      rounds: result.rounds,
-    };
+    if (message.kind === "run-configured") {
+      const { evaluateConfigured } = await import("./configured-expand.ts");
+      const result: Omit<ConfiguredResult, "v" | "kind" | "expanded"> & {
+        readonly expanded: readonly (readonly [string, string])[];
+      } = await evaluateConfigured(
+        {
+          config: message.config,
+          removedPaths: message.removedPaths,
+          expectedRevision: message.expectedRevision,
+          maxRounds: message.maxRounds,
+        },
+        reportPhase,
+      );
+      reply = {
+        v: 1,
+        kind: "configured-result",
+        revision: result.revision,
+        expanded: result.expanded.map(([file, text]) => [file, text]),
+        rounds: result.rounds,
+        runtimeProofs: result.runtimeProofs,
+      };
+    } else {
+      const { compileProject } = await import("./compiler.ts");
+      const result = await compileProject({
+        entry: message.entry,
+        files: Object.fromEntries(message.files),
+        maxRounds: message.maxRounds,
+        reportPhase,
+      });
+      reply = {
+        v: 1,
+        kind: "result",
+        js: Object.entries(result.js),
+        expanded: Object.entries(result.expanded),
+        rounds: result.rounds,
+      };
+    }
   } catch (error) {
     reply = {
       v: 1,
