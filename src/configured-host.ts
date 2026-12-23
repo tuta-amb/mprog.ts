@@ -1,7 +1,7 @@
 /** One checked native configured source graph, borrowed by the trusted build
  * registry. The mapper is a type view; it is never executable builder text. */
 import * as ts from "typescript/ast";
-import type { Signature } from "typescript/sync";
+import type { Symbol as NativeSymbol, Signature } from "typescript/sync";
 import { loadMetaDeclarations, META_SPECIFIER } from "./ambient.ts";
 import { makeShim } from "./compiler-shim.ts";
 import {
@@ -13,11 +13,13 @@ import {
   resolveMacroImport,
   sameFile,
 } from "./configured-native.ts";
+import { runtimeReference } from "./configured-runtime.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
 import { createMacroRegistry } from "./macro-module.ts";
 import { CALLER_VIEW, HOST_VIEW, isEditorCompanion } from "./mapper-stage.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { projectMacro } from "./projection.ts";
+import type { RuntimeBinding } from "./runtime.ts";
 import { SourceMap } from "./staging.ts";
 
 export function createConfiguredMacroRegistry(
@@ -322,6 +324,44 @@ export function createConfiguredMacroRegistry(
         checker.getSymbolAtLocation(owner.name as ts.Identifier)?.id
     );
   }
+  function runtimeImport(
+    _identifier: ts.Identifier,
+    symbol: NativeSymbol,
+    at: string,
+  ): RuntimeBinding | undefined {
+    if (aliases.has(symbol.id)) {
+      return;
+    }
+    const local = symbol.declarations.length === 1 ? symbol.declarations[0].resolve() : undefined;
+    if (!local) {
+      return;
+    }
+    let statement: ts.Node | undefined = local;
+    while (statement && !ts.isImportDeclaration(statement) && !ts.isSourceFile(statement)) {
+      statement = statement.parent;
+    }
+    if (
+      !statement ||
+      !ts.isImportDeclaration(statement) ||
+      !ts.isStringLiteral(statement.moduleSpecifier) ||
+      statement.moduleSpecifier.text === META_SPECIFIER ||
+      isMarked(statement)
+    ) {
+      return;
+    }
+    if (!ts.isImportSpecifier(local)) {
+      return {
+        failure: `${at}: runtime transport: only native named ordinary ESM imports can be carried by a quote`,
+      };
+    }
+    try {
+      return { ref: runtimeReference(p, local, at) };
+    } catch (error) {
+      // The proof is pure; this unsupported edge is only operational if the
+      // quote survives the actual demand/splice sequence.
+      return { failure: error instanceof Error ? error.message : String(error) };
+    }
+  }
   return createMacroRegistry(definitions, (key) => {
     const root = units.get(key);
     if (!root || !meta) {
@@ -336,7 +376,7 @@ export function createConfiguredMacroRegistry(
       reachable: [...units.values()],
       sourceOf,
       imported: (specifier) => imports.get(specifier),
-      configured: { declaration, unwrap, range, signature },
+      configured: { declaration, unwrap, range, signature, runtimeImport },
       // The owning configured session retains this checker until the build is
       // done, including a closed type recipe borrowed by an actual entry.
       [Symbol.dispose]() {},

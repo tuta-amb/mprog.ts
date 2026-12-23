@@ -3,6 +3,7 @@
 import type { RenderedExpression } from "./capture-types.ts";
 import type { InvocationSite, ReflectedType } from "./compiler-types.ts";
 import { analyzeHostDefinition } from "./definition.ts";
+import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import type { BuilderId } from "./host-calls.ts";
 import { type Builders, initialize } from "./host-module.ts";
 import { type HostProject, type HostSource, hostSources, openHostProject } from "./host-project.ts";
@@ -147,6 +148,21 @@ export function createMacroRegistry(
       trace.failure.locations.unshift(location);
     }
   }
+  function assertLoadable(m: Module, seen = new Set<Module>()) {
+    if (seen.has(m)) {
+      return;
+    }
+    seen.add(m);
+    if (m.analysis.loaderBlockers.length) {
+      throw new MacroDefinitionError(
+        m.analysis.loaderBlockers,
+        new Map([[m.unit.key, m.unit.source]]),
+      );
+    }
+    for (const dependency of m.analysis.dependencies) {
+      assertLoadable(known(dependency), seen);
+    }
+  }
   function load(m: Module): Builders {
     switch (m.state.phase) {
       case "ready":
@@ -285,6 +301,7 @@ export function createMacroRegistry(
       }
       const trace: InvocationTrace = {};
       try {
+        assertLoadable(m);
         return run(
           m,
           name,
