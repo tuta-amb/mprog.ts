@@ -8,7 +8,7 @@ import {
   SymbolFlags,
 } from "typescript/sync";
 import { portableTypeRecipe, retainsCallableIdentity } from "./compiler-result.ts";
-import { firstProject } from "./native-project.ts";
+import { firstProject, type ProjectSelector } from "./native-project.ts";
 
 /** A native type query is erased. A runtime typeof expression is not. */
 export function owningTypeQuery(identifier: ts.Identifier): ts.TypeQueryNode | undefined {
@@ -113,6 +113,7 @@ export function erasedCallableDeclarations(
   checkedText: (source: ts.SourceFile) => string | undefined,
   at: (source: ts.Node, message: string) => Error,
   certified: (use: CallableUse, declaration: ts.Node) => void,
+  select: ProjectSelector = firstProject,
 ) {
   const result = new Map<string, Map<number, string>>();
   const overlays = new Map<string, string>();
@@ -139,7 +140,7 @@ export function erasedCallableDeclarations(
     return result;
   }
   using snapshot = open(overlays);
-  const project = firstProject(snapshot);
+  const project = select(snapshot);
   for (const { source, ranges } of pending) {
     const checked = project.program.getSourceFile(source.fileName);
     if (!checked) {

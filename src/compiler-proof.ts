@@ -1,7 +1,7 @@
 import * as ast from "typescript/ast";
 import type { Checker, Diagnostic, Snapshot } from "typescript/sync";
 import { portableTypeRecipe, retainsTypeIdentity } from "./compiler-result.ts";
-import { firstProject } from "./native-project.ts";
+import { firstProject, type ProjectSelector } from "./native-project.ts";
 
 /** Neutralize only comment trivia in a check-only view. A string, regex or raw
  * template containing the same spelling is still ordinary application data.
@@ -41,6 +41,7 @@ export function verifyBoundaries(
   files: readonly BoundaryFile[],
   open: (overlays: ReadonlyMap<string, string>) => Snapshot,
   report: (errors: readonly Diagnostic[]) => void,
+  select: ProjectSelector = firstProject,
 ) {
   const overlays = new Map<string, string>();
   const boundaries = new Map<string, BoundaryFile["contains"]>();
@@ -55,7 +56,7 @@ export function verifyBoundaries(
     return;
   }
   using proof = open(overlays);
-  const errors = firstProject(proof).program.getSemanticDiagnostics([...overlays.keys()]);
+  const errors = select(proof).program.getSemanticDiagnostics([...overlays.keys()]);
   report(errors.filter((d) => d.fileName !== undefined && boundaries.get(d.fileName)?.(d.pos)));
   if (!errors.length) {
     return;

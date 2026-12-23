@@ -1,4 +1,4 @@
-import { isAbsolute, posix, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import * as ast from "typescript/ast";
 import {
   API,
@@ -8,6 +8,7 @@ import {
   ModuleKind,
   ModuleResolutionKind,
   NodeBuilderFlags,
+  type Project,
   SignatureKind,
   SymbolFlags,
   TypeFlags,
@@ -43,6 +44,12 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import {
+  type ConfiguredSession,
+  location as configuredLocation,
+  resolveMacroImport,
+} from "./configured-native.ts";
+import type { discoverApplication } from "./configured-project.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
@@ -54,8 +61,8 @@ import type { TypeOccurrence } from "./type-recipe.ts";
 export type * from "./compiler-types.ts";
 
 const virtualRoot = resolve(process.cwd(), ".staged-project");
-const abs = (key: string) => resolve(virtualRoot, key);
-const relativeKey = (file: string) => relative(virtualRoot, file).split(sep).join("/");
+const closedAbs = (key: string) => resolve(virtualRoot, key);
+const closedKey = (file: string) => relative(virtualRoot, file).split(sep).join("/");
 function key(input: string) {
   const p = posix.normalize(input.replaceAll("\\", "/"));
   if (
@@ -71,11 +78,11 @@ function key(input: string) {
   }
   return p;
 }
-const shimPath = (s: string) => s.replace(/\.tmacro$/, ".d.tmacro.ts");
-function at(node: ast.Node, message: string): Error {
+const closedShimPath = (s: string) => s.replace(/\.tmacro$/, ".d.tmacro.ts");
+function closedLocation(node: ast.Node, message: string): Error {
   const sf = node.getSourceFile();
   const lc = sf.getLineAndCharacterOfPosition(node.getStart());
-  return new Error(`${relativeKey(sf.fileName)}:${lc.line + 1}:${lc.character + 1}: ${message}`);
+  return new Error(`${closedKey(sf.fileName)}:${lc.line + 1}:${lc.character + 1}: ${message}`);
 }
 interface MacroImport {
   local: number;
@@ -113,7 +120,9 @@ function inspect(
   sf: ast.SourceFile,
   c: Checker,
   scope?: { readonly start: number; readonly end: number },
+  native?: Project,
 ): Scan {
+  const at = native ? configuredLocation : closedLocation;
   const names = new Set<string>();
   const bindings = new Map<number, MacroImport>();
   const spellings = new Set<string>();
@@ -136,15 +145,17 @@ function inspect(
       (a) => a.name.text === "type" && ast.isStringLiteral(a.value) && a.value.text === "macro",
     );
     if (!macro) {
-      if (spec.endsWith(".tmacro")) {
+      if (!native && spec.endsWith(".tmacro")) {
         throw at(stmt, 'Import a .tmacro module with { type: "macro" }');
       }
       continue;
     }
-    if (!/^\.\.?\//.test(spec) || !spec.endsWith(".tmacro")) {
+    if (!native && (!/^\.\.?\//.test(spec) || !spec.endsWith(".tmacro"))) {
       throw at(stmt, "Use a relative .tmacro file for macro imports");
     }
-    const module = key(posix.join(posix.dirname(file), spec));
+    const module = native
+      ? resolveMacroImport(native, stmt).key
+      : key(posix.join(posix.dirname(file), spec));
     const clause = stmt.importClause;
     const list = clause?.namedBindings;
     if (!clause || clause.name || clause.phaseModifier || !list || !ast.isNamedImports(list)) {
@@ -182,6 +193,7 @@ function inspect(
       return;
     }
     if (
+      !native &&
       ast.isExportDeclaration(n) &&
       n.moduleSpecifier &&
       ast.isStringLiteral(n.moduleSpecifier) &&
@@ -191,6 +203,7 @@ function inspect(
     }
     if (
       ast.isCallExpression(n) &&
+      !native &&
       n.expression.kind === ast.SyntaxKind.ImportKeyword &&
       n.arguments[0] &&
       literalSpecifier(n.arguments[0])?.endsWith(".tmacro")
@@ -290,13 +303,26 @@ function inspect(
   return plan;
 }
 
-/**
- * Expand trusted macro modules in a closed project, using TypeScript's semantic
- * checker for both input and output. No JS from ordinary application files runs.
- * Files/outputs are project-relative. Only files reachable from entry are emitted.
- */
-export async function compileProject(options: CompilerOptions): Promise<CompileResult> {
-  const entry = key(options.entry);
+/** Internal project-profile seam. The installable in-memory API remains closed; only
+ * the configured worker supplies these native project/host capabilities. */
+interface ConfiguredExpansion extends Pick<CompilerOptions, "maxRounds" | "reportPhase"> {
+  readonly session: ConfiguredSession;
+  readonly graph: ReturnType<typeof discoverApplication>;
+  readonly prepareModule: NonNullable<CompilerOptions["prepareModule"]>;
+}
+export async function compileProject(
+  options: CompilerOptions | ConfiguredExpansion,
+): Promise<CompileResult> {
+  const native = "session" in options ? options : undefined;
+  const closed = "entry" in options ? options : undefined;
+  const entry = closed && key(closed.entry);
+  const abs = native ? (name: string) => name : closedAbs;
+  const relativeKey = native
+    ? (path: string) => native.session.base.program.getSourceFile(path)?.fileName ?? path
+    : closedKey;
+  const shimPath = native ? (name: string) => name : closedShimPath;
+  const select = native?.session.select ?? firstProject;
+  const at = native ? configuredLocation : closedLocation;
   const budget = options.maxRounds ?? 32;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > 1024) {
     throw new Error("maxRounds must be an integer between 1 and 1024");
@@ -305,7 +331,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   const definitions = new Map<string, string>();
   // Applications in distinct files have observable builder order. Use normalized
   // project keys, never the caller's object enumeration or the process's locale.
-  const inputs = Object.entries(options.files).map(([raw, text]) => [key(raw), text] as const);
+  const inputs = native
+    ? [...native.graph.sources, ...native.graph.definitions]
+    : Object.entries(closed?.files ?? {}).map(([raw, text]) => [key(raw), text] as const);
   inputs.sort(([a], [b]) => {
     if (a === b) {
       return 0;
@@ -313,18 +341,21 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     return a < b ? -1 : 1;
   });
   for (const [path, text] of inputs) {
-    const map = path.endsWith(".tmacro") ? definitions : sources;
+    const definition = native ? native.graph.definitions.has(path) : path.endsWith(".tmacro");
+    const map = definition ? definitions : sources;
     if (map.has(path)) {
       throw new Error(`Duplicate project path: ${path}`);
     }
     map.set(path, text);
   }
-  if (!sources.has(entry)) {
-    throw new Error(`Missing TypeScript entry: ${entry}`);
-  }
-  for (const f of definitions.keys()) {
-    if (sources.has(shimPath(f))) {
-      throw new Error(`Macro declaration shim collides with project input: ${shimPath(f)}`);
+  if (entry !== undefined) {
+    if (!sources.has(entry)) {
+      throw new Error(`Missing TypeScript entry: ${entry}`);
+    }
+    for (const f of definitions.keys()) {
+      if (sources.has(shimPath(f))) {
+        throw new Error(`Macro declaration shim collides with project input: ${shimPath(f)}`);
+      }
     }
   }
   const modules = new Map<string, PreparedMacroModule>();
@@ -339,8 +370,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
       return registry.prepare(file);
     });
-  using api = new API();
-  const compilerOptions = {
+  using lifetime = new DisposableStack();
+  const api = native?.session.api ?? lifetime.use(new API());
+  const compilerOptions = native?.session.base.parsedCommandLine.options ?? {
     strict: true,
     target: ast.ScriptTarget.ES2022,
     module: ModuleKind.ESNext,
@@ -373,7 +405,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     });
     throw new Error(
       formatDiagnostics(mapped, {
-        getCurrentDirectory: () => virtualRoot,
+        getCurrentDirectory: () => (native ? dirname(native.session.config) : virtualRoot),
         getCanonicalFileName: (file) => api.getCanonicalFileName(file),
         getNewLine: () => api.getNewLine(),
       }).trim(),
@@ -408,14 +440,22 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   let rounds = 0;
   let erased = false;
   while (true) {
-    const entries: [string, string][] = [...sources].map(([k, v]) => [abs(k), v]);
-    if (!erased) {
+    const entries: [string, string][] = [...sources]
+      .filter(([k]) => !native || revised.has(k))
+      .map(([k, v]) => [abs(k), v]);
+    if (!erased && !native) {
       for (const k of definitions.keys()) {
         entries.push([abs(shimPath(k)), modules.get(k)?.shim ?? "export {};"]);
       }
     }
-    const open = (rows: readonly [string, string][]) =>
-      api.createSnapshot({
+    const open = (rows: readonly [string, string][]) => {
+      if (native) {
+        return native.session.open(rows, erased ? "application" : "authoring");
+      }
+      if (!entry) {
+        throw new Error("No closed project entry.");
+      }
+      return api.createSnapshot({
         fileSystem: createProjectFileSystem([...rows]),
         createPrograms: [
           {
@@ -424,8 +464,10 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           },
         ],
       });
+    };
     using snap = open(entries);
-    const { program, checker } = firstProject(snap);
+    const project = select(snap);
+    const { program, checker } = project;
     const live = [...sources].flatMap(([file, text]) => {
       const parsed = program.getSourceFile(abs(file));
       return parsed ? [{ file, text, parsed }] : [];
@@ -486,13 +528,16 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       typeBatch = undefined;
     }
     function checkedOverlay(overlays: ReadonlyMap<string, string>) {
-      return open(
-        entries.map(([path, text]) => {
-          // Windows disk paths and native source filenames can differ in slash style.
-          const native = nativePaths.get(relativeKey(path));
-          return [path, (native && overlays.get(native)) ?? text];
-        }),
+      // Proofs may also edit a previously unchanged dependency (e.g. to expose a
+      // suppressed diagnostic). Normalize by the same physical/closed keys as this view.
+      const rows = new Map(
+        entries.map(([path, text]) => [relativeKey(path), [path, text] as [string, string]]),
       );
+      for (const [path, text] of overlays) {
+        const file = relativeKey(path);
+        rows.set(file, [abs(file), text]);
+      }
+      return open([...rows.values()]);
     }
     function attest(
       plans: readonly Scan[],
@@ -516,7 +561,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
                 roots.some(({ node }) => node.getStart() <= position && position < node.end),
         };
       });
-      const check = verifyBoundaries(files, checkedOverlay, diagnostics);
+      const check = verifyBoundaries(files, checkedOverlay, diagnostics, select);
       if (!check) {
         return;
       }
@@ -551,8 +596,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     const proof = pending.at(-1);
     const plans = live
-      .filter(({ file }) => !file.endsWith(".d.ts") && (!proof || proof.file === file))
-      .map(({ file, text, parsed }) => inspect(file, text, parsed, checker, proof?.operand));
+      .filter(
+        ({ file }) =>
+          (native ? native.graph.applications.has(file) : !file.endsWith(".d.ts")) &&
+          (!proof || proof.file === file),
+      )
+      .map(({ file, text, parsed }) =>
+        inspect(file, text, parsed, checker, proof?.operand, native && project),
+      );
     if (proof && !plans.some((p) => p.roots.length)) {
       const source = program.getSourceFile(abs(proof.file));
       // A temporary wrapper around a direct never-returning call changes
@@ -712,14 +763,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
               nativeOutputKeys(
                 node,
                 recipe,
-                (text) =>
-                  open(
-                    entries.map(([path, original]) => [
-                      path,
-                      path === abs(p.file) ? text : original,
-                    ]),
-                  ),
+                (text) => checkedOverlay(new Map([[abs(p.file), text]])),
                 anchor,
+                select,
               ),
           });
         });
@@ -852,6 +898,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         unsuppressedText,
         at,
         (use, declaration) => observations.preserveErasedCallable(use, declaration),
+        select,
       );
       for (const p of plans) {
         if (p.imports.length) {
@@ -875,6 +922,10 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     const js: Record<string, string> = Object.create(null);
     for (const p of plans) {
       expanded[p.file] = p.source;
+      // Only the native whole-project publisher may plan configured artifacts.
+      if (native) {
+        continue;
+      }
       const emit = program.getJavaScriptEmit([abs(p.file)]);
       diagnostics(emit.diagnostics);
       for (const [path, file] of emit.outputFiles) {

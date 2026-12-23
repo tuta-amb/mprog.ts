@@ -2,7 +2,7 @@ import * as ast from "typescript/ast";
 import type { Checker, Snapshot, Type } from "typescript/sync";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
-import { firstProject } from "./native-project.ts";
+import { firstProject, type ProjectSelector } from "./native-project.ts";
 import { literalKeys } from "./reflection-keys.ts";
 import {
   applicationAnchor,
@@ -126,6 +126,7 @@ export function nativeOutputKeys(
   recipe: TypeRecipe,
   open: (source: string) => Snapshot,
   anchor: DeclarationAnchor,
+  select: ProjectSelector = firstProject,
 ): ReadonlySet<string> | undefined {
   const file = call.getSourceFile();
   const start = call.getStart();
@@ -134,7 +135,7 @@ export function nativeOutputKeys(
   const key = `keyof (${recipe.text})`;
   const suffix = "), (function():never{throw 0;})()))";
   using snap = open(file.text.slice(0, start) + left + key + suffix + file.text.slice(call.end));
-  const { program, checker } = firstProject(snap);
+  const { program, checker } = select(snap);
   const source = program.getSourceFile(file.fileName);
   if (!source) {
     return;
