@@ -566,13 +566,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       );
       const evidence = attest([], { file: proof.file, ranges: [{ start, end }] });
       const checked = source && checkedResultOperand(source, proof.boundary, checker);
-      if (!checked) {
+      if (!checked || !source) {
         const location = ledger.origin(proof.file, start);
         throw new Error(
           `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
         );
       }
       evidence?.dependencies.visit(checked.operand);
+      observations.verifyReceiver(proof, source, checked.operand, checkedOverlay);
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
         { start: proof.operand.end, end, text: proof.suffix },
@@ -648,6 +649,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     }
     const verifyAlias = attest(plans, active)?.check;
     for (const plan of plans) {
+      observations.recordReceivers(plan.calls.keys(), checker);
       observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
     }
     if (p || plans.some((plan) => plan.typeQueries.length)) {

@@ -1,12 +1,32 @@
 import * as ast from "typescript/ast";
-import { type Checker, SymbolFlags } from "typescript/sync";
+import { type Checker, SignatureKind, type Snapshot, SymbolFlags } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
+import type { PendingResult } from "./compiler-result-stack.ts";
+import { firstProject } from "./native-project.ts";
 
 type Consumer = ast.CallExpression | ast.NewExpression | ast.TaggedTemplateExpression;
 const isConsumer = (n: ast.Node): n is Consumer =>
   ast.isCallExpression(n) || ast.isNewExpression(n) || ast.isTaggedTemplateExpression(n);
+
+/** Only callable declarations owned by an actual anonymous object literal.
+ * A field remains a field; this does not equate its variance with a method. */
+function callableOwner(declaration: ast.Node) {
+  let member: ast.Node = declaration;
+  if (ast.isArrowFunction(declaration) || ast.isFunctionExpression(declaration)) {
+    if (
+      !ast.isPropertyAssignment(declaration.parent) ||
+      declaration.parent.initializer !== declaration
+    ) {
+      return;
+    }
+    member = declaration.parent;
+  } else if (!ast.isMethodDeclaration(declaration)) {
+    return;
+  }
+  return ast.isObjectLiteralExpression(member.parent) ? member.parent : undefined;
+}
 
 function inferredFunction(n: ast.Node): n is ast.FunctionLikeDeclaration {
   return ast.isFunctionLikeDeclaration(n) && !!n.body && !("type" in n && n.type);
@@ -76,6 +96,8 @@ export class NativeObservations {
   >();
   readonly #baselines = new Set<string>();
   readonly #erased = new Map<string, string>();
+  readonly #receivers = new Map<string, ReadonlySet<string>>();
+  readonly #deferredMethods = new Map<string, string>();
   readonly #ledger: CaptureLedger;
   constructor(ledger: CaptureLedger) {
     this.#ledger = ledger;
@@ -108,6 +130,196 @@ export class NativeObservations {
         JSON.stringify([origin.file, origin.offset, declaration.parent.name.text]),
       );
     }
+  }
+  /** A genuine copied operand has both original UTF-16 boundaries. Merely
+   * sharing a generated call-site anchor is not evidence of syntax identity. */
+  #receiverKey(node: ast.Node) {
+    const start = this.#ledger.declarationOrigin(node);
+    const end = this.#ledger.declarationOrigin(node, node.end - 1);
+    if (!start || !end || start.synthesized || end.synthesized || start.file !== end.file) {
+      return;
+    }
+    return JSON.stringify([start.file, start.offset, end.offset, node.kind]);
+  }
+
+  /** Remember native method declarations of actual authored argument types,
+   * before a previous expansion can erase a flow-changing assignment. Only
+   * object-literal callable members are eligible for structural-result reification. */
+  recordReceivers(calls: Iterable<ast.CallExpression>, checker: Checker): void {
+    for (const call of calls) {
+      for (const arg of call.arguments) {
+        const origin = this.#ledger.declarationOrigin(arg);
+        const key = origin?.generation === 0 && this.#receiverKey(arg);
+        if (!key || this.#receivers.has(key)) {
+          continue;
+        }
+        const type = checker.getTypeAtLocation(arg);
+        const owner = type.getSymbol()?.declarations;
+        const methods = new Set<string>();
+        this.#receivers.set(key, methods);
+        if (!owner?.some((h) => h.kind === ast.SyntaxKind.ObjectLiteralExpression)) {
+          continue;
+        }
+        for (const property of checker.getPropertiesOfType(type)) {
+          const member = checker.getTypeOfPropertyOfType(type, property.name);
+          if (!member) {
+            continue;
+          }
+          for (const sig of checker.getSignaturesOfType(member, SignatureKind.Call)) {
+            const d = sig.declaration?.resolve();
+            const container = d && callableOwner(d);
+            if (d && container && owner.some((h) => h.resolve() === container)) {
+              methods.add(this.#ledger.declarationId(d));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #immutableReceiver(call: Consumer, checker: Checker) {
+    const callee = ast.isTaggedTemplateExpression(call) ? call.tag : call.expression;
+    if (!(ast.isPropertyAccessExpression(callee) || ast.isElementAccessExpression(callee))) {
+      return;
+    }
+    let receiver = callee.expression;
+    while (ast.isParenthesizedExpression(receiver)) {
+      receiver = receiver.expression;
+    }
+    if (!ast.isIdentifier(receiver)) {
+      return;
+    }
+    const symbol = checker.getSymbolAtLocation(receiver);
+    const declaration = symbol?.declarations.length === 1 && symbol.declarations[0].resolve();
+    if (
+      declaration &&
+      ast.isVariableDeclaration(declaration) &&
+      ast.isVariableDeclarationList(declaration.parent) &&
+      declaration.parent.flags & ast.NodeFlags.Const &&
+      declaration.initializer
+    ) {
+      return declaration;
+    }
+  }
+  #deferredKey(node: Consumer, receiver: string, at: number) {
+    const origin = this.#ledger.declarationOrigin(node, at);
+    // A copied authored consumer may have a new occurrence identity, but
+    // still denotes the same immutable receiver. Don't conflate that read
+    // with another const declaration or a merely same-spelled method.
+    const consumer =
+      origin && !origin.synthesized
+        ? [node.kind, origin.file, origin.offset]
+        : this.#ledger.declarationId(node, at);
+    return JSON.stringify([consumer, receiver]);
+  }
+  /** Examine the uncast captured receiver in a separate native program. The
+   * real result seal still governs the published ABI. We only compare an
+   * originally selected authored callable if it belonged to the
+   * actual copied argument, not a different intentional result or newly
+   * generated object. No user code or alternative checker executes here. */
+  verifyReceiver(
+    proof: PendingResult,
+    source: ast.SourceFile,
+    operand: ast.Expression,
+    open: (overlays: ReadonlyMap<string, string>) => Snapshot,
+  ): void {
+    let methods: ReadonlySet<string> | undefined;
+    for (let current = operand; ; current = current.expression) {
+      const key = this.#receiverKey(current);
+      methods = key ? this.#receivers.get(key) : undefined;
+      if (methods || !ast.isParenthesizedExpression(current)) {
+        break;
+      }
+    }
+    if (
+      !methods?.size ||
+      ![...this.#seen.values()].some((f) => f.selection && methods.has(f.selection))
+    ) {
+      return;
+    }
+    const { start, end } = proof;
+    const body = source.text.slice(proof.operand.start, proof.operand.end);
+    const unsealed = `${source.text.slice(0, start)}(${body})${source.text.slice(end)}`;
+    const nextEnd = start + body.length + 2;
+    function oldPosition(position: number) {
+      if (position <= start) {
+        return position;
+      }
+      if (position >= nextEnd) {
+        return position + end - nextEnd;
+      }
+      if (position === nextEnd - 1) {
+        return proof.end - 1;
+      }
+      return proof.operand.start + position - start - 1;
+    }
+    using view = open(new Map([[source.fileName, unsealed]]));
+    const { program, checker } = firstProject(view);
+    const candidate = program.getSourceFile(source.fileName);
+    if (!candidate) {
+      throw new Error("Missing unsealed native receiver evidence");
+    }
+    const identity = (node: ast.Node, position = node.getStart()) =>
+      this.#ledger.declarationId(
+        node,
+        node.getSourceFile() === candidate ? oldPosition(position) : position,
+      );
+
+    const containsOperand = (node: ast.Node) => node.getStart() <= start && nextEnd <= node.end;
+    const usesOperand = (call: Consumer) => {
+      const callee = ast.isTaggedTemplateExpression(call) ? call.tag : call.expression;
+      if (containsOperand(callee)) {
+        return { direct: true } as const;
+      }
+      // A native immutable variable may carry the same result to a later
+      // method call. Do not follow arbitrary assignment/data flow here.
+      const receiver = this.#immutableReceiver(call, checker);
+      if (
+        receiver?.initializer &&
+        receiver.getSourceFile() === candidate &&
+        containsOperand(receiver.initializer)
+      ) {
+        return { direct: false, receiver: identity(receiver) } as const;
+      }
+    };
+    const visit = (node: ast.Node) => {
+      const use = isConsumer(node) && usesOperand(node);
+      if (use && isConsumer(node)) {
+        const expected = this.#seen.get(identity(node, position(node)))?.selection;
+        if (expected && methods.has(expected)) {
+          const selected = checker.getResolvedSignature(node).declaration?.resolve();
+          if (selected && callableOwner(selected)) {
+            const location =
+              selected.getSourceFile() === candidate
+                ? oldPosition(selected.getStart())
+                : selected.getStart();
+            const authored = this.#ledger.declarationOrigin(selected, location);
+            if (
+              authored &&
+              !authored.synthesized &&
+              authored.generation === 0 &&
+              identity(selected) !== expected
+            ) {
+              if (use.direct) {
+                const at = this.#ledger.origin(proof.file, oldPosition(node.getStart()));
+                throw new Error(
+                  `${at.file}:${at.line}:${at.column}: Macro expansion changed this selected native method or callable member before result sealing; its original declaration must survive expansion.`,
+                );
+              }
+              // This later consumer may itself be unused syntax. A proof of
+              // the immutable receiver's changed selection creates an
+              // obligation only if the consumer survives all demands.
+              this.#deferredMethods.set(
+                this.#deferredKey(node, use.receiver, oldPosition(position(node))),
+                expected,
+              );
+            }
+          }
+        }
+      }
+      node.forEachChild(visit);
+    };
+    visit(candidate);
   }
   #facts(n: Observed, checker: Checker): Facts | undefined {
     // Native anonymous type syntax can be reified by the proven result seal.
@@ -199,6 +411,23 @@ export class NativeObservations {
   }
   #observe(file: string, node: Observed, checker: Checker, mode: "record" | "repeat" | "final") {
     const key = this.#ledger.declarationId(node, position(node));
+    if (mode === "final" && isConsumer(node)) {
+      const receiver = this.#immutableReceiver(node, checker);
+      if (receiver) {
+        const deferred = this.#deferredMethods.get(
+          this.#deferredKey(node, this.#ledger.declarationId(receiver), position(node)),
+        );
+        if (deferred) {
+          const actual = checker.getResolvedSignature(node).declaration?.resolve();
+          if (!actual || this.#ledger.declarationId(actual) !== deferred) {
+            const at = this.#ledger.origin(file, node.getStart());
+            throw new Error(
+              `${at.file}:${at.line}:${at.column}: Macro expansion changed this selected native method or callable member before result sealing; its original declaration must survive expansion.`,
+            );
+          }
+        }
+      }
+    }
     const expected = this.#seen.get(key);
     if ((mode === "record" && expected) || (mode === "final" && !expected)) {
       return;

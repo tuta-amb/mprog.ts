@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as ast from "typescript/ast";
+import { API, ModuleKind } from "typescript/sync";
+import { firstProject, requireSourceFile } from "../../src/native-project.ts";
+import { createProjectFileSystem } from "../../src/project-filesystem.ts";
+import { buildFixture } from "../support/build-fixture.ts";
+
+const operations = (retain: boolean) => `
+  import type {Quote} from "mprog.ts/meta";
+  export function keep<T>(v:Quote<T>):Quote<T>{console.log("keep"); return v;}
+  export function drop<T>(v:Quote<T>):Quote<number>{console.log("drop"); return quote { ${retain ? "(~{v},0)" : "0"} };}
+  export function other<T>(first:Quote<T>,second:Quote<T>):Quote<T>{return second;}
+`;
+const prefix = `
+  import {keep,drop,other} from "./ops.tmacro" with {type:"macro"};
+  const variants={idle:{read(n:number):number{return n+1}},active:{read(n:number):number{return n+2}}};
+  let state:"idle"|"active"="idle";
+`;
+test("the pinned native checker selects distinct authored methods of equal structural type", () => {
+  const file = "/app.ts";
+  const declarationView = prefix.replace(
+    /^\s*import[^;]+;/u,
+    "declare function keep<T>(value:T):T; declare function drop<T>(value:T):number;",
+  );
+  const selected = (effect: string) => {
+    const text = `${declarationView}${effect}; export const observed=keep(variants[state]).read(10);`;
+    using api = new API();
+    using snap = api.createSnapshot({
+      fileSystem: createProjectFileSystem([[file, text]]),
+      createPrograms: [
+        {
+          rootFiles: [file],
+          compilerOptions: {
+            strict: true,
+            module: ModuleKind.ESNext,
+            target: ast.ScriptTarget.ES2022,
+            types: [],
+          },
+        },
+      ],
+    });
+    const { program, checker } = firstProject(snap);
+    assert.deepEqual(program.getSemanticDiagnostics(), []);
+    const source = requireSourceFile(program, file);
+    const token = ast.getTokenAtPosition(source, text.lastIndexOf("read(10)"));
+    assert.ok(
+      ast.isPropertyAccessExpression(token.parent) && ast.isCallExpression(token.parent.parent),
+    );
+    const signature = checker.getResolvedSignature(token.parent.parent);
+    const method = signature.declaration?.resolve();
+    assert.ok(method && ast.isMethodDeclaration(method));
+    assert.equal(checker.typeToString(checker.getReturnTypeOfSignature(signature)), "number");
+    return method.getText();
+  };
+  assert.match(selected('drop(state="active")'), /n\+2/u);
+  assert.match(selected("0"), /n\+1/u);
+});
+const examples = [
+  ["separate call", 'drop(state="active"); export const observed=keep(variants[state]).read(10);'],
+  ["nested syntax", 'export const observed=keep((drop(state="active"),variants[state])).read(10);'],
+  [
+    "inferred binding",
+    'drop(state="active"); const receiver=keep(variants[state]); export const observed=receiver.read(10);',
+  ],
+  [
+    "later copied consumer",
+    'drop(state="active"); const receiver=keep(variants[state]); export const observed=keep(receiver.read(10));',
+  ],
+] as const;
+for (const [name, body] of examples) {
+  test(`a structural result seal cannot hide a changed authored method: ${name}`, (t) => {
+    const bad = buildFixture(t, {
+      "ops.tmacro": operations(false),
+      "main.ts": `${prefix}${body}console.log(observed);`,
+    }).build();
+    assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+    assert.match(
+      bad.stderr,
+      /main\.ts:\d+:\d+:.*(?:native overload|selected.*member|selected.*method|instantiation)/iu,
+    );
+  });
+  test(`retaining the selected authored method allows a structural result seal: ${name}`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": operations(true),
+      "main.ts": `${prefix}${body}console.log(observed);`,
+    });
+    const built = app.build();
+    assert.equal(built.status, 0, built.stderr);
+    const run = app.app();
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trim(), "12");
+  });
+}
+test("dropping unrelated syntax does not inhibit a stable selection or a deliberately different same-shaped capture", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+    drop(state="active");
+    export const stable=keep(variants.active).read(10);
+    export const intended=other(variants.active,variants.idle).read(10);
+    console.log(stable,intended);
+  `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = app.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "12 11");
+});
+
+test("a later discarded consumer imposes no method-selection obligation", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+      drop(state="active");
+      const receiver=keep(variants[state]);
+      drop(receiver.read(10));
+      drop(keep(variants[state]).read(10));
+      console.log("safe");
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(built.stdout.split(/\r?\n/u).filter((line) => line === "keep").length, 1);
+  assert.equal(app.app().stdout.trim(), "safe");
+});
+test("restoration inside surviving syntax is checked only after the child settles", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": operations(false),
+    "main.ts":
+      prefix +
+      `
+      const observed=keep((drop(state="active"),state="active",variants[state])).read(10);
+      console.log(observed);
+    `,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "12");
+});
+
+for (const [kind, body] of [
+  [
+    "arrow field",
+    prefix.replace(
+      "idle:{read(n:number):number{return n+1}},active:{read(n:number):number{return n+2}}",
+      "idle:{read:(n:number)=>n+1},active:{read:(n:number)=>n+2}",
+    ),
+  ],
+  ["function field", prefix.replaceAll("read(n:number):number", "read:function(n:number):number")],
+] as const) {
+  for (const retain of [false, true]) {
+    test(`an own ${kind} ${retain ? "keeps" : "cannot silently switch"} its selected native declaration`, (t) => {
+      const app = buildFixture(t, {
+        "ops.tmacro": operations(retain),
+        "main.ts": `${body}drop(state="active"); export const observed=keep(variants[state]).read(10); console.log(observed);`,
+      });
+      const built = app.build();
+      assert.equal(built.status, retain ? 0 : 1, built.stderr + built.stdout);
+      if (retain) {
+        assert.equal(app.app().stdout.trim(), "12");
+      } else {
+        assert.match(built.stderr, /selected native method or callable member/u);
+      }
+    });
+  }
+}
