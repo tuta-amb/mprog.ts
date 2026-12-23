@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import * as ts from "typescript/ast";
 import { type API, ModuleKind, type Project } from "typescript/sync";
+import { verifyImportConditions } from "./configured-conditions.ts";
+import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
 import { isMarked, sameFile } from "./configured-native.ts";
 
 export interface HostObservation {
@@ -75,7 +77,10 @@ function nodeResolve(specifier: string, importer: string, at: string): string {
   }
   return parsed.href;
 }
-export function verifyHostObservations(evidence: HostExecutableEvidence): void {
+export function verifyHostObservations(
+  evidence: HostExecutableEvidence,
+  customConditions: readonly string[],
+): void {
   for (const entry of evidence.files) {
     if (revision(entry.path) !== entry.revision) {
       throw new Error(`${entry.path}: an ordinary executable build dependency changed; retry.`);
@@ -84,6 +89,15 @@ export function verifyHostObservations(evidence: HostExecutableEvidence): void {
   for (const entry of evidence.resolutions) {
     if (nodeResolve(entry.specifier, entry.importer, entry.importer) !== entry.url) {
       throw new Error(`${entry.importer}: ordinary executable module resolution changed; retry.`);
+    }
+    if (!isBuiltin(entry.url)) {
+      verifyImportConditions(
+        entry.specifier,
+        entry.importer,
+        entry.url,
+        customConditions,
+        entry.importer,
+      );
     }
   }
 }
@@ -96,6 +110,7 @@ interface PlannedModule {
   readonly text: string;
   readonly edges: Map<string, Link>;
   readonly exports: Set<string>;
+  linked: boolean;
 }
 function relativeSpecifier(text: string) {
   return text.startsWith("./") || text.startsWith("../");
@@ -169,7 +184,9 @@ function staticEdges(api: API, path: string, text: string, at: string) {
       }
       edges.push(n.moduleSpecifier.text);
     }
-    n.forEachChild((child) => visit(child, inFunction || ts.isFunctionLike(n)));
+    n.forEachChild((child) =>
+      visit(child, inFunction || (ts.isFunctionLike(n) && !ts.isComputedPropertyName(child))),
+    );
   }
   visit(parsed.sourceFile);
   return { edges, exports };
@@ -241,6 +258,18 @@ export class ConfiguredHostLoader implements Disposable {
   }
   #resolve(specifier: string, importer: string, at: string) {
     const url = nodeResolve(specifier, importer, at);
+    if (!isBuiltin(url)) {
+      // One physical package may contain distinct, individually well-typed
+      // editions. Its parent directory or a matching URL is not a condition
+      // witness for the declaration admitted by the configured checker.
+      verifyImportConditions(
+        specifier,
+        importer,
+        url,
+        this.#project.parsedCommandLine.options.customConditions ?? [],
+        at,
+      );
+    }
     const key = JSON.stringify([specifier, importer]);
     const prior = this.#resolutions.get(key);
     if (prior && prior.url !== url) {
@@ -254,7 +283,7 @@ export class ConfiguredHostLoader implements Disposable {
     if (this.#modules.size >= 512 || this.#bytes > 16 * 1024 * 1024) {
       reject(at, "ordinary executable graph exceeds its checked source budget");
     }
-    const module = { url, text, exports, edges: new Map<string, Link>() };
+    const module = { url, text, exports, edges: new Map<string, Link>(), linked: false };
     this.#modules.set(url, module);
     return module;
   }
@@ -390,6 +419,33 @@ export class ConfiguredHostLoader implements Disposable {
     return { url, local: true };
   }
 
+  #verifyLink(root: string, at: string) {
+    if (this.#modules.get(root)?.linked) {
+      return;
+    }
+    const closure = new Map<string, PlannedModule>();
+    const visit = (url: string) => {
+      const m = this.#modules.get(url);
+      if (!m || closure.has(url)) {
+        return;
+      }
+      closure.set(url, m);
+      for (const edge of m.edges.values()) {
+        visit(edge.url);
+      }
+    };
+    visit(root);
+    const sources: HostLinkSource[] = [...closure.values()].map((m) => ({
+      url: m.url,
+      text: m.text,
+      edges: [...m.edges].map(([name, e]) => [name, e.url]),
+    }));
+    verifyHostLink(root, sources, at);
+    for (const m of closure.values()) {
+      m.linked = true;
+    }
+  }
+
   dependency(
     stmt: ts.ImportDeclaration,
     at: string,
@@ -430,6 +486,9 @@ export class ConfiguredHostLoader implements Disposable {
           if (required.some((name) => name !== "*" && !exported?.has(name))) {
             return reject(at, "ordinary helper has no directly verified named ESM export");
           }
+          if (link.url.startsWith("file:")) {
+            this.#verifyLink(link.url, at);
+          }
         } catch (e) {
           for (const url of this.#modules.keys()) {
             if (!priorModules.has(url)) {
@@ -459,7 +518,10 @@ export class ConfiguredHostLoader implements Disposable {
         if (!planned) {
           return reject(at, "ordinary dependency was not certified before initialization");
         }
-        verifyHostObservations(this.observations());
+        verifyHostObservations(
+          this.observations(),
+          this.#project.parsedCommandLine.options.customConditions ?? [],
+        );
         if (!this.#hooks) {
           this.#hooks = registerHooks({
             resolve: (specifier, context, next) => {

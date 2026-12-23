@@ -4,7 +4,7 @@ import * as ts from "typescript/ast";
 import { toRootedDirectoryPath, toRootedFilePath } from "typescript/path";
 import type { EmitOutput, Project } from "typescript/sync";
 import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
-import type { HostExecutableEvidence } from "./configured-host-loader.ts";
+import { type HostExecutableEvidence, verifyHostObservations } from "./configured-host-loader.ts";
 import {
   type ConfiguredSession,
   reportDiagnostics as diagnostics,
@@ -560,6 +560,11 @@ export function planConfigured(
     throw new Error(
       `The selected project ${r.config} does not own ${r.entry} as an application source.`,
     );
+  }
+  if (candidate?.hostExecutable) {
+    // Reopen the actual selected config in this fresh planner. No condition
+    // profile supplied by the candidate itself can certify its runnable code.
+    verifyHostObservations(candidate.hostExecutable, cfg.options.customConditions ?? []);
   }
   return { kind: "ready", files, ...observation, outDir, noEmit, declarationOnly, expanded };
 }
