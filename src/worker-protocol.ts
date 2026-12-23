@@ -58,7 +58,15 @@ type PlanWire =
   | (PlanMetadata & { kind: "expansion" })
   | (PlanMetadata & { kind: "ready"; files: Files; expanded?: string });
 
-export type Request = Run | ConfiguredRun | ConfiguredPlanRun;
+/** Native file-only selection precedes ownership and planning. Keep the
+ * selected lexical file path, including any native symlink context. */
+export interface ConfiguredDiscoveryRun {
+  v: 1;
+  kind: "discover-configured";
+  entry: string;
+}
+
+export type Request = Run | ConfiguredRun | ConfiguredPlanRun | ConfiguredDiscoveryRun;
 
 export type Reply =
   | { v: 1; kind: "phase"; site: BuildSite | null }
@@ -72,6 +80,7 @@ export type Reply =
       runtimeProofs?: readonly RuntimeProof[];
     }
   | { v: 1; kind: "configured-plan"; plan: PlanWire }
+  | { v: 1; kind: "configured-discovery"; entry: string; config: string }
   | { v: 1; kind: "failure"; message: string; diagnostics?: readonly DefinitionDiagnostic[] };
 
 const record = (v: unknown): v is Record<string, unknown> =>
@@ -145,7 +154,16 @@ function isConfiguredPlanRun(v: unknown): v is ConfiguredPlanRun {
   );
 }
 export function isRequest(v: unknown): v is Request {
-  return isRun(v) || isConfiguredRun(v) || isConfiguredPlanRun(v);
+  return (
+    isRun(v) ||
+    isConfiguredRun(v) ||
+    isConfiguredPlanRun(v) ||
+    (record(v) &&
+      v.v === 1 &&
+      v.kind === "discover-configured" &&
+      absolutePath(v.entry) &&
+      only(v, ["v", "kind", "entry"]))
+  );
 }
 function location(v: unknown) {
   return (
@@ -304,6 +322,10 @@ export function isReply(v: unknown): v is Reply {
       );
     case "configured-plan":
       return plan(v.plan) && only(v, ["v", "kind", "plan"]);
+    case "configured-discovery":
+      return (
+        absolutePath(v.entry) && absolutePath(v.config) && only(v, ["v", "kind", "entry", "config"])
+      );
     case "failure":
       return (
         typeof v.message === "string" &&
