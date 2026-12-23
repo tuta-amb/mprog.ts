@@ -12,13 +12,14 @@ const definitions = {
 const target = { file: "nested/inner.tmacro", name: "inner" };
 const at = "outer.tmacro:2:42";
 
-function compile(text: string, start: number, name = target.name) {
+function compile(text: string, start: number, name = target.name, preamble = "") {
   let invoked = 0;
   const result = compileProject({
     entry: "main.ts",
     files: {
       ...definitions,
       "main.ts":
+        preamble +
         'import {outer} from "./outer.tmacro" with {type:"macro"}; export default outer();',
     },
     prepareModule: (file, source) => ({
@@ -73,5 +74,17 @@ test("residual token offsets are exact UTF-16 ranges, not byte or code point off
   const text = `/*🍊*/${alias}()`;
   const run = compile(text, Array.from("/*🍊*/").length);
   await assert.rejects(run.result, /outer\.tmacro:2:42: invalid.*macro reference/u);
+  assert.equal(run.invoked(), 0);
+});
+
+test("using the native shim as a local callback's type does not turn it into the imported macro", async () => {
+  const text = `((${alias}:typeof actual)=>${alias}())(()=>7)`;
+  const run = compile(
+    text,
+    text.lastIndexOf(alias),
+    "inner",
+    'import {inner as actual} from "./nested/inner.tmacro" with {type:"macro"};\n',
+  );
+  await assert.rejects(run.result, /outer\.tmacro:2:42:.*original declaration/u);
   assert.equal(run.invoked(), 0);
 });

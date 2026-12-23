@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import * as ast from "typescript/ast";
-import type { Checker } from "typescript/sync";
+import { type Checker, SymbolFlags } from "typescript/sync";
 import type { RenderedExpression, ResidualCallee } from "./capture-types.ts";
 
 interface LinkedCallee extends ResidualCallee {
@@ -66,10 +66,21 @@ export function linkResiduals(
           call.expression === id
             ? checker.getResolvedSignature(call)?.declaration?.resolve()
             : undefined;
+        // A local callback can have exactly the shim's callable type. Its
+        // selected signature alone does not make its *value* a marked import.
+        const symbol = checker.getSymbolAtLocation(id);
+        const imported =
+          symbol &&
+          symbol.flags & SymbolFlags.Alias &&
+          symbol.declarations.some((d) => d.kind === ast.SyntaxKind.ImportSpecifier)
+            ? checker.getAliasedSymbol(symbol)
+            : undefined;
         if (
           !selected ||
           !ast.isFunctionDeclaration(selected) ||
           selected.name?.text !== target.name ||
+          !imported ||
+          checker.getSymbolAtLocation(selected.name)?.id !== imported.id ||
           selected.getSourceFile() !== shim(target.file)
         ) {
           throw new Error(

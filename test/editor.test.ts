@@ -116,7 +116,12 @@ function accept(text: string, list: CompletionList, label: string, start: number
 
 /** A real consumer project: its own mapper configuration, unlocked editor buffers,
  * and an initializer that would leave evidence on disk if a macro were loaded. */
-async function project(t: TestContext, source: string, caller: string) {
+async function project(
+  t: TestContext,
+  source: string,
+  caller: string,
+  siblings: Readonly<Record<string, string>> = {},
+) {
   // Node and the native LSP can spell this same directory as "!" and "%21".
   const root = await mkdtemp(join(tmpdir(), "mprog editor! "));
   const file = join(root, "definition.tmacro");
@@ -158,6 +163,9 @@ async function project(t: TestContext, source: string, caller: string) {
       'throw new Error("Macro dependency executed during editing");',
     ].join("\n"),
   );
+  for (const [name, content] of Object.entries(siblings)) {
+    await writeFile(join(root, name), content);
+  }
   await writeFile(file, source);
   await writeFile(callerPath, caller);
   editor = await openEditor(root);
@@ -450,4 +458,58 @@ test("mapped completions retain string names after filtering mixed reflected fie
     [{ start: pos(mixed, access), end: pos(mixed, access + "f.name".length) }],
   );
   assert.equal(didExecute(), false);
+});
+
+test("a quoted imported macro has native alias completion, declaration and argument diagnostics", {
+  timeout: 30000,
+}, async (t) => {
+  const dependency = [
+    'import type { Quote } from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    "export function addOne(n: Quote<number>): Quote<number> { return quote { ~{n} + 1 }; }",
+  ].join("\r\n");
+  const outer = [
+    'import { addOne as selected } from "./child.tmacro" with { type: "macro" };',
+    'import type { Quote } from "mprog.ts/meta";',
+    "export function answer(): Quote<number> { return quote { /* 🦊 */ selected(41) }; }",
+  ].join("\r\n");
+  const caller =
+    'import { answer } from "./definition.tmacro" with {type:"macro"};\nexport const n: number = answer();';
+  const { editor, uri, callerUri, file, didExecute } = await project(t, outer, caller, {
+    "child.tmacro": dependency,
+  });
+  await editor.open(uri, outer, "tmacro");
+  assert.deepEqual(await editor.diagnostics(uri), []);
+  assert.deepEqual(await editor.diagnostics(callerUri), []);
+  const start = outer.lastIndexOf("selected");
+  const loc = await editor.definitions(uri, pos(outer, start + 3));
+  const definitions = Array.isArray(loc) ? loc : [loc].filter((target) => target !== null);
+  assert.ok(definitions.length, "a residual call must navigate to the authored dependency");
+  const child = new URL("child.tmacro", uri);
+  const decl = dependency.indexOf("function addOne") + "function ".length;
+  for (const target of definitions) {
+    assert.ok(refersToFile(target.uri, fileURLToPath(child)), JSON.stringify(target));
+    assert.deepEqual(target.range, {
+      start: pos(dependency, decl),
+      end: pos(dependency, decl + "addOne".length),
+    });
+  }
+  const partial = outer.replace("selected(41)", "sele(41)");
+  await editor.change(uri, partial, 2);
+  const completion = await editor.completions(uri, pos(partial, start + "sele".length));
+  const completed = accept(partial, completion, "selected", start, start + "sele".length);
+  assert.equal(completed, outer);
+  const bad = outer.replace("selected(41)", 'selected("four")');
+  await editor.change(uri, bad, 3);
+  const arg = bad.indexOf('"four"');
+  const error = (await editor.diagnostics(uri)).find((item) => item.code === 2345);
+  assert.ok(error, "the imported macro's erased numeric parameter is checked in the quote");
+  assert.deepEqual(error.range, { start: pos(bad, arg), end: pos(bad, arg + '"four"'.length) });
+  assert.equal(await readFile(file, "utf8"), outer);
+  assert.equal(await readFile(child, "utf8"), dependency);
+  assert.equal(
+    didExecute(),
+    false,
+    "neither editing nor navigation executes the build-time dependency",
+  );
 });
