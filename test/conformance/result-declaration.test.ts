@@ -980,3 +980,64 @@ test("native callable-object publications keep behavior and inferred assignment 
   assert.equal(built.status, 0, built.stderr);
   assert.equal(stable.app().stdout.trim(), "ok 3");
 });
+
+test("native global and module augmentations publish types even with no exports", async () => {
+  const ref = "export {};declare function drop(v:string):number;\n";
+  const state = 'let mode:"a"|"b"="a";drop(mode="b");const snap=mode;\n';
+  const op = (preserve: boolean) =>
+    `${meta} export function drop(v:Quote<string>):Quote<number>{return quote{${preserve ? "(~{v},0)" : "0"}};}`;
+  for (const [api, client, extra] of [
+    [
+      "declare global{interface MprogPublished{value:typeof snap;}}",
+      'import "./main.js";declare const x:MprogPublished;const v:"b"=x.value;',
+      {},
+    ],
+    [
+      'import "./base.js";declare module "./base.js"{interface Item{value:typeof snap;}}',
+      'import "./main.js";import type {Item} from "./base.js";declare const x:Item;const v:"b"=x.value;',
+      { "base.ts": "export interface Item{name:string;}" },
+    ],
+  ] as const) {
+    const sources: Files = extra;
+    const ordinary = declarations(
+      { ...sources, "main.ts": ref + state + api },
+      ({ program, checker }) => {
+        const source = requireSourceFile(program, absolute("main.ts"));
+        const module = checker.getSymbolAtLocation(source);
+        assert.ok(module);
+        assert.equal(checker.getExportsOfModule(module).length, 0);
+        assert.equal(source.moduleAugmentations?.length, 1);
+      },
+    );
+    assert.deepEqual(consume(ordinary, client), []);
+    assert.ok(
+      consume(
+        declarations({ ...sources, "main.ts": ref + state.replace('drop(mode="b");', "0;") + api }),
+        client,
+      ).some((d) => d.code === 2322),
+    );
+    const build = (preserve: boolean) =>
+      compileProject({
+        entry: "main.ts",
+        files: { ...sources, "main.ts": marked("drop") + state + api, "ops.tmacro": op(preserve) },
+      });
+    await assert.rejects(build(false), /main\.ts:\d+:\d+:.*(?:published|exported|native)/iu);
+    assert.deepEqual(consume(declarations((await build(true)).expanded), client), []);
+  }
+  // An augmentation's existence does not expose unrelated private locals.
+  const stable = await compileProject({
+    entry: "main.ts",
+    files: {
+      "main.ts":
+        marked("drop") + state + 'declare global{interface MprogPublished{value:"a"|"b";}}',
+      "ops.tmacro": op(false),
+    },
+  });
+  assert.deepEqual(
+    consume(
+      declarations(stable.expanded),
+      'import "./main.js";declare let x:MprogPublished;x.value="a";x.value="b";',
+    ),
+    [],
+  );
+});

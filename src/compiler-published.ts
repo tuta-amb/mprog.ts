@@ -89,7 +89,7 @@ export function publishedTypes(
 ): PublishedView | undefined {
   const names = new Set<ast.DeclarationName>();
   const fragments: Fragment[] = [];
-  if (!exported.size) {
+  if (!exported.size && !source.moduleAugmentations?.length) {
     return { names, fragments };
   }
   const program = declarations();
