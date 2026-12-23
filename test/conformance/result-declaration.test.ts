@@ -1375,3 +1375,97 @@ test("an exported nested record keeps its native method and declaration after a 
   assert.equal(compiled.status, 0, compiled.stderr);
   assert.equal(run.app().stdout.trim(), "25");
 });
+
+test("a native declaration may print the same local record as an inline type or a value query", async (t) => {
+  const body =
+    "const val={fn(n:number){return n+1}};export const out=id(val);console.log(out.fn(5));";
+  const snapshot = (files: Files) =>
+    declarations(files, ({ program, checker }) => {
+      const source = requireSourceFile(program, absolute("main.ts"));
+      const types = new Map<string, number>();
+      for (const s of source.statements) {
+        if (!ast.isVariableStatement(s)) {
+          continue;
+        }
+        for (const d of s.declarationList.declarations) {
+          if (ast.isIdentifier(d.name)) {
+            types.set(d.name.text, checker.getTypeAtLocation(d.name).id);
+          }
+        }
+      }
+      assert.ok(types.has("val"));
+      assert.equal(
+        types.get("val"),
+        types.get("out"),
+        "native type identity within this checker, not spellings across checkers",
+      );
+    });
+  const api = { "main.ts": `declare function id<T>(x:T):T;${body}` };
+  const before = snapshot(api);
+  assert.match(publishedVariableType(before, "main.d.ts", "out"), /fn\(n: number\): number/u);
+  const client = 'import {out} from "./main.js";const six:number=out.fn(5);';
+  const wrong = 'import {out} from "./main.js";out.fn("wrong");';
+  const files = {
+    "main.ts": marked("id") + body,
+    "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
+  };
+  const built = await compileProject({ entry: "main.ts", files });
+  const after = snapshot(built.expanded);
+  assert.match(publishedVariableType(after, "main.d.ts", "out"), /typeof val/u);
+  assert.equal(
+    publishedVariableType(before, "main.d.ts", "out"),
+    publishedVariableType(after, "main.d.ts", "val"),
+  );
+  for (const declarations of [before, after]) {
+    assert.deepEqual(consume(declarations, client), []);
+    assert.deepEqual(
+      consume(declarations, wrong).map((d) => d.code),
+      [2345],
+    );
+  }
+  const run = buildFixture(t, files);
+  const compiled = run.build();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.equal(run.app().stdout.trim(), "6");
+});
+
+test("a local value query cannot conceal a change of the private declaration in a record's public method", async () => {
+  const nominal = "export class Token{private readonly brand=1;read():number{return this.brand;}}";
+  const sources = { "hot.ts": nominal, "cold.ts": nominal };
+  const body = `import {Token as Hot} from "./hot.js";import {Token as Cold} from "./cold.js";
+    const rows={ hot:{fn(n:Hot):number{return n.read()+1}}, cold:{fn(n:Cold):number{return n.read()-1}} };
+    let mode:"cold"|"hot"="cold";drop(mode="hot");const val=rows[mode];export const out=id(val);`;
+  const client = (source: string) =>
+    `import {Token} from "./${source}.js";import {out} from "./main.js";const n:number=out.fn(new Token());`;
+  const decls = "declare function drop<T>(x:T):number;declare function id<T>(x:T):T;";
+  const native = (source: string) => declarations({ ...sources, "main.ts": decls + source });
+  const hot = native(body);
+  const cold = native(body.replace('drop(mode="hot");', "0;"));
+  assert.deepEqual(consume(hot, client("hot")), []);
+  assert.deepEqual(
+    consume(hot, client("cold")).map((d) => d.code),
+    [2345],
+  );
+  assert.deepEqual(
+    consume(cold, client("hot")).map((d) => d.code),
+    [2345],
+  );
+  const build = (retain: boolean) =>
+    compileProject({
+      entry: "main.ts",
+      files: {
+        ...sources,
+        "main.ts": marked("drop,id") + body,
+        "ops.tmacro":
+          meta +
+          `export function id<T>(v:Quote<T>):Quote<T>{return v;}export function drop<T>(v:Quote<T>):Quote<number>{return quote{${retain ? "(~{v},0)" : "0"}};}`,
+      },
+    });
+  await assert.rejects(build(false), /(?:changed|authentic|native result)/u);
+  const after = declarations((await build(true)).expanded);
+  assert.deepEqual(consume(after, client("hot")), []);
+  assert.deepEqual(
+    consume(after, client("cold")).map((d) => d.code),
+    [2345],
+  );
+});

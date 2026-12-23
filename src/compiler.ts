@@ -678,7 +678,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         return firstProject(view).program;
       };
       try {
-        run((source, exported) => publishedTypes(source, checker, exported, publication, api));
+        run((source, exported) =>
+          publishedTypes(source, checker, exported, publication, api, ledger),
+        );
       } finally {
         view?.[Symbol.dispose]();
       }

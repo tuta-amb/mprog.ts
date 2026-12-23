@@ -11,6 +11,7 @@ import {
 } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { firstProject } from "./native-project.ts";
+import { type LocalType, localTypeReader } from "./published-local.ts";
 
 export function namedTypeSite(n: ast.Node): n is ast.DeclarationName {
   return ast.isDeclarationName(n) && "name" in n.parent && n.parent.name === n;
@@ -33,9 +34,12 @@ interface PublishedSyntax {
   readonly start: number;
   readonly end: number;
 }
+interface PublishedPart extends PublishedSyntax {
+  readonly local?: LocalType<PublishedSyntax>;
+}
 interface Fragment {
   readonly owner: ast.Node;
-  readonly syntax: PublishedSyntax;
+  syntax: PublishedPart;
   guarded: boolean;
 }
 type Shape = [ast.SyntaxKind, string | Shape[]];
@@ -61,12 +65,28 @@ function nativeShape(fragment: PublishedSyntax) {
     }
   }
 }
-function unchanged(a: PublishedSyntax, b: PublishedSyntax) {
+function sameSyntax(a: PublishedSyntax, b: PublishedSyntax) {
   if (a.source.slice(a.start, a.end) === b.source.slice(b.start, b.end)) {
     return true;
   }
   const old = nativeShape(a);
   return old !== undefined && old === nativeShape(b);
+}
+function unchanged(a: PublishedPart, b: PublishedPart) {
+  if (sameSyntax(a, b)) {
+    return true;
+  }
+  const x = a.local;
+  const y = b.local;
+  return !!(
+    x &&
+    y &&
+    (x.target || y.target) &&
+    (!x.target || y.equals.has(x.target)) &&
+    (!y.target || x.equals.has(y.target)) &&
+    x.bindings === y.bindings &&
+    sameSyntax(x.type, y.type)
+  );
 }
 interface PublishedView {
   readonly names: ReadonlySet<ast.DeclarationName>;
@@ -86,6 +106,7 @@ export function publishedTypes(
   exported: ReadonlySet<number>,
   declarations: () => Program,
   api: API,
+  ledger: CaptureLedger,
 ): PublishedView | undefined {
   const names = new Set<ast.DeclarationName>();
   const fragments: Fragment[] = [];
@@ -101,8 +122,8 @@ export function publishedTypes(
     }
     const map = new SourceMap(JSON.parse(encoded.text));
     // The binder, not a name table, identifies merged/synthetic declaration
-    // owners. No libraries, dependency resolution, type checking or emit is
-    // needed in this declaration-only view.
+    // owners. No libraries, dependency resolution or emit are needed to
+    // read the local bindings in this declaration-only view.
     using view = api.createSnapshot({
       fileSystem: createFileSystem([[file, result.text]]),
       createPrograms: [
@@ -280,6 +301,16 @@ export function publishedTypes(
         : undefined;
     }
 
+    const print = (n: ast.Node): PublishedSyntax => ({
+      api,
+      file,
+      source: result.text,
+      kind: n.kind,
+      start: n.getStart(),
+      end: n.end,
+    });
+    const vars = new Map<Fragment, ast.VariableDeclaration>();
+    const localType = localTypeReader(source, checker, facade.checker, exact, print, ledger);
     let valid = true;
     function visit(n: ast.Node, parent?: Fragment, typeOwner?: Fragment) {
       const name = nameOf(n);
@@ -318,17 +349,13 @@ export function publishedTypes(
         if (owner) {
           scope = {
             owner,
-            syntax: {
-              api,
-              file,
-              source: result.text,
-              kind: printed.kind,
-              start: printed.getStart(),
-              end: printed.end,
-            },
+            syntax: print(printed),
             guarded: false,
           };
           fragments.push(scope);
+          if (printed === n && ast.isVariableDeclaration(n)) {
+            vars.set(scope, n);
+          }
           if (typed && !mapped && !def && !anonymous) {
             (typeOwner ?? scope).guarded = true;
           }
@@ -352,6 +379,12 @@ export function publishedTypes(
       );
     }
     visit(sourceFile);
+    for (const [f, d] of vars) {
+      const local = localType(d, f.guarded);
+      if (local) {
+        f.syntax = { ...f.syntax, local };
+      }
+    }
     return valid ? { names, fragments } : undefined;
   }
 }
@@ -364,7 +397,7 @@ export class PublishedFragments {
   readonly #ledger: CaptureLedger;
   readonly #before = new Map<
     string,
-    Map<string, { parts: PublishedSyntax[]; at: ReturnType<CaptureLedger["origin"]> }>
+    Map<string, { parts: PublishedPart[]; at: ReturnType<CaptureLedger["origin"]> }>
   >();
   constructor(ledger: CaptureLedger) {
     this.#ledger = ledger;
@@ -375,7 +408,7 @@ export class PublishedFragments {
   #groups(file: string, view: PublishedView, required: { has(key: string): boolean }) {
     const groups = new Map<
       string,
-      { parts: PublishedSyntax[]; at: ReturnType<CaptureLedger["origin"]> }
+      { parts: PublishedPart[]; at: ReturnType<CaptureLedger["origin"]> }
     >();
     for (const f of view.fragments) {
       const key = this.#key(f);
