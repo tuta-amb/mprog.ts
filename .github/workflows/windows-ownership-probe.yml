@@ -1,5 +1,5 @@
 # Temporary diagnostic branch only. Do not merge this workflow into the product.
-name: Windows ownership probe
+name: Windows configured integration probe
 on:
   push:
     branches: ["work/windows-ownership-probe"]
@@ -32,12 +32,17 @@ jobs:
       - run: npm run lint
       - run: npm run check
       - run: npm run build
-      - name: Verify publication, native input masks, 8.3 aliases and repeat builds
+      - name: Real configured native projects, maps, host and ownership
         run: >-
           node --test --test-concurrency=1
+          "test/conformance/configured-*.test.ts"
           test/project-publication.test.ts
           test/project-input-mask.test.ts
-          test/conformance/configured-windows-ownership.test.ts
+          test/source-map-composition.test.ts
+          test/source-map-provenance.test.ts
+          test/source-map-hosted-witness.test.ts
+          test/configured-host-wire.test.ts
+          test/worker-protocol.test.ts
       - name: Verify that the checkout stayed clean
         run: |
           if [[ -n "$(git status --porcelain)" ]]; then

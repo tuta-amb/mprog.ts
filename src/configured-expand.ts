@@ -1,5 +1,5 @@
-/** Native handles, macro state, projection evidence and executable builders all
- * stay in this worker. The supervisor receives only the checked source revision. */
+/** Native handles, capture evidence and executable builders stay in this worker.
+ * A map-bearing candidate carries only a projection of its final authored coordinates. */
 import { compileProject } from "./compiler.ts";
 import { verifyStandaloneDeclarations } from "./configured-declarations.ts";
 import { createConfiguredMacroRegistry } from "./configured-host.ts";
@@ -10,6 +10,8 @@ import {
   type RuntimeProof,
   verifyRuntimeImports,
 } from "./configured-runtime.ts";
+import { guardHostedMapRoute } from "./source-map-address.ts";
+import { emitsSourceMaps, type MapProvenance } from "./source-map-provenance.ts";
 import type { BuildSite } from "./worker-protocol.ts";
 
 interface Job {
@@ -37,13 +39,17 @@ export async function evaluateConfigured(
   }
   using registry = createConfiguredMacroRegistry(session, graph.definitions);
   let runtimeProofs: RuntimeProof[] | undefined;
+  let provenance: MapProvenance | undefined;
   const result = await compileProject({
     session,
     graph,
     prepareModule: (file) => registry.prepare(file),
     maxRounds: job.maxRounds,
     reportPhase,
-    finish(p, edges) {
+    finish(p, edges, projectOrigins) {
+      if (emitsSourceMaps(p.parsedCommandLine.options)) {
+        provenance = projectOrigins();
+      }
       if (!edges.length && !graph.conditional.length) {
         return;
       }
@@ -52,6 +58,7 @@ export async function evaluateConfigured(
           "Transporting a runtime dependency requires a verifiable JavaScript output plan.",
         );
       }
+      guardHostedMapRoute(p);
       const emit = p.program.emitToString();
       reportDiagnostics(emit.diagnostics, p.program);
       if (emit.emitSkipped) {
@@ -75,6 +82,7 @@ export async function evaluateConfigured(
     revision,
     expanded: Object.entries(result.expanded),
     rounds: result.rounds,
+    ...(provenance && { provenance }),
     ...(runtimeProofs && { runtimeProofs }),
     ...((hostExecutable.files.length || hostExecutable.resolutions.length) && { hostExecutable }),
   };

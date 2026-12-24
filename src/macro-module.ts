@@ -94,12 +94,12 @@ export function createMacroRegistry(
           throw new Error("Use a direct getTypeArg<T>() call for a reified macro parameter.");
         },
       }),
-      ordinary(index: number, name: string) {
+      ordinary(index: number, name: string | null) {
         const namespace = m.ordinary.get(index);
         if (!namespace) {
           throw new Error("Ordinary module dependency is not initialized");
         }
-        if (name === "*") {
+        if (name === null) {
           return namespace;
         }
         if (!Object.hasOwn(namespace, name)) {

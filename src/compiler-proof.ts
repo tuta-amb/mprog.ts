@@ -90,9 +90,11 @@ export function verifyBoundaries(
 
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
- * where a type query (notably typeof this) could denote a different receiver. */
+ * where a type query (notably typeof this) could denote a different receiver.
+ * The concrete overload preserves the result's context; the constrained
+ * overload admits a richer operand without concealing its actual type. */
 export const resultWitnessPrefix = (contract: string): string =>
-  `(function<R>() { return function<A extends R>(v:A): R { return v; }; })<(${contract})>()((`;
+  `(function<R>() { function check(v:R):R; function check<A extends R>(v:A):R; function check(v:R):R{return v;} return check; })<(${contract})>()((`;
 
 interface Range {
   readonly start: number;
@@ -116,13 +118,21 @@ export function callAt(
   }
 }
 
+export function returnsNever(checker: Checker, call: ast.CallExpression) {
+  const signature = checker.getResolvedSignature(call);
+  return (
+    !checker.isUnknownSignature(signature) &&
+    checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
+  );
+}
+
 /** Only driver-owned ranges authorize proof erasure. Both the authentic
  * return of the original call and the replacement live in this checker. */
 export function checkedResultOperand(
   source: ast.SourceFile,
   boundary: ResultBoundary,
   checker: Checker,
-): { operand: ast.Expression; widening?: string } | undefined {
+): { operand: ast.Expression; widening?: string; inferredObject?: boolean } | undefined {
   const node = callAt(source, boundary.witness);
   const original = callAt(source, boundary.original);
   if (!original || !node || node.arguments.length !== 1 || !ast.isAsExpression(node.parent)) {
@@ -150,19 +160,20 @@ export function checkedResultOperand(
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);
   const seal = checker.getTypeFromTypeNode(node.parent.type);
   const signature = checker.getResolvedSignature(node);
-  const [inferred] = checker.getTypeArgumentsForResolvedSignature(signature);
+  if (checker.isUnknownSignature(signature)) {
+    return;
+  }
+  const parameter = checker.getParameterType(signature, 0);
   const operand = checker.getTypeAtLocation(node.arguments[0]);
   const result = checker.getReturnTypeOfSignature(signature);
   if (
-    inferred &&
-    !checker.isUnknownSignature(signature) &&
     !operand.isErrorType() &&
-    !inferred.isErrorType() &&
+    !parameter.isErrorType() &&
     rebound.id === result.id &&
     retainsTypeIdentity(checker, authentic, rebound, original) &&
     retainsTypeIdentity(checker, authentic, seal, original) &&
-    checker.isTypeAssignableTo(operand, inferred) &&
-    checker.isTypeAssignableTo(inferred, authentic)
+    checker.isTypeAssignableTo(operand, parameter) &&
+    checker.isTypeAssignableTo(parameter, authentic)
   ) {
     const regular = authentic.isLiteralType() && authentic.getRegularType();
     if (regular && regular.id !== authentic.id) {
@@ -177,6 +188,37 @@ export function checkedResultOperand(
       }
       return { operand: node.arguments[0], widening: type.literal.getText() };
     }
-    return { operand: node.arguments[0] };
+    return {
+      operand: node.arguments[0],
+      inferredObject:
+        authentic.isObjectType() &&
+        authentic.id === operand.id &&
+        authentic.id === parameter.id &&
+        authentic.id === rebound.id &&
+        authentic.id === seal.id,
+    };
   }
+}
+
+/** Recheck the actual inserted operand, not the generic proof helper.
+ * Keeping the inner assertion preserves the public type and context even if
+ * inference changes. Only an exact result can use inferred declaration emit. */
+export function inferredObjectSurface(source: ast.SourceFile, span: Range, checker: Checker) {
+  const n = ast.getTokenAtPosition(source, span.end - 1).parent;
+  if (
+    !ast.isSatisfiesExpression(n) ||
+    n.type.kind !== ast.SyntaxKind.UnknownKeyword ||
+    !ast.isAsExpression(n.expression) ||
+    n.expression.end !== span.start ||
+    n.end !== span.end
+  ) {
+    throw new Error("Cannot locate the inserted native declaration witness");
+  }
+  const result = checker.getTypeFromTypeNode(n.expression.type);
+  return (
+    result.isObjectType() &&
+    !result.isErrorType() &&
+    checker.getTypeAtLocation(n.expression.expression).id === result.id &&
+    checker.getTypeAtLocation(n).id === result.id
+  );
 }

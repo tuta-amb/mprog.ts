@@ -10,6 +10,7 @@ import type { HostProject, HostSource } from "./host-project.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { type CheckedCallee, projectMacro } from "./projection.ts";
 import { SourceMap } from "./staging.ts";
+import { needsStatementSeparator } from "./statement-list.ts";
 
 export function planResidualViews(project: HostProject, original: ReadonlyMap<string, HostSource>) {
   const sources = new Map(original);
@@ -60,6 +61,7 @@ export function planResidualViews(project: HostProject, original: ReadonlyMap<st
           views.push({
             start,
             end,
+            leadingTerminator: needsStatementSeparator(n),
             view: `typeof import(${JSON.stringify(ref)})[${JSON.stringify(target.id.name)}]`,
           });
         }

@@ -290,3 +290,31 @@ for (const stage of ["quote", "host"] as const) {
     assert.deepEqual(tree(f.path("out")), previous);
   });
 }
+
+test("a host literal '*' selects one declaration while a namespace still checks every owner", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  f.write(
+    "node_modules/facade/index.d.ts",
+    'export declare function branch():GlobalEdition;declare function stable():13;export {stable as "*"};',
+  );
+  f.write(
+    "node_modules/facade/index.mjs",
+    'export {branch} from "edition";function stable(){return 13}export {stable as "*"};',
+  );
+  const use = (clause: string, call: string) =>
+    f.write(
+      "src/make.tmacro",
+      `import type {Quote} from "mprog.ts/meta";import {branch} from "facade";import ${clause} from "facade";export function choose():Quote<13>{const dropped=quote{branch()};void dropped;const n:13=${call}();return quote{~{n}};}`,
+    );
+  use('{"*" as fixed}', "fixed");
+  ok(f.native("--noEmit"));
+  ok(build());
+  assert.equal(output(), "13");
+  const previous = tree(f.path("out"));
+  const before = marks();
+  use("* as ns", 'ns["*"]');
+  ok(f.native("--noEmit"));
+  rejected(build(), /condition.*(?:owner|declaration|depend)/iu);
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
+});

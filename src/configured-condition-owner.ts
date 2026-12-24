@@ -150,7 +150,7 @@ export function nativeConditionOwners(base: Project, open: (conditions: string[]
             p.program.getModeForUsageLocation(file.fileName, spec) !== ModuleKind.CommonJS,
         );
     }
-    const wanted = names && !names.includes("*") ? new Set(names) : undefined;
+    const wanted = names && new Set(names);
     const authored = imports(base, sf);
     if (!authored.length) {
       if (required) {

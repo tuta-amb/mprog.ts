@@ -53,12 +53,15 @@ Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
 { "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }] }
 ```
 
-Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds and maps for transformed files currently give diagnostics rather than partial output. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
+Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds currently give diagnostics rather than partial output. The [native source-map design](docs/design/source-maps.md) covers transformed publications; validation-only builds and expansion still work with map options, and declaration-only builds ignore JavaScript map options. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 
 When a publishing build involves macros, its emitted declarations must also work for
 an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
 real exported package subpath or a relative import that reaches the emitted declaration.
-An unresolved or redirected public type stops publication and leaves the old outputs
+Public types that use a global or an ambient module must keep the same physical
+declarations downstream. For example, a custom `typeRoots` directory can supply
+a different definition of a global than the consumer’s `@types` package. A changed
+supplier or unresolved public type stops publication and leaves the old outputs
 untouched. A completely macro-free project retains native TypeScript emission.
 
 ### Ordinary packages stay ordinary
@@ -122,10 +125,13 @@ its ordinary TypeScript meaning.
 A `.tmacro` can import a synchronous, named-export ESM build helper. Before any
 initializer in that demanded dependency graph runs, mprog checks the exact ordinary
 modules and their static imports without evaluating them. Node then loads the real
-modules, with native live bindings, cycles and exceptions. For a package selected by
-custom conditions, start Node with the same conditions as the TypeScript project.
-CommonJS, default exports,
-top-level `await`, dynamic `import()` and `require()` in these helpers aren’t supported.
+modules, with native live bindings, cycles and exceptions. Local TypeScript helpers
+run their checked JavaScript emit, including through directory symlinks. If Node
+would collapse two different TypeScript sources into one module, use one import
+path or enable `preserveSymlinks` in TypeScript and `--preserve-symlinks` in Node.
+For a package selected by custom conditions, start Node with the same conditions
+as the TypeScript project. CommonJS, default exports, top-level `await`, dynamic
+`import()` and `require()` in these helpers aren’t supported.
 
 ### Inspecting and inserting types
 
@@ -145,6 +151,8 @@ pasting the display string.
 ## Development
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).
+
+In a type position, TypeScript may suggest `$mprog$…` members on a macro name. Hovering a macro call can also show one alongside the signature for that stage. These are editor-only types, not runtime properties or public API. The stock editor may accept an explicit type reference, but `mprog check` and `mprog build` reject it.
 
 | Command | What it checks |
 | --- | --- |
