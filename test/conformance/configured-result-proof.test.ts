@@ -32,13 +32,29 @@ test("configured result publication proofs retain native ownership with inherite
   ok(f.native("--noEmit"));
   ok(f.mprog("build", "-p", f.cfg));
   assert.equal(ok(f.node(f.path("out/app.js"))).trim(), "6");
-  const before = tree(f.path("out"));
-  const beforeReceipt = tree(f.path(".mprog"));
   f.write("tsconfig.json", appConfig);
   assert.match(ok(f.mprog("expand", f.path("src/app.ts"), "-p", f.cfg)), /const value/u);
-  rejected(f.mprog("build", "-p", f.cfg), /source maps for transformed macro sources/u);
+  ok(f.mprog("build", "-p", f.cfg));
+  const before = tree(f.path("out"));
+  const beforeReceipt = tree(f.path(".mprog"));
+  assert.ok(before["app.js.map"]);
+  assert.match(
+    before["app.js"].toString(),
+    /sourceMappingURL=https:\/\/example\.invalid\/maps\/app\.js\.map/u,
+  );
+
+  // A hosted mapRoot without a portable sourceRoot makes native TS point
+  // at a private file: URL. Never publish those transformed bytes.
+  f.write("base.json", {
+    compilerOptions: { sourceMap: true, mapRoot: inherited.compilerOptions.mapRoot },
+  });
+  rejected(
+    f.mprog("build", "-p", f.cfg),
+    /source.?root|portab|absolute.*source|local.*(?:source|path|file)|file:/iu,
+  );
   assert.deepEqual(tree(f.path("out")), before);
   assert.deepEqual(tree(f.path(".mprog")), beforeReceipt);
+  f.write("base.json", inherited);
   f.write("tsconfig.json", {
     ...appConfig,
     compilerOptions: { ...appConfig.compilerOptions, noEmit: true },
@@ -66,7 +82,8 @@ test("configured result publication proofs retain native ownership with inherite
   assert.deepEqual(JSON.parse(readFileSync(f.path("base.json"), "utf8")), inherited);
 
   // Requesting JS maps does not request a JS product in declaration-only
-  // mode. Conversely a genuinely requested declaration map must still fail.
+  // mode. Retain previously published JS and JS maps, even when declaration
+  // bytes change. A genuinely requested declaration map is composed below.
   f.write("src/app.ts", `${source}export const extra = 42 as const;\n`);
   f.write("tsconfig.json", {
     ...appConfig,
@@ -78,7 +95,8 @@ test("configured result publication proofs retain native ownership with inherite
   const declarations = tree(f.path("out"));
   assert.equal(declarations["app.js"].toString(), before["app.js"].toString());
   assert.match(declarations["app.d.ts"].toString(), /extra: 42;/u);
-  assert.ok(!Object.keys(declarations).some((file) => file.endsWith(".map")));
+  assert.deepEqual(declarations["app.js.map"], before["app.js.map"]);
+  assert.equal(declarations["app.d.ts.map"], undefined);
   f.write(
     "tsconfig.json",
     config(["src/app.ts", "src/ops.tmacro"], {
@@ -90,7 +108,6 @@ test("configured result publication proofs retain native ownership with inherite
   );
   ok(f.mprog("build", "-p", f.cfg));
   assert.deepEqual(tree(f.path("out")), declarations);
-  const receipt = tree(f.path(".mprog"));
   f.write("tsconfig.json", {
     ...appConfig,
     compilerOptions: {
@@ -99,8 +116,33 @@ test("configured result publication proofs retain native ownership with inherite
       declarationMap: true,
     },
   });
-  rejected(f.mprog("build", "-p", f.cfg), /source maps for transformed macro sources/u);
-  assert.deepEqual(tree(f.path("out")), declarations);
+  ok(f.mprog("build", "-p", f.cfg));
+  const mapped = tree(f.path("out"));
+  assert.deepEqual(mapped["app.js"], before["app.js"]);
+  assert.deepEqual(mapped["app.js.map"], before["app.js.map"]);
+  assert.match(
+    mapped["app.d.ts"].toString(),
+    /sourceMappingURL=https:\/\/example\.invalid\/maps\/app\.d\.ts\.map/u,
+  );
+  assert.equal(
+    JSON.parse(mapped["app.d.ts.map"].toString()).sourceRoot,
+    inherited.compilerOptions.sourceRoot,
+  );
+  const receipt = tree(f.path(".mprog"));
+  assert.equal(Object.keys(receipt).length, 1);
+  const names = JSON.parse(Object.values(receipt)[0].toString()).files.map(
+    ([file]: [string, string]) => file,
+  );
+  assert.deepEqual(names.sort(), ["app.d.ts", "app.d.ts.map", "app.js", "app.js.map"]);
+
+  // A native options error, not a generic transformed-map refusal. Nothing
+  // new may be written after this genuine failure, including the receipt.
+  f.write("tsconfig.json", {
+    ...appConfig,
+    compilerOptions: { ...appConfig.compilerOptions, inlineSourceMap: true },
+  });
+  rejected(f.mprog("build", "-p", f.cfg), /TS5053|cannot be specified with/iu);
+  assert.deepEqual(tree(f.path("out")), mapped);
   assert.deepEqual(tree(f.path(".mprog")), receipt);
 });
 
