@@ -1,12 +1,13 @@
 import { SourceMap } from "node:module";
 import { dirname, resolve } from "node:path";
 import * as ast from "typescript/ast";
-import { createFileSystem } from "typescript/fs";
 import {
   type API,
   type Checker,
   type Symbol as NativeSymbol,
   type Program,
+  type Project,
+  type Snapshot,
   SymbolFlags,
 } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
@@ -102,9 +103,10 @@ export type ReadPublication = (
  * behind type queries and public parameters on otherwise private fields. */
 export function publishedTypes(
   source: ast.SourceFile,
-  checker: Checker,
+  caller: Project,
   exported: ReadonlySet<number>,
   declarations: () => Program,
+  bind: (file: string, text: string) => Snapshot,
   api: API,
   ledger: CaptureLedger,
 ): PublishedView | undefined {
@@ -113,6 +115,7 @@ export function publishedTypes(
   if (!exported.size && !source.moduleAugmentations?.length) {
     return { names, fragments };
   }
+  const { checker } = caller;
   const program = declarations();
   const output = program.getDeclarationEmit([source.fileName]).outputFiles;
   for (const [file, result] of output) {
@@ -121,15 +124,7 @@ export function publishedTypes(
       continue;
     }
     const map = new SourceMap(JSON.parse(encoded.text));
-    // The binder, not a name table, identifies merged/synthetic declaration
-    // owners. No libraries, dependency resolution or emit are needed to
-    // read the local bindings in this declaration-only view.
-    using view = api.createSnapshot({
-      fileSystem: createFileSystem([[file, result.text]]),
-      createPrograms: [
-        { rootFiles: [file], compilerOptions: { noLib: true, noResolve: true, types: [] } },
-      ],
-    });
+    using view = bind(file, result.text);
     const facade = firstProject(view);
     const emitted = facade.program.getSourceFile(file);
     if (!emitted) {
@@ -310,7 +305,7 @@ export function publishedTypes(
       end: n.end,
     });
     const vars = new Map<Fragment, ast.VariableDeclaration>();
-    const localType = localTypeReader(source, checker, facade.checker, exact, print, ledger);
+    const localType = localTypeReader(source, caller, facade.checker, exact, print, ledger);
     let valid = true;
     function visit(n: ast.Node, parent?: Fragment, typeOwner?: Fragment) {
       const name = nameOf(n);

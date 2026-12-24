@@ -1,5 +1,6 @@
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import * as ast from "typescript/ast";
+import { createFileSystemLayer } from "typescript/fs";
 import {
   API,
   type Checker,
@@ -434,7 +435,8 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         ],
       });
     using snap = open(entries);
-    const { program, checker } = firstProject(snap);
+    const caller = firstProject(snap);
+    const { program, checker } = caller;
     const live = [...sources].flatMap(([file, text]) => {
       const parsed = program.getSourceFile(abs(file));
       return parsed ? [{ file, text, parsed }] : [];
@@ -677,9 +679,23 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         view ??= open(entries, true);
         return firstProject(view).program;
       };
+      // Bind the emitted file as an extra root of this exact caller revision.
+      // The layer keeps native libraries, module resolution and shared ASTs.
+      const bind = (file: string, text: string) =>
+        snap.update({
+          fileSystem: createFileSystemLayer([[file, text]]),
+          reconfigurePrograms: [
+            {
+              id: snap.operation.createdPrograms[0].id,
+              rootFiles: [...program.getRootFileNames(), file],
+              compilerOptions,
+              options: { moduleResolver: publicResolver },
+            },
+          ],
+        });
       try {
         run((source, exported) =>
-          publishedTypes(source, checker, exported, publication, api, ledger),
+          publishedTypes(source, caller, exported, publication, bind, api, ledger),
         );
       } finally {
         view?.[Symbol.dispose]();

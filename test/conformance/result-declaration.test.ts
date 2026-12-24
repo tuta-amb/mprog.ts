@@ -1469,3 +1469,67 @@ test("a local value query cannot conceal a change of the private declaration in 
     [2345],
   );
 });
+
+for (const [label, imports, type, argument, result] of [
+  ["global", "", "Date", "new Date(6)", "d.getTime()"],
+  ["namespace", 'import * as M from "./model.js";', "M.Model", "new M.Model()", "d.read()"],
+  [
+    "import type",
+    'import {make} from "./model.js";',
+    'import("./model.js").Model',
+    "make()",
+    "d.read()",
+  ],
+]) {
+  test(`a local value query preserves the ${label} binding in a published method`, async (t) => {
+    const modules: Files = imports
+      ? {
+          "model.ts": `export class Model {private readonly n=6; read(){return this.n}}
+             export function make(){return new Model()}`,
+        }
+      : {};
+    const body = `${imports}
+      const val={fn(d:${type}){return ${result}}, field:(d:${type})=>${result}};
+      export const out=id(val);
+      console.log(out.fn(${argument})+out.field(${argument}));`;
+    const before = declarations({ ...modules, "main.ts": `declare function id<T>(x:T):T;${body}` });
+    const client = `${imports}import {out} from "./main.js";
+      const n:number=out.fn(${argument})+out.field(${argument});
+      type Narrow=${type} & {extra:number};
+      const method:typeof out.fn=(d:Narrow)=>d.extra;
+      // @ts-expect-error Function properties must still reject narrower parameters.
+      const field:typeof out.field=(d:Narrow)=>d.extra;`;
+    const wrong = imports
+      ? 'import {Model} from "./other.js";import {out} from "./main.js";out.fn(new Model());'
+      : 'import {out} from "./main.js";out.fn(6);';
+    function check(api: Files) {
+      assert.deepEqual(consume(api, client), []);
+      assert.deepEqual(
+        consume(
+          {
+            ...api,
+            "other.d.ts": "export declare class Model {private readonly n; read():number}",
+          },
+          wrong,
+        ).map((d) => d.code),
+        [2345],
+      );
+    }
+    check(before);
+    const files = {
+      ...modules,
+      "main.ts": marked("id") + body,
+      "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
+    };
+    const run = buildFixture(t, files);
+    const compiled = run.build();
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const app = run.app();
+    assert.equal(app.status, 0, app.stderr);
+    assert.equal(app.stdout.trim(), "12");
+    const built = await compileProject({ entry: "main.ts", files });
+    const after = declarations(built.expanded);
+    assert.match(publishedVariableType(after, "main.d.ts", "out"), /typeof val/u);
+    check(after);
+  });
+}
