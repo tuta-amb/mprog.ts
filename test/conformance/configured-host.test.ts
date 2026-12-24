@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { reflect } from "../../src/compiler-reflect.ts";
 import { createConfiguredMacroRegistry } from "../../src/configured-host.ts";
@@ -11,12 +12,15 @@ import {
   resolveMacroImport,
 } from "../../src/configured-native.ts";
 import { discoverApplication } from "../../src/configured-project.ts";
+import { requireSourceFile } from "../../src/native-project.ts";
 import {
   config,
   type DiskProject,
   diskProject,
   installTarball,
+  ok,
   put,
+  rejected,
 } from "../support/configured-project.ts";
 
 const meta = 'import {getTypeArg,type Quote} from "mprog.ts/meta";';
@@ -225,13 +229,15 @@ test("a quoted ordinary imported helper carries actual native identity only thro
   const refs = result.runtimeImports;
   assert.ok(refs);
   assert.equal(refs.length, 2);
+  const target = requireSourceFile(session.base.program, helper).fileName;
+  const origin = requireSourceFile(session.base.program, definition).fileName;
   assert.deepEqual(
     refs.map((r) => r.ref.target),
-    [helper, helper],
+    [target, target],
   );
   assert.deepEqual(
     refs.map((r) => r.ref.origin),
-    [definition, definition],
+    [origin, origin],
   );
   assert.deepEqual(
     refs.map((r) => r.ref.exportName),
@@ -262,7 +268,9 @@ test("an undemanded native-checked ordinary build import does not initialize or 
   using session = openConfiguredProject(f.cfg, []);
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
-  const blocked = registry.prepare(unused);
+  const root = session.base.program.getSourceFile(unused);
+  assert.ok(root && definitions.has(root.fileName));
+  const blocked = registry.prepare(root.fileName);
   const site = { file: main, offset: 0, reservedNames: new Set<string>() };
   assert.equal(
     numberResult(registry.prepare(edge(session, main).key).invoke("good", [], {}, site)),
@@ -274,6 +282,19 @@ test("an undemanded native-checked ordinary build import does not initialize or 
     /ordinary.*build.*(import|loader)|loader.*ordinary/iu,
   );
   assert.equal(Object.hasOwn(globalThis, flag), false);
+
+  // The public driver must prepare explicit roots by native identity too.
+  ok(f.mprog("build", "-p", f.cfg));
+  const url = JSON.stringify(pathToFileURL(f.path("out/main.js")).href);
+  assert.equal(
+    ok(f.node("--input-type=module", "-e", `import {v} from ${url};console.log(v);`)).trim(),
+    "42",
+  );
+  f.write(
+    "src/main.ts",
+    `import {unused} from "./unused.tmacro" ${marked};export const v=unused();`,
+  );
+  rejected(f.mprog("build", "-p", f.cfg), /unused\.tmacro.*ordinary build loader/isu);
 });
 
 test("configured transport preserves shorthand key and defers unsupported namespace until a surviving quote", (t) => {
