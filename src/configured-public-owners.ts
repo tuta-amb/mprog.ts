@@ -10,6 +10,9 @@ import {
   type Type,
   TypeFlags,
 } from "typescript/sync";
+import { closedConditionalResults } from "./configured-closed-conditional.ts";
+import { conditionalOwners, scalarEnvelope } from "./configured-conditional-owners.ts";
+import { keyMembership } from "./configured-keyof-membership.ts";
 import { requireSourceFile } from "./native-project.ts";
 
 /** Only inspect instantiated value surfaces. A reference keeps real inferable
@@ -77,13 +80,7 @@ function boxedSuppliers(p: Project, demands: readonly ts.Node[], sourceSites: nu
     if (projected > budget) {
       // Prove the remaining scalar envelope against these two actual
       // environments, never by sweeping their global members or lib ASTs.
-      [
-        p.checker.getStringType(),
-        p.checker.getNumberType(),
-        p.checker.getBooleanType(),
-        p.checker.getBigIntType(),
-        p.checker.getESSymbolType(),
-      ].forEach(boxed);
+      scalarEnvelope(p).forEach(boxed);
       break;
     }
   }
@@ -140,6 +137,9 @@ function references(
   p: Project,
   declaration: ts.Node,
   globalKeys: (s: NativeSymbol) => void,
+  conditional: (test: ts.ConditionalTypeNode) => void,
+  selectedKey: ReturnType<typeof keyMembership>,
+  closedResult: ReturnType<typeof closedConditionalResults>,
   definitions: Map<NativeSymbol, ts.TypeAliasDeclaration>,
 ) {
   const hidden = ts.isSourceFile(declaration)
@@ -148,6 +148,7 @@ function references(
   const names: ts.Node[] = [];
   const implicit: ts.Node[] = [];
   const exposed: ts.Node[] = [];
+  const reduced = new Set<ts.ConditionalTypeNode>();
   let keySites = 0;
   const symbols: (NativeSymbol | undefined)[] = [];
   function operand(node: ts.TypeNode, unwrapReadonly = false) {
@@ -293,6 +294,12 @@ function references(
     if (hidden?.has(n)) {
       return;
     }
+    if (ts.isTypeAliasDeclaration(n)) {
+      const proven = closedResult(n);
+      if (proven) {
+        reduced.add(proven);
+      }
+    }
     // Ask for the actual type of declared values and public aliases. A
     // literal nested in a conditional, mapped key or generic argument is
     // not necessarily a value the consumer can observe.
@@ -318,8 +325,50 @@ function references(
       }
       return;
     }
+    if (ts.isConditionalTypeNode(n)) {
+      const source = operand(n.checkType);
+      const target = operand(n.extendsType);
+      if (
+        closedScalar(source) &&
+        ts.isTypeOperatorNode(target) &&
+        target.operator === ts.SyntaxKind.KeyOfKeyword
+      ) {
+        const scalar = operand(target.type);
+        if (
+          ts.isKeywordTypeNode(scalar) &&
+          (reduced.has(n) || selectedKey(source, target, scalar))
+        ) {
+          visit(source);
+          visit(scalar);
+          visit(n.trueType);
+          visit(n.falseType);
+          return;
+        }
+      }
+      const scalarTuple = (t: ts.TypeNode) =>
+        ts.isTupleTypeNode(t) && t.elements.every(closedScalar);
+      if (!reduced.has(n) && !(scalarTuple(source) && scalarTuple(target))) {
+        conditional(n);
+      }
+      // A named closed literal remains an operand, not a public value. Keep
+      // unknown predicates and independently exported aliases on the full proof.
+      visit(
+        closedScalar(source) && (closedScalar(target) || ts.isTypeLiteralNode(target))
+          ? source
+          : n.checkType,
+      );
+      visit(closedScalar(target) ? target : n.extendsType);
+      visit(n.trueType);
+      visit(n.falseType);
+      return;
+    }
     if (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.KeyOfKeyword) {
       const target = operand(n.type);
+      // A general key-set operation can observe more than a finite membership
+      // test. Preserve the native boxed supplier instead of guessing its keys.
+      if (closedScalar(target)) {
+        exposed.push(target);
+      }
       if (ts.isTypeQueryNode(target)) {
         const s = p.checker.getSymbolAtLocation(target.exprName);
         if (s && intrinsicGlobal(p, s)) {
@@ -422,11 +471,67 @@ export function verifyPublicOwners(
   let globalNamesChecked = false;
   const definitions = new Map<NativeSymbol, ts.TypeAliasDeclaration>();
   const collect = (d: ts.Node) =>
-    pending.push(...references(consumer, d, (s) => wholeGlobals(s, false), definitions));
+    pending.push(
+      ...references(
+        consumer,
+        d,
+        (s) => wholeGlobals(s, false),
+        conditional,
+        selectedKey,
+        closedResult,
+        definitions,
+      ),
+    );
   const sourceOf = (sf: ts.SourceFile) =>
     consumer.program.isSourceFileDefaultLibrary(sf)
       ? author.program.getSourceFile(sf.fileName)
       : producers.get(sf.fileName);
+  const selectedKey = keyMembership(author, consumer, sourceOf, fail);
+  const closedResult = closedConditionalResults(author, consumer, roots, sourceOf, fail);
+  const origins = new Map<string, { path: string | undefined; library: boolean }>();
+  // Compare the members *selected* in both checkers. A still-loaded shared
+  // declaration is not evidence that the producer selected it.
+  function retainedMember(prior: NativeSymbol, s: NativeSymbol, scope: string) {
+    if (prior.declarations.length !== s.declarations.length) {
+      fail(`the native owner of ${scope}.${s.name} changed`);
+    }
+    let builtin = true;
+    for (const [i, handle] of s.declarations.entries()) {
+      const a = prior.declarations[i];
+      let origin = origins.get(handle.path);
+      if (!origin) {
+        // Common pinned library handles need no syntax-tree walk.
+        const library = !!(
+          consumer.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary &&
+          author.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary
+        );
+        let path: string | undefined = handle.path;
+        if (!library) {
+          const file = consumer.program.getSourceFileByPath(handle.path);
+          path = file && sourceOf(file)?.path;
+        }
+        origin = { library, path };
+        origins.set(handle.path, origin);
+      }
+      if (
+        origin.path !== a.path ||
+        (a.path === handle.path && (a.index !== handle.index || a.kind !== handle.kind))
+      ) {
+        fail(`the native declaration owner of ${scope}.${s.name} changed`);
+      }
+      builtin &&= origin.library;
+    }
+    if (!builtin) {
+      pending.push(s);
+    }
+  }
+  const conditional = conditionalOwners(
+    author,
+    consumer,
+    (s) => pending.push(s),
+    retainedMember,
+    fail,
+  );
   // Only a demand for the intrinsic globalThis *itself* exposes all value
   // names. An indexed or qualified read was already reduced to its member.
   function wholeGlobals(symbol: NativeSymbol, values: boolean) {
@@ -444,7 +549,6 @@ export function verifyPublicOwners(
     if (before.size !== after.length) {
       fail("the native globalThis owner exposes different value names");
     }
-    const origins = new Map<string, { path: string | undefined; library: boolean }>();
     for (const s of after) {
       const prior = before.get(s.escapedName);
       if (!prior) {
@@ -453,38 +557,7 @@ export function verifyPublicOwners(
       if (!values) {
         continue;
       }
-      if (prior.declarations.length !== s.declarations.length) {
-        fail(`the native owner of globalThis.${s.name} changed`);
-      }
-      let builtin = true;
-      for (const [i, handle] of s.declarations.entries()) {
-        const a = prior.declarations[i];
-        let origin = origins.get(handle.path);
-        if (!origin) {
-          // Common pinned library handles need no syntax-tree walk.
-          const library = !!(
-            consumer.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary &&
-            author.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary
-          );
-          let path: string | undefined = handle.path;
-          if (!library) {
-            const file = consumer.program.getSourceFileByPath(handle.path);
-            path = file && sourceOf(file)?.path;
-          }
-          origin = { library, path };
-          origins.set(handle.path, origin);
-        }
-        if (
-          origin.path !== a.path ||
-          (a.path === handle.path && (a.index !== handle.index || a.kind !== handle.kind))
-        ) {
-          fail(`the native declaration owner of globalThis.${s.name} changed`);
-        }
-        builtin &&= origin.library;
-      }
-      if (!builtin) {
-        pending.push(s);
-      }
+      retainedMember(prior, s, "globalThis");
     }
     globalNamesChecked = true;
   }
