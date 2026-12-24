@@ -1,6 +1,7 @@
 /** Private, checked transport of a named ESM value into a configured application.
  * The TypeScript program proves declaration identity. Node resolves executable
  * edges; native emit supplies ownership and the actual publication filenames. */
+
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -15,6 +16,7 @@ import {
   verifyImportConditions,
 } from "./configured-conditions.ts";
 import { type ConfiguredSession, isMacroSource, sameFile } from "./configured-native.ts";
+import { guardHostedMapRoute } from "./source-map-address.ts";
 
 export interface RuntimeReference {
   readonly at: string;
@@ -180,6 +182,7 @@ export function runtimeImport(p: Project, ref: RuntimeReference, caller: string)
   if (!ref.local) {
     return ref.specifier;
   }
+  guardHostedMapRoute(p, [caller, ref.target]);
   const emit = p.program.getJavaScriptEmit([caller, ref.target]);
   return portablePath(
     jsProduct(emit, caller, ref.at)[0],

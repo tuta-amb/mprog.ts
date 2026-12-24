@@ -1,5 +1,8 @@
 import { basename, dirname, isAbsolute, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { ScriptKind } from "typescript/ast";
+import type { Project } from "typescript/sync";
+import { emitsSourceMaps } from "./source-map-provenance.ts";
 
 export function mapError(file: string, reason: string): never {
   throw new Error(`${file}: source map: ${reason}.`);
@@ -11,6 +14,64 @@ const encodedPath = (path: string) => path.split("/").map(encodeURIComponent).jo
 
 function localAbsolute(value: string) {
   return isAbsolute(value) || win32.isAbsolute(value) || /^file:/iu.test(value);
+}
+
+/** Compare local routes as prospective filesystem names without opening them.
+ * URL serializations may differ (e.g. ~ vs %7E). A query, fragment, invalid
+ * escape or encoded separator is not another spelling of a local filename. */
+function mapHref(url: URL): string {
+  if (url.protocol === "file:" && !url.search && !url.hash) {
+    try {
+      return pathToFileURL(fileURLToPath(url)).href;
+    } catch {
+      // An invalid raw native label can still be encoded as literal path text.
+    }
+  }
+  return url.href;
+}
+
+/** TS 7.1.2's hosted map emitter panics instead of returning a diagnostic
+ * when it joins a relative source filename containing # or ? to its mapRoot.
+ * Guard only an actual map emit, on the selected native program; the config's
+ * own folder, authored declaration inputs and detached builders are not routes. */
+export function hostedMapDelimiter(
+  project: Project,
+  jsOwners?: readonly string[],
+): string | undefined {
+  const options = project.parsedCommandLine.options;
+  if (
+    !/^https?:\/\//iu.test(options.mapRoot ?? "") ||
+    !(jsOwners ? options.sourceMap : emitsSourceMaps(options))
+  ) {
+    return;
+  }
+  const root = options.rootDir ?? project.currentDirectory;
+  for (const file of jsOwners ?? project.program.getSourceFileNames()) {
+    if (!/[?#]/u.test(relative(root, file))) {
+      continue;
+    }
+    const source = project.program.getSourceFile(file);
+    if (
+      source &&
+      !source.isDeclarationFile &&
+      !source.canonicalSourceFileName &&
+      !project.program.getSourceFileMetadata(file)?.isFromExternalLibrary &&
+      [ScriptKind.TS, ScriptKind.TSX, ScriptKind.JS, ScriptKind.JSX].includes(source.scriptKind)
+    ) {
+      return file;
+    }
+  }
+}
+
+/** A selected JS query really emits, even under noEmit or declaration-only. */
+export function guardHostedMapRoute(project: Project, jsOwners?: readonly string[]): void {
+  const file = hostedMapDelimiter(project, jsOwners);
+  if (file) {
+    mapError(
+      file,
+      "TypeScript cannot emit this filename under a hosted mapRoot; use a local mapRoot or rename the source path containing '#' or '?'",
+    );
+  }
 }
 
 /** TypeScript writes a sibling product even when mapRoot routes its debugger
@@ -33,7 +94,7 @@ export function externalMapURL(product: string, native: string, mapRoot?: string
     !["file:", "https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    (!mapRoot && url.href !== pathToFileURL(`${product}.map`).href)
+    (!mapRoot && mapHref(url) !== pathToFileURL(`${product}.map`).href)
   ) {
     mapError(product, "the terminal map route disagrees with its native product");
   }
@@ -104,10 +165,11 @@ export function sourceAddress(
   }
   const expected = rawLocal ? resolveLabel(base, label, true) : new URL(encodedPath(label), base);
   const raw = resolveLabel(base, label, rawLocal);
+  const target = new URL(mapHref(expected));
   return {
     base,
-    label: raw.href === expected.href ? label : encodedPath(label),
-    target: expected,
+    label: mapHref(raw) === target.href ? label : encodedPath(label),
+    target,
     rawLocal,
   };
 }
@@ -121,7 +183,7 @@ export function rebaseSource(
   preferred?: string,
 ): string {
   const { base, rawLocal } = recipient;
-  if (preferred && resolveLabel(base, preferred, rawLocal).href === target.href) {
+  if (preferred && mapHref(resolveLabel(base, preferred, rawLocal)) === target.href) {
     return preferred;
   }
   if (
@@ -132,14 +194,18 @@ export function rebaseSource(
   ) {
     mapError(owner, "the foreign native source has an incompatible root");
   }
-  const result = rawLocal
-    ? slashes(relative(fileURLToPath(base), fileURLToPath(target)))
-    : posix.relative(base.pathname, target.pathname);
+  let result: string;
+  if (base.protocol === "file:") {
+    const local = slashes(relative(fileURLToPath(base), fileURLToPath(target)));
+    result = rawLocal ? local : encodedPath(local);
+  } else {
+    result = posix.relative(base.pathname, target.pathname);
+  }
   if (
     !result ||
     localAbsolute(result) ||
     scheme.test(result) ||
-    resolveLabel(base, result, rawLocal).href !== target.href
+    mapHref(resolveLabel(base, result, rawLocal)) !== target.href
   ) {
     mapError(owner, "the foreign source cannot be rebased portably");
   }
