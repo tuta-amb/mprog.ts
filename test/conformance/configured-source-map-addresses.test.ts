@@ -98,6 +98,71 @@ test("ordinary hosted JavaScript and declaration products keep all native bytes"
   }
 });
 
+test("transformed hosted maps keep native path punctuation distinct from literal percent names", (t) => {
+  const f = diskProject(t);
+  const raw = "@scope/main+release";
+  const decoy = "%40scope/main%2Brelease";
+  const mixed = "@scope/[slot]+literal%20";
+  const stems = [raw, decoy, mixed];
+  const source = (stem: string) =>
+    f.write(`src/${stem}.mts`, app.replace("./q.tmacro", "../q.tmacro"));
+  f.write("src/q.tmacro", macro);
+  for (const stem of stems) {
+    source(stem);
+  }
+  f.write("src/ordinary.mts", "export const ordinary: number = 73;\r\n");
+  f.write(
+    "tsconfig.json",
+    config([...stems.map((s) => `src/${s}.mts`), "src/ordinary.mts"], { ...maps, ...hosted }),
+  );
+  ok(f.native("--outDir", f.path("stock")));
+  ok(f.mprog("build", "-p", f.cfg));
+  const route = (dir: string, stem: string, extension: string) => {
+    const bytes = readFileSync(f.path(`${dir}/${stem}.${extension}.map`), "utf8");
+    const map = JSON.parse(bytes) as { sources: string[]; sourceRoot: string };
+    assert.equal(map.sourceRoot, hosted.sourceRoot);
+    assert.equal(map.sources.length, 1);
+    return new URL(map.sources[0], map.sourceRoot).href;
+  };
+  for (const ext of ["mjs", "d.mts"]) {
+    const stock = route("stock", raw, ext);
+    assert.equal(stock, new URL(`${raw}.mts`, hosted.sourceRoot).href);
+    assert.equal(route("out", raw, ext), stock);
+    assert.equal(route("out", decoy, ext), hosted.sourceRoot + "%2540scope/main%252Brelease.mts");
+    assert.equal(route("out", mixed, ext), hosted.sourceRoot + "@scope/[slot]+literal%2520.mts");
+    for (const suffix of [ext, `${ext}.map`]) {
+      assert.deepEqual(
+        readFileSync(f.path(`out/ordinary.${suffix}`)),
+        readFileSync(f.path(`stock/ordinary.${suffix}`)),
+      );
+    }
+  }
+
+  // With maps on disk and just sourceRoot hosted, TS can also emit product
+  // names containing a fragment or query delimiter. Neither delimits the URL.
+  const tail = process.platform === "win32" ? "#" : "#?";
+  const quotedTail = encodeURIComponent(tail);
+  const literal = mixed + tail;
+  source(literal);
+  source(mixed + quotedTail);
+  f.write(
+    "tsconfig.json",
+    config([`src/${literal}.mts`, `src/${mixed}${quotedTail}.mts`], {
+      ...maps,
+      sourceRoot: hosted.sourceRoot,
+    }),
+  );
+  ok(f.mprog("build", "-p", f.cfg));
+  for (const ext of ["mjs", "d.mts"]) {
+    const prefix = hosted.sourceRoot + "@scope/[slot]+literal%2520";
+    assert.equal(route("out", literal, ext), prefix + quotedTail + ".mts");
+    assert.equal(
+      route("out", mixed + quotedTail, ext),
+      prefix + encodeURIComponent(quotedTail) + ".mts",
+    );
+  }
+});
+
 test("a requested private build helper under a literal # can still run when only clean public products use hosted maps", (t) => {
   const f = diskProject(t);
   f.write("src/dev#macro/helper.mts", "export const n = 42;");

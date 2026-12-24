@@ -163,12 +163,19 @@ export function sourceAddress(
   } else if (!slashes(owner).endsWith(`/${label.replace(/^\.\//u, "")}`)) {
     mapError(owner, "the routed native source label does not identify its producer");
   }
-  const expected = rawLocal ? resolveLabel(base, label, true) : new URL(encodedPath(label), base);
+  // HTTP servers need not equate e.g. @ or + with %40 or %2B. Let URL
+  // serialize the path itself; quote literal URL delimiters/escapes and
+  // whitespace or controls the parser could trim or discard.
+  const reference =
+    base.protocol === "file:"
+      ? encodedPath(label)
+      : label.replace(/[%#? \p{Cc}]/gu, encodeURIComponent);
+  const expected = rawLocal ? resolveLabel(base, label, true) : new URL(reference, base);
   const raw = resolveLabel(base, label, rawLocal);
   const target = new URL(mapHref(expected));
   return {
     base,
-    label: mapHref(raw) === target.href ? label : encodedPath(label),
+    label: mapHref(raw) === target.href ? label : reference,
     target,
     rawLocal,
   };

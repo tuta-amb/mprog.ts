@@ -326,9 +326,13 @@ for (const [mode, roots] of [
       sourceRoot: "https://source.example.invalid/ts/",
     },
   ],
+  [
+    "HTTPS-relative",
+    { mapRoot: "https://maps.example.invalid/routing/", sourceRoot: "../original/" },
+  ],
 ] as const) {
   test(`configured ${mode} inherited roots: a moved token retains the donor's native logical URL at another depth`, (t) => {
-    const { f, give, select } = project(t, "a");
+    const { f, give, select } = project(t, mode === "relative" ? "a" : "@scope+sdk[v1]");
     select(external, roots);
     native(f);
     const left = artifact(f, `stock/${give}.mjs`);

@@ -248,10 +248,11 @@ test("a transformed hosted map cannot leak a machine-local file URL from TypeScr
 
 test("Node stacks and stock declaration navigation select the literal percent/fragment filename, not a sibling decoy", async (t) => {
   const f = diskProject(t);
-  const name = "literal%20#🦊";
+  const name = process.platform === "win32" ? "literal%20#🦊" : "literal%20#?🦊";
   const raw = "export function crash() {\r\n  /*🦊*/ throw new Error('literal stack');\r\n}\r\n";
   const physical = f.write(`src/${name}.mts`, raw);
-  f.write("src/literal #🦊.mts", "throw new Error('decoy');\n");
+  f.write(`src/${name.replace("%20", " ")}.mts`, "throw new Error('decoy');\n");
+  f.write(`src/${name.replace("#", "%23").replace("?", "%3F")}.mts`, "throw new Error('decoy');\n");
   f.write(
     "tsconfig.json",
     config([`src/${name}.mts`], { sourceMap: true, declaration: true, declarationMap: true }),
