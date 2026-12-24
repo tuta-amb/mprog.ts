@@ -97,19 +97,76 @@ function intrinsicGlobal(p: Project, symbol: NativeSymbol): boolean {
     symbol === p.checker.resolveName("globalThis", SymbolFlags.Value)
   );
 }
-function references(p: Project, declaration: ts.Node, globalKeys: (s: NativeSymbol) => void) {
+// Only emitted module-private, non-generic aliases may be opened at their use
+// sites. In particular an alias exposed by an export list is a public root.
+function privateAliases(
+  p: Project,
+  file: ts.SourceFile,
+  definitions: Map<NativeSymbol, ts.TypeAliasDeclaration>,
+) {
+  const aliases = file.statements
+    .filter(ts.isTypeAliasDeclaration)
+    .filter((d) => !d.typeParameters?.length);
+  const module = aliases.length && p.checker.getSymbolAtLocation(file);
+  if (!module) {
+    return;
+  }
+  const exported = new Set(
+    p.checker
+      .getExportsOfModule(module)
+      .map((s) => (s.flags & SymbolFlags.Alias ? p.checker.getAliasedSymbol(s) : s)),
+  );
+  const hidden = new Set<ts.Node>();
+  const symbols = p.checker.getSymbolAtLocation(aliases.map((d) => d.name));
+  for (const [i, symbol] of symbols.entries()) {
+    if (symbol && !exported.has(symbol)) {
+      definitions.set(symbol, aliases[i]);
+      hidden.add(aliases[i]);
+    }
+  }
+  return hidden;
+}
+function references(
+  p: Project,
+  declaration: ts.Node,
+  globalKeys: (s: NativeSymbol) => void,
+  definitions: Map<NativeSymbol, ts.TypeAliasDeclaration>,
+) {
+  const hidden = ts.isSourceFile(declaration)
+    ? privateAliases(p, declaration, definitions)
+    : undefined;
   const names: ts.Node[] = [];
   const implicit: ts.Node[] = [];
   const exposed: ts.Node[] = [];
   const symbols: (NativeSymbol | undefined)[] = [];
-  function projectedOperands(node: ts.TypeNode, receiver: Type): readonly ts.Node[] | undefined {
+  function operand(node: ts.TypeNode, unwrapReadonly = false) {
+    // Normalize transparent, native-bound spelling only at an existing
+    // projection. A generic application or external alias is not syntax sugar.
     let n = node;
-    while (
-      ts.isParenthesizedTypeNode(n) ||
-      (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.ReadonlyKeyword)
-    ) {
-      n = n.type;
+    const seen = new Set<ts.TypeNode>();
+    while (!seen.has(n)) {
+      seen.add(n);
+      if (
+        ts.isParenthesizedTypeNode(n) ||
+        (unwrapReadonly && ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.ReadonlyKeyword)
+      ) {
+        n = n.type;
+        continue;
+      }
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && !n.typeArguments?.length) {
+        const symbol = p.checker.getSymbolAtLocation(n.typeName);
+        const alias = symbol && definitions.get(symbol);
+        if (alias && alias.getSourceFile() === n.getSourceFile()) {
+          n = alias.type;
+          continue;
+        }
+      }
+      break;
     }
+    return n;
+  }
+  function projectedOperands(node: ts.TypeNode, receiver: Type): readonly ts.Node[] | undefined {
+    const n = operand(node, true);
     if (ts.isArrayTypeNode(n)) {
       return [n.elementType];
     }
@@ -134,6 +191,9 @@ function references(p: Project, declaration: ts.Node, globalKeys: (s: NativeSymb
     return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n) ? [] : undefined;
   }
   function visit(n: ts.Node) {
+    if (hidden?.has(n)) {
+      return;
+    }
     // Ask for the actual type of declared values and public aliases. A
     // literal nested in a conditional, mapped key or generic argument is
     // not necessarily a value the consumer can observe.
@@ -160,12 +220,9 @@ function references(p: Project, declaration: ts.Node, globalKeys: (s: NativeSymb
       return;
     }
     if (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.KeyOfKeyword) {
-      let operand = n.type;
-      while (ts.isParenthesizedTypeNode(operand)) {
-        operand = operand.type;
-      }
-      if (ts.isTypeQueryNode(operand)) {
-        const s = p.checker.getSymbolAtLocation(operand.exprName);
+      const target = operand(n.type);
+      if (ts.isTypeQueryNode(target)) {
+        const s = p.checker.getSymbolAtLocation(target.exprName);
         if (s && intrinsicGlobal(p, s)) {
           globalKeys(s);
           return;
@@ -255,8 +312,9 @@ export function verifyPublicOwners(
   const checked = new Set<NativeSymbol>();
   const pending: (NativeSymbol | undefined)[] = [];
   let globalNamesChecked = false;
+  const definitions = new Map<NativeSymbol, ts.TypeAliasDeclaration>();
   const collect = (d: ts.Node) =>
-    pending.push(...references(consumer, d, (s) => wholeGlobals(s, false)));
+    pending.push(...references(consumer, d, (s) => wholeGlobals(s, false), definitions));
   const sourceOf = (sf: ts.SourceFile) =>
     consumer.program.isSourceFileDefaultLibrary(sf)
       ? author.program.getSourceFile(sf.fileName)
@@ -331,6 +389,11 @@ export function verifyPublicOwners(
       continue;
     }
     checked.add(symbol);
+    const local = definitions.get(symbol);
+    if (local) {
+      // An unprojected occurrence demands the original whole declaration.
+      collect(local);
+    }
     if (intrinsicGlobal(consumer, symbol)) {
       wholeGlobals(symbol, true);
       continue;
