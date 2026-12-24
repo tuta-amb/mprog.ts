@@ -123,6 +123,55 @@ test("an author override cannot silently fall back to a shared inherited member"
   rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
 });
 
+test("unrelated scalar editions do not affect plain or numeric inherited structural operands", (t) => {
+  const f = fixture(t, yes, no);
+  const body = `
+    interface Generic<T> { v: T }
+    interface Numeric extends Generic<13> {}
+    interface Plain { v: 13 }
+    interface ObjectSource extends Plain {}
+    export type Public = Numeric extends {v: {ambientFlag: true}} ? 1 : 2;
+    export type PlainPublic = ObjectSource extends {v: 13} ? 1 : 2;
+  `;
+  const proof = (ns: string) =>
+    `declare const observed: readonly [${ns}Public,${ns}PlainPublic]; const expected:readonly [2,1]=observed; const inhabitants:readonly [${ns}Public,${ns}PlainPublic]=[2,1];`;
+  f.write("src/app.ts", macro + body + proof(""));
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", proof("P."));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", proof("P."));
+});
+
+test("native declared heritage cannot hide a scalar payload from structural conditional ownership", (t) => {
+  const f = fixture(t, yes, no);
+  f.write("src/app.ts", `${macro}export type Public=7;`);
+  ok(f.mprog("build", "-p", f.cfg));
+  const before = tree(f.path("out"));
+  const receipt = tree(f.path(".mprog"));
+  const common = "interface Box<T>{v:T}";
+  for (const heritage of [
+    'interface H extends Box<"foo">{}',
+    'interface Root<T> extends Box<T>{} interface H extends Root<"foo">{}',
+    'interface Root<T> extends Box<"foo">{root:T} interface H extends Root<number>{}',
+    'interface Plain{other:number} type Both=Box<"foo">&Plain; interface H extends Both{}',
+    'type Mapped<T>={readonly [K in "v"]:T}; interface H extends Mapped<"foo">{}',
+  ]) {
+    f.write(
+      "src/app.ts",
+      macro +
+        common +
+        heritage +
+        "export type Public=H extends {v:{ambientFlag:true}}?1:2;" +
+        witness("Public", 1),
+    );
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", 2));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+    assert.deepEqual(tree(f.path("out")), before);
+    assert.deepEqual(tree(f.path(".mprog")), receipt);
+  }
+});
+
 for (const [label, body] of [
   ["tuple operands", 'export type Public=["foo"] extends [{ambientFlag:true}]?1:2;'],
   [

@@ -43,36 +43,58 @@ export function conditionalOwners(
   }
 
   // Compound operands may pass their native type arguments into a deeper
-  // relation. Only inspect direct slots. In particular, never enumerate a
-  // recursively growing object's properties to prove a conditional.
+  // relation. These slots also occur in declared heritage, even when the
+  // concrete receiver has no arguments of its own. Never enumerate a
+  // recursively growing object's properties or substitute a generic ourselves.
   const projected = new Set<Type>();
-  function payload(t: Type) {
-    if (projected.has(t)) {
-      return;
-    }
-    projected.add(t);
-    if (t.isTypeReference()) {
-      const args = consumer.checker.getTypeArguments(t);
-      if (args.length > projectionLimit) {
+  function payload(root: Type) {
+    const pending = [root];
+    let steps = 0;
+    for (let t = pending.pop(); t && !all; t = pending.pop()) {
+      if (projected.has(t)) {
+        continue;
+      }
+      if (++steps > projectionLimit) {
         remaining();
         return;
       }
-      for (const arg of args) {
-        if (arg.flags & TypeFlags.Primitive) {
-          requireOwner(box(arg));
-        } else {
+      projected.add(t);
+      let inner: readonly Type[] = [];
+      if (t.isTypeReference()) {
+        const args = consumer.checker.getTypeArguments(t);
+        if (args.length > projectionLimit) {
           remaining();
           return;
         }
+        for (const arg of args) {
+          if (arg.flags & TypeFlags.Primitive) {
+            requireOwner(box(arg));
+          } else {
+            remaining();
+            return;
+          }
+        }
+        // Native instantiated reference handles need not return base types.
+        // Their target retains the actual declared bases. An unresolved
+        // forwarded argument there takes the conservative envelope above.
+        inner = t.getTarget().getBaseTypes() ?? [];
+      } else if (t.isIntersectionType() || t.isUnionType()) {
+        inner = t.getTypes();
+      } else if (
+        t.isMappedType() ||
+        t.flags & TypeFlags.InstantiableNonPrimitive ||
+        (t.isObjectType() && t.objectFlags & ObjectFlags.Instantiated)
+      ) {
+        remaining();
+        return;
       }
-    } else if (
-      t.isMappedType() ||
-      t.flags & TypeFlags.InstantiableNonPrimitive ||
-      (t.isObjectType() && t.objectFlags & ObjectFlags.Instantiated)
-    ) {
-      remaining();
+      // Plain authored declarations keep their named dependencies in the normal walk.
+      if (inner.length + pending.length > projectionLimit) {
+        remaining();
+        return;
+      }
+      pending.push(...inner);
     }
-    // Plain authored declarations keep their named dependencies in the normal walk.
   }
   type Shape = { names: readonly string[] | undefined; shallow: boolean };
   const shapes = new Map<Type, Shape>();
