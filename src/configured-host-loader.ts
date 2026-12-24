@@ -67,6 +67,18 @@ function revision(path: string): string | null {
     createHash("sha256").update(readFileSync(path)).digest("hex"),
   ]);
 }
+// The native TS reader accepts BOM-marked UTF-16 in either byte order.
+// Decode only the authenticated source buffer, not Node executable or JSON
+// bytes. TextDecoder consumes the encoding BOM just as native coordinates do.
+function nativeSourceText(bytes: Buffer): string {
+  let encoding = "utf-8";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    encoding = "utf-16le";
+  } else if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    encoding = "utf-16be";
+  }
+  return new TextDecoder(encoding).decode(bytes);
+}
 // Resolve the already checked absolute file, never its package specifier.
 // Node chooses the module instance (including its symlink policy); TypeScript
 // supplies the source, emit and relative edges for that exact physical input.
@@ -319,7 +331,7 @@ export class ConfiguredHostLoader implements Disposable {
     this.#files.set(name, value);
     return value;
   }
-  #read(path: string) {
+  #readBytes(path: string) {
     const expected = this.#observe(path);
     if (expected === null) {
       throw new Error(`${path}: missing ordinary executable proof input`);
@@ -332,7 +344,7 @@ export class ConfiguredHostLoader implements Disposable {
     if (expected !== actual) {
       throw new Error(`${path}: ordinary executable file changed while reading`);
     }
-    return bytes.toString("utf8");
+    return bytes;
   }
   #scope(path: string) {
     // Node identifies the actual scope. Record its bytes and the missing
@@ -351,7 +363,7 @@ export class ConfiguredHostLoader implements Disposable {
             `${path}: native package scope changed while validating ordinary helper (Node selected ${native ?? "(none)"}, observed ${manifest})`,
           );
         }
-        const parsed = JSON.parse(this.#read(manifest)) as { type?: string };
+        const parsed = JSON.parse(this.#readBytes(manifest).toString("utf8")) as { type?: string };
         return { dir, type: parsed.type };
       }
       if (dirname(dir) === dir) {
@@ -431,7 +443,7 @@ export class ConfiguredHostLoader implements Disposable {
     if (!file.endsWith(".mjs") && !(file.endsWith(".js") && scope?.type === "module")) {
       return reject(at, `unsupported CommonJS or unknown ESM format: ${file}`);
     }
-    const text = this.#read(file);
+    const text = this.#readBytes(file).toString("utf8");
     const checked = staticEdges(this.#api, file, text, at);
     const module = this.#remember(url, text, at);
     for (const specifier of checked.keys()) {
@@ -519,9 +531,7 @@ export class ConfiguredHostLoader implements Disposable {
     }
     if (
       this.#observe(source.fileName) === null ||
-      // Native source coordinates describe decoded text. Observations above
-      // retain the exact file bytes, including a possible UTF-8 encoding BOM.
-      this.#read(source.fileName).replace(/^\uFEFF/u, "") !== source.originalText
+      nativeSourceText(this.#readBytes(source.fileName)) !== source.originalText
     ) {
       return reject(at, `native checked source revision changed: ${source.fileName}`);
     }
