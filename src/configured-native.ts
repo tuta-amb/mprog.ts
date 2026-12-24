@@ -204,6 +204,9 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
             ...(own && typeof own === "object" ? own : {}),
             declaration: true,
             declarationMap: true,
+            // Native source/declaration-map coordinates exclude the encoding BOM.
+            // Bind this proof emit as decoded text; the public emit keeps the user's setting.
+            emitBOM: false,
             sourceRoot: null,
             mapRoot: null,
           },
