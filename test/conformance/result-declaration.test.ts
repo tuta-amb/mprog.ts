@@ -1482,17 +1482,24 @@ for (const [label, imports, type, argument, result] of [
   ],
 ]) {
   test(`a local value query preserves the ${label} binding in a published method`, async (t) => {
-    const modules: Files = imports
-      ? {
-          "model.ts": `export class Model {private readonly n=6; read(){return this.n}}
-             export function make(){return new Model()}`,
-        }
-      : {};
+    // The dependency's first import disappears on expansion. Its module
+    // binding must survive even though its first token changes.
+    const modules = (macro: boolean): Files =>
+      imports
+        ? {
+            "model.ts": `${macro ? marked("id") : ""}
+              export class Model {private readonly n=${macro ? "id(6)" : "6"}; read(){return this.n}}
+              export function make(){return new Model()}`,
+          }
+        : {};
     const body = `${imports}
       const val={fn(d:${type}){return ${result}}, field:(d:${type})=>${result}};
       export const out=id(val);
       console.log(out.fn(${argument})+out.field(${argument}));`;
-    const before = declarations({ ...modules, "main.ts": `declare function id<T>(x:T):T;${body}` });
+    const before = declarations({
+      ...modules(false),
+      "main.ts": `declare function id<T>(x:T):T;${body}`,
+    });
     const client = `${imports}import {out} from "./main.js";
       const n:number=out.fn(${argument})+out.field(${argument});
       type Narrow=${type} & {extra:number};
@@ -1517,7 +1524,7 @@ for (const [label, imports, type, argument, result] of [
     }
     check(before);
     const files = {
-      ...modules,
+      ...modules(true),
       "main.ts": marked("id") + body,
       "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
     };

@@ -67,6 +67,13 @@ export function localTypeReader<T>(
     return locals.get(id);
   }
 
+  // A native module declaration belongs to its source file, not to the
+  // first statement (which can be an erased macro import). Members still
+  // require their precise declaration origins within that module.
+  function bindingId(decl: ast.Node) {
+    return ast.isSourceFile(decl) ? decl.path : ledger.declarationId(decl);
+  }
+
   // The AST preserves method versus property, variance, literals and overload
   // order. Authenticate the declarations of its names too: two same-spelled
   // private classes or unique symbols are not interchangeable. If an emitted
@@ -121,7 +128,7 @@ export function localTypeReader<T>(
           if (program.getSourceFileByPath(handle.path) !== decl.getSourceFile()) {
             return;
           }
-          refs.push(ast.isSourceFile(decl) ? decl.path : ledger.declarationId(decl));
+          refs.push(bindingId(decl));
           continue;
         }
         if (!("name" in decl)) {
@@ -143,7 +150,7 @@ export function localTypeReader<T>(
           if (!owner) {
             return;
           }
-          refs.push(ledger.declarationId(owner));
+          refs.push(bindingId(owner));
         }
       }
       result.push(refs);
