@@ -172,6 +172,7 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
   function open(
     overlays: readonly (readonly [string, string])[],
     view: "authoring" | "application" = "authoring",
+    declarationMaps = false,
   ) {
     const rows: [string, string][] = [];
     for (const [file, text] of overlays) {
@@ -188,7 +189,27 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
       }
       rows.push([sf.fileName, text]);
     }
-    if (view === "application" && ordinaryRoots.length !== roots.length) {
+    const cut = view === "application" && ordinaryRoots.length !== roots.length;
+    if (declarationMaps) {
+      // This sibling is for native ownership proof only. Reset inherited
+      // external map locations so the mapper can identify authored names.
+      const parsed = originalConfig();
+      const own = parsed.compilerOptions;
+      rows.push([
+        config,
+        JSON.stringify({
+          ...parsed,
+          ...(cut ? { files: ordinaryRoots, include: [] } : {}),
+          compilerOptions: {
+            ...(own && typeof own === "object" ? own : {}),
+            declaration: true,
+            declarationMap: true,
+            sourceRoot: null,
+            mapRoot: null,
+          },
+        }),
+      ]);
+    } else if (cut) {
       if (!applicationConfig) {
         applicationConfig = JSON.stringify({
           ...originalConfig(),

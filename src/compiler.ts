@@ -34,6 +34,7 @@ import {
   verifyBoundaries,
 } from "./compiler-proof.ts";
 import { publicTypeBoundary } from "./compiler-public-types.ts";
+import { publishedTypes, type ReadPublication } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
 import { callerTypeSpelling } from "./compiler-result.ts";
@@ -453,9 +454,12 @@ export async function compileProject(
         entries.push([abs(shimPath(k)), modules.get(k)?.shim ?? "export {};"]);
       }
     }
-    const open = (rows: readonly [string, string][]) => {
+    // A reopened proof belongs to the stage in which it was recorded, even
+    // if the application graph has since discarded its build-only roots.
+    const stageView = erased ? "application" : "authoring";
+    const open = (rows: readonly [string, string][], declarationMaps = false) => {
       if (native) {
-        return native.session.open(rows, erased ? "application" : "authoring");
+        return native.session.open(rows, stageView, declarationMaps);
       }
       if (!entry) {
         throw new Error("No closed project entry.");
@@ -465,7 +469,15 @@ export async function compileProject(
         createPrograms: [
           {
             rootFiles: [abs(entry)],
-            compilerOptions,
+            compilerOptions: declarationMaps
+              ? {
+                  ...compilerOptions,
+                  declaration: true,
+                  declarationMap: true,
+                  sourceRoot: "",
+                  mapRoot: undefined,
+                }
+              : compilerOptions,
           },
         ],
       });
@@ -660,7 +672,7 @@ export async function compileProject(
       );
       const evidence = attest([], { file: proof.file, ranges: [{ start, end }] });
       const checked = source && checkedResultOperand(source, proof.boundary, checker);
-      if (!checked) {
+      if (!checked || !source) {
         const location = ledger.origin(proof.file, start);
         throw new Error(
           `${location.file}:${location.line}:${location.column}: Cannot verify the macro's declared result type here; use a nameable application type`,
@@ -669,7 +681,12 @@ export async function compileProject(
       evidence?.dependencies.visit(checked.operand);
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
-        { start: proof.operand.end, end, text: proof.suffix },
+        {
+          start: proof.operand.end,
+          end,
+          text: proof.suffix,
+          receiverOrigin: observations.selections.receiver(checked.operand),
+        },
       ];
       let operand = checked.operand;
       while (ast.isParenthesizedExpression(operand)) {
@@ -747,9 +764,35 @@ export async function compileProject(
       authoredDeclarationsChecked = true;
     }
     const verifyAlias = attest(plans, active)?.check;
-    for (const plan of plans) {
-      observations.record(plan.file, plan.calls.keys(), checker, proof?.operand);
+    if (p) {
+      observations.selections.rememberProject(
+        () => live.map(({ parsed }) => parsed),
+        () => plans.flatMap((plan) => [...plan.calls.keys()]),
+        checker,
+        () => open(entries),
+      );
     }
+    // Baselines share one lazy proof-only emit snapshot. Only an originally
+    // unanchored public type needs a second emission at the final boundary.
+    const withPublication = (run: (read: ReadPublication) => void) => {
+      let view: ReturnType<typeof open> | undefined;
+      const publication = () => {
+        view ??= open(entries, true);
+        return select(view).program;
+      };
+      try {
+        run((source, exported) =>
+          publishedTypes(source, checker, exported, publication, api, ledger),
+        );
+      } finally {
+        view?.[Symbol.dispose]();
+      }
+    };
+    withPublication((read) => {
+      for (const plan of plans) {
+        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read, program);
+      }
+    });
     if (p || plans.some((plan) => plan.typeQueries.length)) {
       const checkPublic = publicTypeBoundary(
         program,
@@ -979,13 +1022,16 @@ export async function compileProject(
       erased = true;
       continue;
     }
-    for (const { file, parsed } of live) {
-      observations.verify(file, parsed, checker);
-    }
     if (native && !erased && native.session.ordinaryRoots.length) {
       erased = true;
       continue;
     }
+    withPublication((read) => {
+      for (const { file, parsed } of live) {
+        observations.verify(file, parsed, checker, read);
+        observations.selections.verify(file, parsed, checker, program, checkedOverlay, select);
+      }
+    });
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
     for (const p of plans) {

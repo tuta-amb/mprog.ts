@@ -466,7 +466,10 @@ export function planConfigured(
     }
     if (
       active &&
-      (cfg.options.sourceMap || cfg.options.inlineSourceMap || cfg.options.declarationMap)
+      r.build &&
+      !noEmit &&
+      (cfg.options.declarationMap ||
+        (!declarationOnly && (cfg.options.sourceMap || cfg.options.inlineSourceMap)))
     ) {
       throw new Error(
         `${r.config}: source maps for transformed macro sources are not supported yet; no files were published.`,

@@ -1,16 +1,36 @@
 import * as ast from "typescript/ast";
-import { type Checker, SymbolFlags } from "typescript/sync";
+import { type Checker, type Program, SymbolFlags, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
-
-type Consumer = ast.CallExpression | ast.NewExpression | ast.TaggedTemplateExpression;
-const isConsumer = (n: ast.Node): n is Consumer =>
-  ast.isCallExpression(n) || ast.isNewExpression(n) || ast.isTaggedTemplateExpression(n);
+import { namedTypeSite, PublishedFragments, type ReadPublication } from "./compiler-published.ts";
+import { type Consumer, isConsumer, NativeSelections } from "./compiler-selection.ts";
 
 function inferredFunction(n: ast.Node): n is ast.FunctionLikeDeclaration {
   return ast.isFunctionLikeDeclaration(n) && !!n.body && !("type" in n && n.type);
 }
+/** The native unused diagnostic must name the value that owns this function,
+ * not a function expression's private self-name or an enclosing unused class. */
+function functionBinding(n: ast.FunctionLikeDeclaration) {
+  if (
+    ast.isFunctionDeclaration(n) ||
+    ast.isMethodDeclaration(n) ||
+    ast.isGetAccessorDeclaration(n)
+  ) {
+    return n.name;
+  }
+  if (ast.isArrowFunction(n) || ast.isFunctionExpression(n)) {
+    let value: ast.Expression = n;
+    while (ast.isParenthesizedExpression(value.parent)) {
+      value = value.parent;
+    }
+    const p = value.parent;
+    if ((ast.isVariableDeclaration(p) || ast.isPropertyDeclaration(p)) && p.initializer === value) {
+      return p.name;
+    }
+  }
+}
+
 // Export lists and renamed re-exports are native bindings, not just a
 // modifier on the original declaration.
 function exportedSymbols(source: ast.SourceFile, checker: Checker): ReadonlySet<number> {
@@ -26,24 +46,24 @@ function exportedSymbols(source: ast.SourceFile, checker: Checker): ReadonlySet<
   );
 }
 
-function exportedVariable(
+type Binding = (ast.VariableDeclaration | ast.BindingElement) & { readonly name: ast.Identifier };
+function binding(n: ast.Node): n is Binding {
+  return (
+    (ast.isVariableDeclaration(n) || ast.isBindingElement(n)) &&
+    !!n.name &&
+    ast.isIdentifier(n.name)
+  );
+}
+function publishedBinding(
   n: ast.Node,
   checker: Checker,
   symbols: ReadonlySet<number>,
-): n is ast.VariableDeclaration {
-  return (
-    ast.isVariableDeclaration(n) &&
-    !n.type &&
-    !!n.initializer &&
-    ast.isIdentifier(n.name) &&
-    ast.isVariableDeclarationList(n.parent) &&
-    ast.isVariableStatement(n.parent.parent) &&
-    (!!n.parent.parent.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword) ||
-      symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1))
-  );
+): n is Binding {
+  return binding(n) && symbols.has(checker.getSymbolAtLocation(n.name)?.id ?? -1);
 }
 
-type Observed = Consumer | ast.FunctionLikeDeclaration | ast.VariableDeclaration;
+type Observed =
+  Consumer | ast.FunctionLikeDeclaration | Binding | ast.ExportAssignment | ast.DeclarationName;
 interface Facts {
   readonly label: string;
   readonly atoms: Atom[];
@@ -51,8 +71,14 @@ interface Facts {
   readonly reified?: boolean;
 }
 function position(n: Observed) {
-  if (ast.isVariableDeclaration(n)) {
+  if (ast.isDeclarationName(n)) {
+    return n.getStart();
+  }
+  if (binding(n)) {
     return n.name.getStart();
+  }
+  if (ast.isExportAssignment(n)) {
+    return n.getStart();
   }
   if (ast.isArrowFunction(n)) {
     return n.equalsGreaterThanToken.getStart();
@@ -75,10 +101,15 @@ export class NativeObservations {
     { readonly label: string; readonly atoms: string; readonly selection?: string }
   >();
   readonly #baselines = new Set<string>();
+  readonly #unreadReturns = new Set<string>();
   readonly #erased = new Map<string, string>();
+  readonly selections: NativeSelections;
   readonly #ledger: CaptureLedger;
+  readonly #fragments: PublishedFragments;
   constructor(ledger: CaptureLedger) {
+    this.#fragments = new PublishedFragments(ledger);
     this.#ledger = ledger;
+    this.selections = new NativeSelections(ledger);
   }
   /** Only the successful native callable proof may carry a canonical
    * signature's identity to its synthetic, erased declaration. */
@@ -180,7 +211,27 @@ export class NativeObservations {
           (this.#ledger.declarationOrigin(declaration)?.generation ?? 0) > 0,
       };
     }
-    if (ast.isVariableDeclaration(n)) {
+    if (ast.isExportAssignment(n)) {
+      const value = checker.getSymbolOfDeclaration(n);
+      const target = value.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(value) : value;
+      return {
+        label: "published default type",
+        atoms: typeFacts(checker.getTypeOfSymbol(target), checker, anchor),
+      };
+    }
+    if (ast.isDeclarationName(n)) {
+      const symbol = checker.getSymbolAtLocation(n);
+      let type: Type;
+      if (!symbol) {
+        type = checker.getTypeAtLocation(n);
+      } else if (symbol.flags & SymbolFlags.Value) {
+        type = checker.getTypeOfSymbol(symbol);
+      } else {
+        type = checker.getDeclaredTypeOfSymbol(symbol);
+      }
+      return { label: "published declaration type", atoms: typeFacts(type, checker, anchor) };
+    }
+    if (binding(n)) {
       return {
         label: "exported inferred type",
         atoms: typeFacts(checker.getTypeAtLocation(n.name), checker, anchor),
@@ -200,7 +251,11 @@ export class NativeObservations {
   #observe(file: string, node: Observed, checker: Checker, mode: "record" | "repeat" | "final") {
     const key = this.#ledger.declarationId(node, position(node));
     const expected = this.#seen.get(key);
-    if ((mode === "record" && expected) || (mode === "final" && !expected)) {
+    if (
+      this.#unreadReturns.has(key) ||
+      (mode === "record" && expected) ||
+      (mode === "final" && !expected)
+    ) {
       return;
     }
     const facts = this.#facts(node, checker);
@@ -224,7 +279,9 @@ export class NativeObservations {
     file: string,
     calls: Iterable<ast.CallExpression>,
     checker: Checker,
-    scope?: { readonly start: number; readonly end: number },
+    scope: { readonly start: number; readonly end: number } | undefined,
+    published: ReadPublication,
+    program: Program,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -234,19 +291,64 @@ export class NativeObservations {
     if (!scope && !this.#baselines.has(file)) {
       this.#baselines.add(file);
       const macroCalls = new Set<ast.Node>(originals);
+      const visible = published(originals[0].getSourceFile(), exports);
+      if (!visible) {
+        const at = this.#ledger.origin(file, originals[0].getStart());
+        throw new Error(
+          `${at.file}:${at.line}:${at.column}: Cannot verify this module's native published declarations.`,
+        );
+      }
+      this.#fragments.remember(file, visible);
+      for (const name of visible.names) {
+        const owner = name.parent;
+        if (binding(owner)) {
+          if (
+            !ast.isVariableDeclaration(owner) ||
+            !owner.initializer ||
+            !macroCalls.has(owner.initializer)
+          ) {
+            this.#observe(file, owner, checker, "record");
+          }
+        } else {
+          this.#observe(file, name, checker, "record");
+        }
+      }
+      // The checker already knows which local values have no references.
+      // Its suggestion is evidence, not an error or a compiler option. Only
+      // omit the inferred return at that exact unpublished declaration; calls
+      // and all other native facts in its body are still visited normally.
+      let unread: ReadonlyMap<number, number> | undefined;
+      const source = originals[0].getSourceFile();
       const visit = (node: ast.Node) => {
-        if (
-          isConsumer(node) ||
-          inferredFunction(node) ||
-          (exportedVariable(node, checker, exports) &&
-            node.initializer &&
-            !macroCalls.has(node.initializer))
-        ) {
+        if (inferredFunction(node)) {
+          const name = functionBinding(node);
+          if (
+            name &&
+            (ast.isIdentifier(name) || ast.isPrivateIdentifier(name)) &&
+            !visible.names.has(name)
+          ) {
+            unread ??= new Map(
+              program
+                .getSuggestionDiagnostics(source.fileName)
+                .filter((d) => d.code === 6133 && d.fileName === source.fileName)
+                .map((d) => [d.pos, d.end]),
+            );
+            if (
+              unread.get(name.getStart()) === name.end &&
+              checker
+                .getSymbolAtLocation(name)
+                ?.declarations.some((d) => d.resolve() === name.parent)
+            ) {
+              this.#unreadReturns.add(this.#ledger.declarationId(node, position(node)));
+            }
+          }
+          this.#observe(file, node, checker, "record");
+        } else if (isConsumer(node) || ast.isExportAssignment(node)) {
           this.#observe(file, node, checker, "record");
         }
         node.forEachChild(visit);
       };
-      visit(originals[0].getSourceFile());
+      visit(source);
     }
     for (const call of originals) {
       // A previous, separately expanded call may change this still-original
@@ -264,24 +366,37 @@ export class NativeObservations {
             this.#observe(file, n, checker, "record");
           }
           owner = true;
-        } else if (!owner && exportedVariable(n, checker, exports) && n.initializer !== call) {
+        } else if (!owner && publishedBinding(n, checker, exports) && n.initializer !== call) {
           this.#observe(file, n, checker, "record");
         }
       }
     }
   }
-  verify(file: string, source: ast.SourceFile, checker: Checker) {
+  verify(file: string, source: ast.SourceFile, checker: Checker, published: ReadPublication) {
     if (!this.#seen.size) {
       return;
     }
-    const exports = exportedSymbols(source, checker);
     const visit = (n: ast.Node) => {
-      // Prefer the exact changed overload to a secondary change in its export.
+      // Prefer actual body consumers and inferred narrowing over a secondary
+      // change in the containing function's whole published signature.
       n.forEachChild(visit);
-      if (isConsumer(n) || inferredFunction(n) || exportedVariable(n, checker, exports)) {
+      if (namedTypeSite(n) && inferredFunction(n.parent)) {
+        return; // Its children's native observations were not delayed.
+      }
+      if (
+        isConsumer(n) ||
+        inferredFunction(n) ||
+        binding(n) ||
+        ast.isExportAssignment(n) ||
+        namedTypeSite(n)
+      ) {
         this.#observe(file, n, checker, "final");
+      }
+      if (inferredFunction(n) && "name" in n && n.name && namedTypeSite(n.name)) {
+        this.#observe(file, n.name, checker, "final");
       }
     };
     visit(source);
+    this.#fragments.verify(file, () => published(source, exportedSymbols(source, checker)));
   }
 }

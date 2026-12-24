@@ -53,7 +53,7 @@ Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
 { "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }] }
 ```
 
-Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds and maps for transformed files currently give diagnostics rather than partial output. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
+Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds currently give diagnostics rather than partial output. Publishing maps for transformed files is not yet supported; validation-only builds and expansion still work with map options, and declaration-only builds ignore JavaScript map options. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 
 When a publishing build involves macros, its emitted declarations must also work for
 an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
@@ -145,6 +145,8 @@ pasting the display string.
 ## Development
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).
+
+In a type position, TypeScript may suggest `$mprog$…` members on a macro name. Hovering a macro call can also show one alongside the signature for that stage. These are editor-only types, not runtime properties or public API. The stock editor may accept an explicit type reference, but `mprog check` and `mprog build` reject it.
 
 | Command | What it checks |
 | --- | --- |
