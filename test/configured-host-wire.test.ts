@@ -40,12 +40,19 @@ test("ordinary host executable observations are the same typed evidence on resul
   });
   assert.equal(isReply(result(evidence)), true);
   assert.equal(isRequest(request(evidence)), true);
+  for (const names of [null, ["*"]]) {
+    const selection = { ...evidence, resolutions: [{ ...evidence.resolutions[0], names }] };
+    assert.equal(isReply(result(selection)), true);
+    assert.equal(isRequest(request(selection)), true);
+  }
   for (const malformed of [
     { ...evidence, files: [{ path: "relative.mjs", revision: null }] },
     { ...evidence, files: [{ path: file, revision }] },
     { ...evidence, files: [evidence.files[0], evidence.files[0]] },
     { ...evidence, resolutions: [{ ...evidence.resolutions[0], names: ["read", "read"] }] },
     { ...evidence, resolutions: [{ ...evidence.resolutions[0], names: [42] }] },
+    { ...evidence, resolutions: [{ ...evidence.resolutions[0], names: [null] }] },
+    { ...evidence, resolutions: [{ ...evidence.resolutions[1], names: null }] },
     { ...evidence, resolutions: [{ ...evidence.resolutions[1], names: ["read"] }] },
     { ...evidence, resolutions: [{ importer: "relative.tmacro", specifier: "x", url: "node:fs" }] },
     { ...evidence, resolutions: [{ importer, specifier: "", url: "node:fs" }] },

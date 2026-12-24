@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import fs, {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { createFileSystemLayer } from "typescript/fs";
 import { API } from "typescript/sync";
+import { projectInputMask } from "../src/project-input-mask.ts";
 import {
   checkProjectOutputRoot,
   publishProjectOutputs,
@@ -83,21 +91,23 @@ test("selected config rather than today's outDir owns the mask, even for noEmit"
       include: ["**/*.ts"],
     });
     const owned = f.read();
-    const api = new API({ cwd: f.root });
+    const mask = projectInputMask(owned.removedPaths);
+    const api = new API({ cwd: f.root, fs: mask.fs });
     try {
+      const preliminary = api.parseConfigFile(f.config);
       const snapshot = api.createSnapshot({
         openProjects: [f.config],
         ensurePrograms: true,
-        fileSystem: createFileSystemLayer([], { removedPaths: owned.removedPaths }),
+        fileSystem: createFileSystemLayer([], {
+          removedPaths: mask.forRoots(preliminary.fileNames),
+        }),
       });
       try {
         const p = snapshot.getConfiguredProject(f.config);
         assert.ok(p);
-        const roots = p.parsedCommandLine.fileNames.map((path) => relative(f.root, path));
-        assert.ok(
-          roots.some((path) => resolve(f.root, path) === join(f.root, "vendor/out/private.d.ts")),
-        );
-        assert.ok(!roots.some((path) => resolve(f.root, path) === join(f.out, "private.d.ts")));
+        const roots = p.parsedCommandLine.fileNames.map((path) => realpathSync.native(path));
+        assert.ok(roots.includes(realpathSync.native(join(f.root, "vendor/out/private.d.ts"))));
+        assert.ok(!roots.includes(realpathSync.native(join(f.out, "private.d.ts"))));
         const diagnostics = p.program.getSemanticDiagnostics();
         assert.deepEqual(
           diagnostics.map((d) => d.code),
@@ -279,3 +289,82 @@ test("the actual volume determines whether distinct case spellings can coexist",
     assert.equal(readFileSync(join(f.out, "a.js"), "utf8"), "lower");
   }
 });
+
+test("previous directory spellings grant only their verified product paths, including declarations-only retention", async (t) => {
+  const f = fixture(t);
+  const products = { "nested/a.js": "old", "NESTED/a.d.ts": "type" };
+  await f.publish(products);
+  const before = tree(f.root);
+  await f.publish(products);
+  assert.deepEqual(tree(f.root), before, "an unchanged build also preserves its receipt");
+  await f.publish({ "NESTED/a.d.ts": "next type" }, "declarations");
+  assert.equal(readFileSync(join(f.out, "nested/a.js"), "utf8"), "old");
+  assert.equal(readFileSync(join(f.out, "NESTED/a.d.ts"), "utf8"), "next type");
+  const copy = join(f.out, "NESTED/copy.js");
+  fs.linkSync(join(f.out, "nested/a.js"), copy);
+  const protectedTree = tree(f.root);
+  await assert.rejects(f.publish({ "NESTED/copy.js": "old" }), /unowned/iu);
+  if (existsSync(join(f.out, "nested/A.js"))) {
+    await assert.rejects(f.publish({ "nested/A.js": "old" }), /unowned/iu);
+  }
+  assert.deepEqual(tree(f.root), protectedTree);
+  await f.publish({ "nested/a.js": "new" });
+  assert.equal(readFileSync(join(f.out, "nested/a.js"), "utf8"), "new");
+  assert.equal(existsSync(join(f.out, "NESTED/a.d.ts")), false);
+  assert.equal(readFileSync(copy, "utf8"), "old", "an unowned hard link survives unchanged");
+});
+
+test("a directory replaced by a link after selection cannot authorize publication", async (t) => {
+  const f = fixture(t);
+  await f.publish({ "app.js": "keep" });
+  const owner = f.read();
+  const before = tree(f.root);
+  const moved = `${f.root}-moved`;
+  fs.renameSync(f.root, moved);
+  t.after(() => rmSync(moved, { recursive: true, force: true }));
+  symlinkSync(moved, f.root, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => checkProjectOutputRoot(owner, f.out), /alias|link|changed/iu);
+  await assert.rejects(f.publish({}), /alias|link/iu);
+  assert.deepEqual(tree(moved), before);
+});
+
+if (process.platform !== "win32") {
+  test("publication rejects a root its own receipt cannot represent", async (t) => {
+    const f = fixture(t);
+    const outDir = join(f.root, "build\\results");
+    const before = tree(f.root);
+    await assert.rejects(
+      publishProjectOutputs(f.read(), {
+        outDir,
+        files: [[join(outDir, "app.js"), "content"]],
+        mode: "full",
+        inputs: [f.config],
+        revalidate() {},
+      }),
+      /reserved|invalid/iu,
+    );
+    assert.deepEqual(tree(f.root), before);
+  });
+
+  test("a config file link cannot prune products of its target", async (t) => {
+    const f = fixture(t);
+    await f.publish({ "app.js": "keep" });
+    const alias = join(f.root, "alias.json");
+    symlinkSync(f.config, alias);
+    const state = readProjectOwnership(alias);
+    assert.equal(state.config, alias);
+    assert.equal(state.record, f.read().record);
+    const before = tree(f.root);
+    await assert.rejects(
+      publishProjectOutputs(state, {
+        outDir: f.out,
+        files: [],
+        mode: "full",
+        inputs: [alias],
+        revalidate: () => assert.fail("must reject before revalidation"),
+      }),
+      /alias|link/iu,
+    );
+    assert.deepEqual(tree(f.root), before);
+  });
+}

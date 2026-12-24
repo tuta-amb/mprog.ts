@@ -14,11 +14,52 @@ function bad(message: string, path: string): never {
   throw new Error(`${message}: ${path}`);
 }
 export function below(base: string, path: string): string {
-  const name = relative(base, path);
-  if (!name || name === ".." || name.startsWith(`..${sep}`) || isAbsolute(name)) {
+  // Both directory prefixes have already been resolved on disk. Windows
+  // path.relative would also fold names in case-sensitive directories.
+  const absolute = resolve(path);
+  const prefix = base.endsWith(sep) ? base : base + sep;
+  if (absolute === base || !absolute.startsWith(prefix)) {
     return bad(`Expected a path strictly within ${base}`, path);
   }
-  return name.split(sep).join("/");
+  return absolute.slice(prefix.length).split(sep).join("/");
+}
+
+// Windows can expand a short name or restore case without changing a single
+// directory entry. Verify every differing ancestor without following links:
+// the same final file alone says nothing about config-relative resolution.
+function plainSpelling(selected: string, physical: string): boolean {
+  let a = selected;
+  let b = physical;
+  while (a !== b) {
+    if (process.platform !== "win32") {
+      return false;
+    }
+    const left = lstatSync(a, { bigint: true });
+    const right = lstatSync(b, { bigint: true });
+    if (left.isSymbolicLink() || left.dev !== right.dev || left.ino !== right.ino) {
+      return false;
+    }
+    if (dirname(a) === a || dirname(b) === b) {
+      return dirname(a) === a && dirname(b) === b;
+    }
+    a = dirname(a);
+    b = dirname(b);
+  }
+  return true;
+}
+
+// Native emit can name a tree which has not been created yet. Resolve only
+// its existing prefix and retain the missing suffix exactly as requested.
+export function physicalPath(path: string, kind: "input" | "output"): string {
+  let existing = resolve(path);
+  while (!stat(existing) && dirname(existing) !== existing) {
+    existing = dirname(existing);
+  }
+  const physical = realpathSync.native(existing);
+  if (kind === "output" && !plainSpelling(existing, physical)) {
+    bad("Refusing an output path through a link", path);
+  }
+  return join(physical, relative(existing, path));
 }
 // Native TS products are regular files. Never follow a link while deciding that
 // an existing path belongs to us, including a Windows directory junction.
@@ -77,9 +118,9 @@ function rootPath(dir: string, outDir: string): string {
   if (!isAbsolute(outDir)) {
     bad("Expected an absolute output root", outDir);
   }
-  const out = resolve(outDir);
-  const name = below(dir, out);
-  if (name.split("/").some((p) => p.startsWith(".") || p.toLowerCase() === "node_modules")) {
+  const out = physicalPath(outDir, "output");
+  const name = productName(below(dir, out));
+  if (name.split("/").some((p) => p.startsWith("."))) {
     bad("Output root must be a non-hidden project subdirectory", out);
   }
   plainPath(dir, out);
@@ -191,23 +232,18 @@ export function checkProjectOutputRoot(
   // A file or directory link can select a different native program at the same
   // physical config. Until publication can establish equivalence, never let
   // that lexical project reuse/prune the physical config's last generation.
-  if (state.config !== state.identity) {
-    let alias = relative(state.config, state.identity) !== "";
-    // Windows can return the same entry with different drive/path casing.
-    // Do not mistake a case-only link on a case-sensitive volume for casing.
-    for (let p = state.config; !alias && dirname(p) !== p; p = dirname(p)) {
-      alias = !!stat(p)?.isSymbolicLink();
-    }
-    if (alias) {
-      bad(
-        "Publishing through an aliased config path is not supported; use a real config in the intended project context",
-        state.config,
-      );
-    }
+  if (
+    realpathSync.native(state.config) !== state.identity ||
+    !plainSpelling(state.config, state.identity)
+  ) {
+    bad(
+      "Publishing through an aliased config path is not supported; use a real config in the intended project context",
+      state.config,
+    );
   }
   const root = rootPath(state.dir, outDir);
   const old = state.receipt;
-  if (old && old.root !== below(state.dir, root)) {
+  if (old && rootPath(state.dir, join(state.dir, old.root)) !== root) {
     bad(`Output root relocation is not supported (previous root: ${old.root})`, root);
   }
   const stamp = readRegular(join(root, stampName));
@@ -215,10 +251,7 @@ export function checkProjectOutputRoot(
     bad("Output root belongs to a different config or ownership changed", root);
   }
   for (const input of inputs) {
-    let path = resolve(input);
-    if (stat(path)) {
-      path = realpathSync.native(path);
-    }
+    const path = physicalPath(input, "input");
     const rel = relative(root, path);
     if (!rel || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))) {
       bad("Output root overlaps a project input", input);

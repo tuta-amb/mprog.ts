@@ -241,11 +241,10 @@ export function publicTypeBoundary(
     }
     for (const p of checker.getPropertiesOfType(t)) {
       symbol(p);
-      const value = checker.getTypeOfPropertyOfType(t, p.name);
-      if (!value) {
-        throw new Error("Cannot certify a public application member type");
-      }
-      concrete(value, site);
+      // Native enumeration returns instantiated members, including computed
+      // symbol keys that cannot be looked up by their escaped display names.
+      // Read that exact symbol rather than guessing another property key.
+      concrete(checker.getTypeOfSymbol(p), site);
     }
     t.getConstructSignatures().forEach((s) => {
       signature(s, site);

@@ -463,7 +463,7 @@ export class NativeSelections {
   }
   receiver(operand: ast.Expression) {
     for (let value = operand; ; value = value.expression) {
-      if (ast.isAsExpression(value)) {
+      if (ast.isAsExpression(value) || ast.isSatisfiesExpression(value)) {
         // Forward evidence only from an actual compiler-issued child seal.
         const inherited = this.#ledger.sealedReceiver(value.type);
         if (inherited) {

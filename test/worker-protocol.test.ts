@@ -87,6 +87,8 @@ test("launcher conditions are opaque and repeatable; source/inspector arguments 
     "--require-module",
     "--no-experimental-require-module",
     "--experimental_require_module",
+    "--preserve-symlinks",
+    "--no-preserve-symlinks",
   ];
   assert.deepEqual(workerArguments(builtin), builtin);
   assert.throws(() => workerArguments(["--experimental-default-config-file"]), /config/iu);

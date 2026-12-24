@@ -58,7 +58,10 @@ Use a dedicated output directory inside the config’s directory. A successful b
 When a publishing build involves macros, its emitted declarations must also work for
 an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
 real exported package subpath or a relative import that reaches the emitted declaration.
-An unresolved or redirected public type stops publication and leaves the old outputs
+Public types that use a global or an ambient module must keep the same physical
+declarations downstream. For example, a custom `typeRoots` directory can supply
+a different definition of a global than the consumer’s `@types` package. A changed
+supplier or unresolved public type stops publication and leaves the old outputs
 untouched. A completely macro-free project retains native TypeScript emission.
 
 ### Ordinary packages stay ordinary
@@ -122,10 +125,13 @@ its ordinary TypeScript meaning.
 A `.tmacro` can import a synchronous, named-export ESM build helper. Before any
 initializer in that demanded dependency graph runs, mprog checks the exact ordinary
 modules and their static imports without evaluating them. Node then loads the real
-modules, with native live bindings, cycles and exceptions. For a package selected by
-custom conditions, start Node with the same conditions as the TypeScript project.
-CommonJS, default exports,
-top-level `await`, dynamic `import()` and `require()` in these helpers aren’t supported.
+modules, with native live bindings, cycles and exceptions. Local TypeScript helpers
+run their checked JavaScript emit, including through directory symlinks. If Node
+would collapse two different TypeScript sources into one module, use one import
+path or enable `preserveSymlinks` in TypeScript and `--preserve-symlinks` in Node.
+For a package selected by custom conditions, start Node with the same conditions
+as the TypeScript project. CommonJS, default exports, top-level `await`, dynamic
+`import()` and `require()` in these helpers aren’t supported.
 
 ### Inspecting and inserting types
 

@@ -31,6 +31,7 @@ import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import { NativeObservations } from "./compiler-observations.ts";
 import {
   checkedResultOperand,
+  inferredObjectSurface,
   resultWitnessPrefix,
   unsuppressedText,
   verifyBoundaries,
@@ -433,6 +434,7 @@ export async function compileProject(
   }
   // Distinct from the result's lifetime: certify an insertion before a nested
   // residual can shift its ranges. Any later transport is a ledger capture.
+  let objectSurface: { file: string; start: number; end: number } | undefined;
   let residualBatch: ReturnType<typeof linkResiduals>;
   const runtimeImports = native && new ConfiguredImports();
   let typeBatch:
@@ -520,6 +522,14 @@ export async function compileProject(
     }
     for (const { file, parsed } of live) {
       ledger.verify(file, parsed, checker);
+    }
+    if (objectSurface) {
+      const { file, start, end } = objectSurface;
+      objectSurface = undefined;
+      if (!inferredObjectSurface(requireSourceFile(program, abs(file)), { start, end }, checker)) {
+        apply(file, [{ start, end, text: "" }]);
+        continue;
+      }
     }
     if (runtimeImports) {
       runtimeImports.verify(project, ledger);
@@ -681,12 +691,13 @@ export async function compileProject(
         );
       }
       evidence?.dependencies.visit(checked.operand);
+      const surface = checked.inferredObject ? " satisfies unknown" : "";
       let seal: CaptureEdit[] = [
         { start, end: proof.operand.start, text: proof.prefix },
         {
           start: proof.operand.end,
           end,
-          text: proof.suffix,
+          text: `${proof.suffix}${surface})`,
           receiverOrigin: observations.selections.receiver(checked.operand),
         },
       ];
@@ -729,6 +740,16 @@ export async function compileProject(
             ];
           }
         }
+      }
+      if (surface) {
+        // The next normal project snapshot authenticates these driver-owned
+        // UTF-16 bounds before any other edit or builder runs.
+        const at =
+          start +
+          seal[0].text.length +
+          (proof.operand.end - proof.operand.start) +
+          proof.suffix.length;
+        objectSurface = { file: proof.file, start: at, end: at + surface.length };
       }
       pending.pop();
       apply(proof.file, seal);
@@ -961,7 +982,7 @@ export async function compileProject(
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
           operand: { start: start + before.length, end: operandEnd },
           prefix: needsValueBoundary(node) ? "((void 0, (" : "((",
-          suffix: `${needsValueBoundary(node) ? "))" : ")"} as (${contract}))`,
+          suffix: `${needsValueBoundary(node) ? "))" : ")"} as (${contract})`,
         };
         residualBatch = linkResiduals(
           p.file,

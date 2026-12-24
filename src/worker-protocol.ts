@@ -277,10 +277,11 @@ function hostResolution(v: unknown): v is HostResolution {
     typeof v.url === "string" &&
     (executableURL(v.url) || (v.url.startsWith("node:") && isBuiltin(v.url))) &&
     (v.names === undefined ||
-      (Array.isArray(v.names) &&
-        v.names.every(exportName) &&
-        new Set(v.names).size === v.names.length &&
-        !isBuiltin(v.url))) &&
+      (!isBuiltin(v.url) &&
+        (v.names === null ||
+          (Array.isArray(v.names) &&
+            v.names.every(exportName) &&
+            new Set(v.names).size === v.names.length)))) &&
     only(v, ["specifier", "importer", "url", "names"])
   );
 }
@@ -452,13 +453,15 @@ export function workerArguments(argv: readonly string[], configured = false) {
       [
         "--addons",
         "--no-addons",
+        "--preserve-symlinks",
+        "--no-preserve-symlinks",
         "--require-module",
         "--no-require-module",
         "--experimental-require-module",
         "--no-experimental-require-module",
       ].includes(name)
     ) {
-      // These switches control Node's built-in node-addons/module-sync exports.
+      // These switches control Node's package conditions and module identity.
       // Forward the actual options in order so they can override NODE_OPTIONS.
       result.push(arg);
     } else if (
