@@ -16,6 +16,7 @@ import {
 } from "typescript/sync";
 import { loadMetaDeclarations, META_SPECIFIER } from "./ambient.ts";
 import { unsuppressedText } from "./compiler-proof.ts";
+import { verifyPublicOwners } from "./configured-public-owners.ts";
 import { projectInputMask } from "./project-input-mask.ts";
 
 function declarationName(name: string) {
@@ -207,8 +208,10 @@ export function verifyStandaloneDeclarations(
       fileSystem: createFileSystemLayer([...files], { removedPaths: retired }),
     });
   }
-  function inspect(program: Program) {
+  function inspect(snapshot: ReturnType<typeof open>) {
+    const program = snapshot.operation.createdPrograms[0];
     const unsuppressed = new Map<string, string>();
+    const producers = new Map<string, ts.SourceFile>();
     for (const name of roots) {
       const sf = program.getSourceFile(name);
       if (!sf?.isDeclarationFile || nativeKey(program, sf.fileName) !== nativeKey(program, name)) {
@@ -252,6 +255,9 @@ export function verifyStandaloneDeclarations(
       const owner =
         outputOwners.get(nativeKey(author, sf.fileName)) ??
         authorFiles.get(physicalKey(author, sf.fileName));
+      if (owner) {
+        producers.set(sf.fileName, owner);
+      }
       const sourceName = sf.fileName;
       type Resolution = { resolvedFileName: string };
       const modeChanged =
@@ -420,14 +426,19 @@ export function verifyStandaloneDeclarations(
     if (diagnostics.length) {
       refuse(formatDiagnostics(sortAndDeduplicateDiagnostics(diagnostics), program).trim());
     }
+    const consumer = snapshot.getProject(program.id);
+    if (!consumer) {
+      refuse("missing native declaration consumer");
+    }
+    verifyPublicOwners(application, consumer, roots, producers, refuse);
     return unsuppressed;
   }
   using initial = open();
-  const directives = inspect(initial.operation.createdPrograms[0]);
+  const directives = inspect(initial);
   if (directives.size) {
     // Do not let a directive in a declaration (including a transitive ordinary
     // dependency) certify an invalid public API. Only this proof view changes.
     using proof = open(directives);
-    inspect(proof.operation.createdPrograms[0]);
+    inspect(proof);
   }
 }

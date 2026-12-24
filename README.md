@@ -58,7 +58,10 @@ Use a dedicated output directory inside the config’s directory. A successful b
 When a publishing build involves macros, its emitted declarations must also work for
 an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
 real exported package subpath or a relative import that reaches the emitted declaration.
-An unresolved or redirected public type stops publication and leaves the old outputs
+Public types that use a global or an ambient module must keep the same physical
+declarations downstream. For example, a custom `typeRoots` directory can supply
+a different definition of a global than the consumer’s `@types` package. A changed
+supplier or unresolved public type stops publication and leaves the old outputs
 untouched. A completely macro-free project retains native TypeScript emission.
 
 ### Ordinary packages stay ordinary
