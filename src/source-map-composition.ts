@@ -1,7 +1,13 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Project } from "typescript/sync";
-import { externalMapURL, mapError, rebaseSource, sourceAddress } from "./source-map-address.ts";
+import {
+  externalMapURL,
+  guardHostedMapRoute,
+  mapError,
+  rebaseSource,
+  sourceAddress,
+} from "./source-map-address.ts";
 import { certifyOrigins, type NativeMap, remapPoints } from "./source-map-points.ts";
 import type { MapProvenance } from "./source-map-provenance.ts";
 
@@ -122,6 +128,8 @@ function readPair(
   }
   const address = sourceAddress(owner, url, map.sourceRoot, map.sources[0], kind === "declaration");
   return {
+    path,
+    url,
     map,
     address,
     write(result: Map<string, string>, composition: string) {
@@ -139,6 +147,50 @@ function readPair(
       }
     },
   };
+}
+
+/** A routed source can disappear from the final graph with its erased type
+ * argument. Query only the original selected native producer's address;
+ * neither its code nor its map becomes a publication product. */
+function originalPair(original: Project, file: string, kind: Kind) {
+  guardHostedMapRoute(original, [file], kind);
+  const emit =
+    kind === "js"
+      ? original.program.getJavaScriptEmit([file])
+      : original.program.getDeclarationEmit([file]);
+  const outputs = [...emit.outputFiles];
+  const code = outputs.filter(([path]) => kindOf(path) === kind);
+  if (
+    emit.emitSkipped ||
+    emit.diagnostics.length ||
+    code.length !== 1 ||
+    outputs.some(
+      ([path, product]) =>
+        product.sourceFileName !== file || (path !== code[0][0] && path !== `${code[0][0]}.map`),
+    )
+  ) {
+    mapError(file, "no native map witness for the original selected source");
+  }
+  return readPair(code[0][0], file, kind, emit.outputFiles, original);
+}
+
+type MapPair = ReturnType<typeof readPair>;
+
+/** Native common-directory rules may change across a graph cut. The original
+ * addresses can be used for a missing donor only when the surviving recipient
+ * independently certifies the same path and route. */
+function verifyRecipientWitness(owner: string, original: MapPair, final: MapPair) {
+  if (
+    original.path !== final.path ||
+    original.url.href !== final.url.href ||
+    original.map.sourceRoot !== final.map.sourceRoot ||
+    original.map.sources[0] !== final.map.sources[0]
+  ) {
+    mapError(
+      owner,
+      "the original native recipient map witness disagrees with the final routed address",
+    );
+  }
 }
 
 /** Pair the selected program's actual emit. Its native bytes are carried
@@ -183,7 +235,7 @@ export function composeSourceMaps(
       }
     }
   }
-  const pairs = new Map<string, ReturnType<typeof readPair>>();
+  const pairs = new Map<string, MapPair>();
   function pair(path: string, owner: string, kind: Kind) {
     const cached = pairs.get(path);
     if (cached) {
@@ -191,6 +243,20 @@ export function composeSourceMaps(
     }
     const next = readPair(path, owner, kind, products, application);
     pairs.set(path, next);
+    return next;
+  }
+  // One nonwriting native query per needed original owner/kind, not a
+  // whole-project emit or a synthetic root. Local physical maps never use it.
+  const witnessed = new Map<Kind, Map<string, MapPair>>();
+  function witness(file: string, kind: Kind) {
+    const entries = witnessed.get(kind) ?? new Map<string, MapPair>();
+    const saved = entries.get(file);
+    if (saved) {
+      return saved;
+    }
+    const next = originalPair(original, file, kind);
+    entries.set(file, next);
+    witnessed.set(kind, entries);
     return next;
   }
   for (const [owner, plan] of changed) {
@@ -210,9 +276,13 @@ export function composeSourceMaps(
           return existing;
         }
         const donor = index.get(file)?.get(kind);
-        const address = donor && pair(donor, file, kind).address;
+        let address = donor ? pair(donor, file, kind).address : undefined;
         if (!address && recipient.address.target.href !== pathToFileURL(owner).href) {
-          mapError(owner, "no native map certifies a foreign source's routed address");
+          if (application.program.getSourceFile(file)) {
+            mapError(file, "a surviving foreign source has no native map product");
+          }
+          verifyRecipientWitness(owner, witness(owner, kind), recipient);
+          address = witness(file, kind).address;
         }
         const target = address ? address.target : pathToFileURL(file);
         if (targets.has(target.href)) {

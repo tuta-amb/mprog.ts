@@ -36,17 +36,16 @@ function mapHref(url: URL): string {
  * own folder, authored declaration inputs and detached builders are not routes. */
 export function hostedMapDelimiter(
   project: Project,
-  jsOwners?: readonly string[],
+  owners?: readonly string[],
+  kind: "js" | "declaration" = "js",
 ): string | undefined {
   const options = project.parsedCommandLine.options;
-  if (
-    !/^https?:\/\//iu.test(options.mapRoot ?? "") ||
-    !(jsOwners ? options.sourceMap : emitsSourceMaps(options))
-  ) {
+  const map = kind === "js" ? options.sourceMap : options.declarationMap;
+  if (!/^https?:\/\//iu.test(options.mapRoot ?? "") || !(owners ? map : emitsSourceMaps(options))) {
     return;
   }
   const root = options.rootDir ?? project.currentDirectory;
-  for (const file of jsOwners ?? project.program.getSourceFileNames()) {
+  for (const file of owners ?? project.program.getSourceFileNames()) {
     if (!/[?#]/u.test(relative(root, file))) {
       continue;
     }
@@ -63,9 +62,13 @@ export function hostedMapDelimiter(
   }
 }
 
-/** A selected JS query really emits, even under noEmit or declaration-only. */
-export function guardHostedMapRoute(project: Project, jsOwners?: readonly string[]): void {
-  const file = hostedMapDelimiter(project, jsOwners);
+/** A selected emit query really emits, independently of the project emit mode. */
+export function guardHostedMapRoute(
+  project: Project,
+  owners?: readonly string[],
+  kind: "js" | "declaration" = "js",
+): void {
+  const file = hostedMapDelimiter(project, owners, kind);
   if (file) {
     mapError(
       file,
