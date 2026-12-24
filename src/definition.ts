@@ -246,14 +246,14 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
       )
     ) {
       const clause = stmt.importClause;
-      const values: { name: ast.Identifier; exportName: string }[] = [];
+      const values: { name: ast.Identifier; exportName: string | null }[] = [];
       if (clause && !ast.isTypeOnlyImportDeclaration(clause)) {
         if (clause.name) {
           values.push({ name: clause.name, exportName: "default" });
         }
         const list = clause.namedBindings;
         if (list && ast.isNamespaceImport(list)) {
-          values.push({ name: list.name, exportName: "*" });
+          values.push({ name: list.name, exportName: null });
         } else if (list) {
           for (const item of list.elements) {
             if (!item.isTypeOnly) {

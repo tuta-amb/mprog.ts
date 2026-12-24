@@ -183,6 +183,61 @@ test("ordinary local native ESM cycles keep live bindings and a single instance"
   assert.deepEqual(runHost(f, main), { status: 0, value: "2:3", events: ["b", "a"] });
 });
 
+test("cyclic ordinary barrels expose renamed and star exports as live native bindings", (t) => {
+  const f = diskProject(t);
+  f.write("src/state.ts", `export let n=0;export function bump(){n++}${record("state")}`);
+  f.write("src/a.ts", `export {n as current} from "./b.js";export * from "./b.js";${record("a")}`);
+  f.write("src/b.ts", `export * from "./a.js";export * from "./state.js";${record("b")}`);
+  const main = project(
+    f,
+    'import {current,bump} from "./a.js";import {n} from "./b.js";export function outer():Quote<string>{const before=current;bump();bump();const value=[before,current,n].join(":");return quote{~{value}}}',
+  );
+  assert.deepEqual(runHost(f, main), { status: 0, value: "0:2:2", events: ["state", "b", "a"] });
+});
+
+test("a literal '*' export and a namespace import are different bindings", (t) => {
+  const f = diskProject(t);
+  f.write("src/star.ts", `let n=1;export {n as "*"};export function bump(){n++}${record("star")}`);
+  const main = project(
+    f,
+    'import * as ns from "./star.js";import {"*" as value} from "./star.js";export function outer():Quote<string>{const before=value;ns.bump();const answer=[before,value,ns["*"]].join(":");return quote{~{answer}}}',
+  );
+  assert.deepEqual(runHost(f, main), { status: 0, value: "1:2:2", events: ["star"] });
+});
+
+test("ambiguous package stars are absent before any sibling or helper evaluates", (t) => {
+  const f = diskProject(t);
+  const pkg = "node_modules/barrel/";
+  f.write(`${pkg}package.json`, {
+    name: "barrel",
+    type: "module",
+    exports: { types: "./index.d.ts", import: "./index.mjs" },
+  });
+  f.write(`${pkg}index.d.ts`, 'export declare const value:number;export {value as "*"};');
+  f.write(`${pkg}index.mjs`, 'export * from "./left.mjs";export * from "./right.mjs";');
+  for (const [name, n] of [
+    ["left", 1],
+    ["right", 2],
+  ] as const) {
+    f.write(
+      `${pkg}${name}.mjs`,
+      `(globalThis.${flag}??=[]).push("${name}");export const value=${n};export {value as "*"};`,
+    );
+  }
+  f.write("src/early.ts", `${record("early")}export {};`);
+  for (const name of ["*", "value"]) {
+    const main = project(
+      f,
+      `import "./early.js";import * as ns from "barrel";import {"${name}" as value} from "barrel";${record("outer")}export function outer():Quote<number>{void ns;return quote{~{value}}}`,
+    );
+    const result = runHost(f, main);
+    assert.equal(result.status, 1);
+    assert.deepEqual(result.events, []);
+    assert.match(result.error ?? "", /named ESM export/u);
+    assert.ok(result.error?.includes(JSON.stringify(name)));
+  }
+});
+
 test("native local ordinary TDZ stays a native loader failure", (t) => {
   const f = diskProject(t);
   f.write("src/a.ts", 'import {b} from "./b.js";export const a:number=b+1;');

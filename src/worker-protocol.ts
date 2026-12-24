@@ -277,10 +277,11 @@ function hostResolution(v: unknown): v is HostResolution {
     typeof v.url === "string" &&
     (executableURL(v.url) || (v.url.startsWith("node:") && isBuiltin(v.url))) &&
     (v.names === undefined ||
-      (Array.isArray(v.names) &&
-        v.names.every(exportName) &&
-        new Set(v.names).size === v.names.length &&
-        !isBuiltin(v.url))) &&
+      (!isBuiltin(v.url) &&
+        (v.names === null ||
+          (Array.isArray(v.names) &&
+            v.names.every(exportName) &&
+            new Set(v.names).size === v.names.length)))) &&
     only(v, ["specifier", "importer", "url", "names"])
   );
 }

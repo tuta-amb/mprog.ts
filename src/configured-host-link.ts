@@ -14,10 +14,11 @@ export interface HostLinkSource {
 }
 interface Request {
   readonly root: string;
+  readonly required: readonly string[];
   readonly sources: readonly HostLinkSource[];
 }
 
-async function link({ root, sources }: Request) {
+async function link({ root, required, sources }: Request) {
   const { SourceTextModule, SyntheticModule } = await import("node:vm");
   const modules = new Map(
     sources.map(
@@ -61,14 +62,27 @@ async function link({ root, sources }: Request) {
   if (entry.code.hasAsyncGraph?.()) {
     throw new Error("top-level await is outside the synchronous ESM profile");
   }
+  // Own keys resolve aliases and omit ambiguous stars. Reading descriptors
+  // or values here could touch a still-uninitialized live binding.
+  const names = new Set(Object.getOwnPropertyNames(entry.code.namespace));
+  for (const name of required) {
+    if (!names.has(name)) {
+      throw new Error(`${root} has no unambiguous named ESM export ${JSON.stringify(name)}`);
+    }
+  }
 }
 
-export function verifyHostLink(root: string, sources: readonly HostLinkSource[], at: string): void {
+export function verifyHostLink(
+  root: string,
+  sources: readonly HostLinkSource[],
+  required: readonly string[],
+  at: string,
+): void {
   const checked = spawnSync(
     process.execPath,
     ["--experimental-vm-modules", "--no-warnings", fileURLToPath(import.meta.url)],
     {
-      input: JSON.stringify({ root, sources } satisfies Request),
+      input: JSON.stringify({ root, required, sources } satisfies Request),
       encoding: "utf8",
       timeout: 10_000,
       maxBuffer: 65_536,

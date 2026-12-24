@@ -49,7 +49,7 @@ export interface ConfiguredHostEvidence {
   ordinaryDependency(
     stmt: ts.ImportDeclaration,
     at: string,
-    required: readonly string[],
+    required: readonly (string | null)[],
   ): OrdinaryDependency;
   runtimeImport(
     identifier: ts.Identifier,

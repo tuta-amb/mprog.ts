@@ -24,8 +24,11 @@ export interface HostObservation {
   readonly path: string;
   readonly revision: string | null;
 }
+// A typed namespace covers all declarations. Every string, even "*", can
+// name an individual ESM export. Runtime-only edges omit this evidence.
+type Selection = readonly string[] | null;
 export interface HostResolution {
-  readonly names?: readonly string[];
+  readonly names?: Selection;
   readonly specifier: string;
   readonly importer: string;
   readonly url: string;
@@ -106,7 +109,7 @@ export function verifyHostObservations(
             actual,
             entry.importer,
             entry.names !== undefined,
-            entry.names,
+            entry.names ?? undefined,
           ),
       );
     }
@@ -120,20 +123,21 @@ interface PlannedModule {
   readonly url: string;
   readonly text: string;
   readonly edges: Map<string, Link>;
-  readonly exports: Set<string>;
-  linked: boolean;
+  verifiedNames?: Set<string>;
 }
 function relativeSpecifier(text: string) {
   return text.startsWith("./") || text.startsWith("../");
 }
 
-function unionNames(a: readonly string[] | undefined, b: readonly string[] | undefined) {
-  return a && b ? [...new Set([...a, ...b])].sort() : undefined;
+function unionNames(a: Selection | undefined, b: Selection) {
+  if (a === undefined) {
+    return b;
+  }
+  return a && b ? [...new Set([...a, ...b])].sort() : null;
 }
 function staticEdges(api: API, path: string, text: string, at: string) {
   using parsed = api.createSourceFile(path, text);
-  const edges = new Map<string, readonly string[] | undefined>();
-  const exports = new Set<string>();
+  const edges = new Map<string, Selection>();
   function visit(n: ts.Node, inFunction = false) {
     // Native require(ESM) has a different return value for the special
     // module.exports export. Do not accept that compatibility namespace.
@@ -149,32 +153,6 @@ function staticEdges(api: API, path: string, text: string, at: string) {
     }
     if ((ts.isExportSpecifier(n) || ts.isNamespaceExport(n)) && n.name.text === "module.exports") {
       reject(at, "unsupported ESM module.exports override");
-    }
-    if (
-      n.parent === parsed.sourceFile &&
-      n.getModifiers()?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-    ) {
-      if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && n.name) {
-        exports.add(n.name.text);
-      }
-      if (ts.isVariableStatement(n)) {
-        for (const d of n.declarationList.declarations) {
-          if (ts.isIdentifier(d.name)) {
-            exports.add(d.name.text);
-          }
-        }
-      }
-    }
-    if (
-      n.parent === parsed.sourceFile &&
-      ts.isExportDeclaration(n) &&
-      !n.moduleSpecifier &&
-      n.exportClause &&
-      ts.isNamedExports(n.exportClause)
-    ) {
-      for (const e of n.exportClause.elements) {
-        exports.add(e.name.text);
-      }
     }
     if (
       !inFunction &&
@@ -197,15 +175,14 @@ function staticEdges(api: API, path: string, text: string, at: string) {
         reject(at, "unsupported ordinary ESM import attributes or module specifier");
       }
       const name = n.moduleSpecifier.text;
-      const linked = namedValues(n);
-      edges.set(name, edges.has(name) ? unionNames(edges.get(name), linked) : linked);
+      edges.set(name, unionNames(edges.get(name), namedValues(n) ?? null));
     }
     n.forEachChild((child) =>
       visit(child, inFunction || (ts.isFunctionLike(n) && !ts.isComputedPropertyName(child))),
     );
   }
   visit(parsed.sourceFile);
-  return { edges, exports };
+  return edges;
 }
 
 /** No module is evaluated during plan/preflight. Exact checked local
@@ -276,13 +253,7 @@ export class ConfiguredHostLoader implements Disposable {
       throw new Error(`${path}: native package scope is not the verified physical scope`);
     }
   }
-  #resolve(
-    specifier: string,
-    importer: string,
-    at: string,
-    typed = false,
-    names?: readonly string[],
-  ) {
+  #resolve(specifier: string, importer: string, at: string, names?: Selection) {
     const url = nodeResolve(specifier, importer, at);
     if (!isBuiltin(url)) {
       // One physical package may contain distinct, individually well-typed
@@ -295,7 +266,14 @@ export class ConfiguredHostLoader implements Disposable {
         this.#project.parsedCommandLine.options.customConditions ?? [],
         at,
         (actual) =>
-          this.#session.verifyImportProfile(specifier, importer, actual, at, typed, names),
+          this.#session.verifyImportProfile(
+            specifier,
+            importer,
+            actual,
+            at,
+            names !== undefined,
+            names ?? undefined,
+          ),
       );
     }
     const key = JSON.stringify([specifier, importer]);
@@ -303,16 +281,21 @@ export class ConfiguredHostLoader implements Disposable {
     if (prior && prior.url !== url) {
       reject(at, "native Node executable resolution changed");
     }
-    const selected = prior ? unionNames(prior.names, names) : names;
-    this.#resolutions.set(key, { specifier, importer, url, ...(selected && { names: selected }) });
+    const selected = names === undefined ? prior?.names : unionNames(prior?.names, names);
+    this.#resolutions.set(key, {
+      specifier,
+      importer,
+      url,
+      ...(selected !== undefined && { names: selected }),
+    });
     return url;
   }
-  #remember(url: string, text: string, exports: Set<string>, at: string) {
+  #remember(url: string, text: string, at: string) {
     this.#bytes += Buffer.byteLength(text);
     if (this.#modules.size >= 512 || this.#bytes > 16 * 1024 * 1024) {
       reject(at, "ordinary executable graph exceeds its checked source budget");
     }
-    const module = { url, text, exports, edges: new Map<string, Link>(), linked: false };
+    const module = { url, text, edges: new Map<string, Link>() };
     this.#modules.set(url, module);
     return module;
   }
@@ -333,8 +316,8 @@ export class ConfiguredHostLoader implements Disposable {
     }
     const text = this.#read(file);
     const checked = staticEdges(this.#api, file, text, at);
-    const module = this.#remember(url, text, checked.exports, at);
-    for (const specifier of checked.edges.keys()) {
+    const module = this.#remember(url, text, at);
+    for (const specifier of checked.keys()) {
       const target = this.#resolve(specifier, file, at);
       module.edges.set(specifier, this.#external(target, at));
     }
@@ -358,12 +341,7 @@ export class ConfiguredHostLoader implements Disposable {
     }
     return direct;
   }
-  #link(
-    spec: ts.StringLiteralLikeNode,
-    origin: string,
-    at: string,
-    names?: readonly string[],
-  ): Link {
+  #link(spec: ts.StringLiteralLikeNode, origin: string, at: string, names: Selection): Link {
     const { program } = this.#project;
     if (isBuiltin(spec.text)) {
       const builtin = this.#resolve(spec.text, origin, at);
@@ -378,7 +356,7 @@ export class ConfiguredHostLoader implements Disposable {
       }
       return this.#local(target, at);
     }
-    const url = this.#resolve(spec.text, origin, at, true, names);
+    const url = this.#resolve(spec.text, origin, at, names);
     if (!url.startsWith("file:")) {
       return reject(at, "direct ordinary package binding needs a file-backed ESM namespace");
     }
@@ -427,11 +405,11 @@ export class ConfiguredHostLoader implements Disposable {
     }
     const [path, file] = js[0];
     const checked = staticEdges(this.#api, path, file.text, at);
-    const module = this.#remember(url, file.text, checked.exports, at);
+    const module = this.#remember(url, file.text, at);
     // Native output decides which imports remain. A supported emitted edge
     // must have an actual matching checked source import, never a guessed
     // sibling output or a TS path-only alias.
-    for (const [specifier, names] of checked.edges) {
+    for (const [specifier, names] of checked) {
       const candidates = source.imports.filter(
         (n): n is ts.StringLiteralLikeNode => ts.isStringLiteralLikeNode(n) && n.text === specifier,
       );
@@ -453,8 +431,13 @@ export class ConfiguredHostLoader implements Disposable {
     return { url, local: true };
   }
 
-  #verifyLink(root: string, at: string) {
-    if (this.#modules.get(root)?.linked) {
+  #verifyLink(root: string, required: readonly string[], at: string) {
+    const entry = this.#modules.get(root);
+    if (!entry) {
+      return reject(at, "an ordinary builder import must have a file-backed native ESM namespace");
+    }
+    const verified = entry.verifiedNames;
+    if (verified && required.every((name) => verified.has(name))) {
       return;
     }
     const closure = new Map<string, PlannedModule>();
@@ -474,16 +457,14 @@ export class ConfiguredHostLoader implements Disposable {
       text: m.text,
       edges: [...m.edges].map(([name, e]) => [name, e.url]),
     }));
-    verifyHostLink(root, sources, at);
-    for (const m of closure.values()) {
-      m.linked = true;
-    }
+    verifyHostLink(root, sources, required, at);
+    entry.verifiedNames = new Set([...(verified ?? []), ...required]);
   }
 
   dependency(
     stmt: ts.ImportDeclaration,
     at: string,
-    required: readonly string[],
+    required: readonly (string | null)[],
   ): OrdinaryDependency {
     if (
       !ts.isStringLiteral(stmt.moduleSpecifier) ||
@@ -515,14 +496,9 @@ export class ConfiguredHostLoader implements Disposable {
         const priorBytes = this.#bytes;
         let link: Link;
         try {
-          link = this.#link(spec, origin, at, [...new Set(required)].sort());
-          const exported = this.#modules.get(link.url)?.exports;
-          if (required.some((name) => name !== "*" && !exported?.has(name))) {
-            return reject(at, "ordinary helper has no directly verified named ESM export");
-          }
-          if (link.url.startsWith("file:")) {
-            this.#verifyLink(link.url, at);
-          }
+          const names = [...new Set(required.filter((name) => name !== null))].sort();
+          link = this.#link(spec, origin, at, required.includes(null) ? null : names);
+          this.#verifyLink(link.url, names, at);
         } catch (e) {
           for (const url of this.#modules.keys()) {
             if (!priorModules.has(url)) {
@@ -539,12 +515,6 @@ export class ConfiguredHostLoader implements Disposable {
           }
           this.#bytes = priorBytes;
           throw e;
-        }
-        if (!link.url.startsWith("file:")) {
-          return reject(
-            at,
-            "an ordinary builder import must have a file-backed native ESM namespace",
-          );
         }
         planned = link;
       },
