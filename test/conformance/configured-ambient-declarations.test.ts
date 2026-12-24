@@ -74,6 +74,13 @@ for (const [api, view, extra] of [
   ['string["edition"]', "API", stringEdition],
   ["string", 'API["edition"]', stringEdition],
   ['"public"', 'API["edition"]', stringEdition],
+  ["Promise<string>", 'Awaited<API>["edition"]', stringEdition],
+  ['Promise<Record<"field", string>>', 'Awaited<API>["field"]["edition"]', stringEdition],
+  [
+    'Record<"field", Promise<string> | null>',
+    'NonNullable<Awaited<API["field"]>>["edition"]',
+    stringEdition,
+  ],
   ['Record<"field",string>', 'API["field"]["edition"]', stringEdition],
   ["readonly string[]", 'API[number]["edition"]', stringEdition],
   ["[1,2]", 'API["edition"]'],
@@ -319,6 +326,146 @@ test("a selected generic array member still depends on the actual element type",
   const { app, verify } = fixture(t);
   app('export type Get=GlobalEdition[]["at"];');
   assert.throws(verify, /standalone declaration proof.*owner/u);
+});
+
+test("native reference arguments can be inferred even without a member of that type", (t) => {
+  const { f, app } = fixture(t, stringEdition);
+  f.write("src/packet.ts", "export interface Envelope<T> { readonly sequence:13 }");
+  const body = `
+    import type { Envelope } from "./packet.js";
+    export type API=Envelope<string>;
+    type Read<T>=T extends Envelope<infer V> ? V : never;
+    declare const value: Read<API>;
+    const owner:"author"=value.edition;`;
+  app(`${macro}export type API=number;`);
+  ok(f.mprog("build", "-p", f.cfg));
+  const before = tree(f.path("out"));
+  const receipt = tree(f.path(".mprog"));
+  app(body);
+  ok(f.native("--outDir", f.path("stock")));
+  standaloneConsumer(
+    f,
+    `
+    import type {API} from "./stock/app.js";
+    import type {Envelope} from "./stock/packet.js";
+    declare function infer<T>(x:Envelope<T>):T;
+    declare const x:API;
+    const value=infer(x);
+    const actual:"consumer"=value.edition;
+    // @ts-expect-error: the configured producer accepted this
+    const old:"author"=value.edition;`,
+  );
+  app(macro + body);
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+  assert.deepEqual(tree(f.path("out")), before);
+  assert.deepEqual(tree(f.path(".mprog")), receipt);
+});
+
+test("an instantiated structural alias exposes its native property, callback, and return payloads", (t) => {
+  const { f, app, verify } = fixture(t, stringEdition);
+  f.write(
+    "src/packet.ts",
+    `
+    export type Packet<T> = { readonly nested:{readonly item:T} };
+    export type Receiver<T>=(next:(item:T)=>void)=>void;
+    export type Source<T>=()=>T;
+    export type ReceiverThis<T>=(this:T)=>void;
+    export type Guard<T>=(x:unknown)=>x is T;
+    export type Choice<T>=<U extends T = T>()=>U;`,
+  );
+  for (const [name, observed] of [
+    ["Packet", 'API["nested"]["item"]'],
+    ["Receiver", "Parameters<Parameters<API>[0]>[0]"],
+    ["Source", "ReturnType<API>"],
+    ["ReceiverThis", "ThisParameterType<API>"],
+    ["Guard", "API extends (x:unknown)=>x is infer U ? U : never"],
+    ["Choice", "ReturnType<API>"],
+  ]) {
+    const body = `import type {${name}} from "./packet.js"; export type API=${name}<string>;`;
+    app(`${body}const witness:(${observed})["edition"]="author";`);
+    ok(f.native("--outDir", f.path("stock")));
+    standaloneConsumer(
+      f,
+      `import type {API} from "./stock/app.js";
+      const witness:(${observed})["edition"]="consumer";
+      // @ts-expect-error: configured author sees another scalar supplier
+      const old:(${observed})["edition"]="author";`,
+    );
+    assert.throws(verify, /standalone declaration proof.*owner/u);
+  }
+});
+
+test("a generic result does not expose every type mentioned in its syntax", (t) => {
+  const { f, app } = fixture(t, stringEdition);
+  f.write(
+    "src/packet.ts",
+    `
+    export interface Packet { readonly sequence:number }
+    export type Erased<T>={ readonly sequence:13 };`,
+  );
+  app(
+    macro +
+      `
+    import type { Packet, Erased } from "./packet.js";
+    export type Data=Promise<Packet>;
+    export type Count=Promise<number>;
+    export type Opaque=Erased<string>;
+    export type Keys=Promise<Record<"field",number>>;
+  `,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  standaloneConsumer(
+    f,
+    `
+    import type {Data,Count,Opaque,Keys} from "./out/app.js";
+    import type {Erased} from "./out/packet.js";
+    declare const data:Data, count:Count, opaque:Opaque, keys:Keys;
+    data.then(p => {const n:number=p.sequence;});
+    count.then(n=>n.toFixed());
+    keys.then(k=>k.field.toFixed());
+    declare function infer<T>(x:Erased<T>):T;
+    const value=infer(opaque);
+    // @ts-expect-error: the checker cannot recover string from this erased slot
+    const old:string=value;`,
+  );
+});
+
+test("an actual reference payload remains publishable when both native programs select its supplier", (t) => {
+  const { f, app } = fixture(t, stringEdition);
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], { types: ["edition"], typeRoots: ["./node_modules/@types"] }),
+  );
+  app(`${macro}export type API=Promise<string>;`);
+  ok(f.mprog("build", "-p", f.cfg));
+  standaloneConsumer(
+    f,
+    `import type {API} from "./out/app.js";declare const p:API;
+    p.then(s=>{const edition:"consumer"=s.edition;});`,
+  );
+});
+
+test("native recursive scalar projection terminates without demanding unrelated ambient values", (t) => {
+  const { f, app } = fixture(t);
+  for (const [dir, edition] of suppliers) {
+    f.write(`${dir}/edition/index.d.ts`, `declare var elsewhere:"${edition}";`);
+  }
+  app(`${macro}
+    export type Chain<T>={current:T;next:Chain<{previous:T}>};
+    export type Spine<T>=readonly [T,Spine<readonly [T]>];
+    export type ObjectAPI=Chain<number>;
+    export type TupleAPI=Spine<number>;`);
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  standaloneConsumer(
+    f,
+    `
+    import type { ObjectAPI, TupleAPI } from "./out/app.js";
+    declare const obj:ObjectAPI, tuple:TupleAPI;
+    const o:number=obj.next.next.current.previous.previous;
+    const v:number=tuple[1][1][0][0][0];`,
+  );
 });
 
 test("a whole global value surface works when its native owners and actual keys are unchanged", (t) => {

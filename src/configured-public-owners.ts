@@ -4,12 +4,91 @@
 import * as ts from "typescript/ast";
 import {
   type Symbol as NativeSymbol,
+  ObjectFlags,
   type Project,
   SymbolFlags,
   type Type,
   TypeFlags,
 } from "typescript/sync";
 import { requireSourceFile } from "./native-project.ts";
+
+/** Only inspect instantiated value surfaces. A reference keeps real inferable
+ * slots; a structural alias can erase a parameter or use it only as a key. */
+function boxedSuppliers(p: Project, demands: readonly ts.Node[], sourceSites: number) {
+  const work = [...p.checker.getTypeAtLocation(demands)];
+  const seen = new Set<Type>();
+  const owners = new Set<NativeSymbol | undefined>();
+  const boxed = (t: Type) =>
+    owners.add(p.checker.getApparentType(p.checker.getBaseTypeOfLiteralType(t)).getSymbol());
+  // A recursive alias can produce a fresh native instantiation at every
+  // step. Bound speculative projection, not the number of explicit demands.
+  const budget = 512 + 8 * (sourceSites + demands.length);
+  let projected = 0;
+  for (let t = work.pop(); t; t = work.pop()) {
+    if (seen.has(t)) {
+      continue;
+    }
+    seen.add(t);
+    if (t.flags & TypeFlags.Primitive) {
+      boxed(t);
+    } else if (t.isUnionType() || t.isIntersectionType()) {
+      const base = t.isUnionType() ? p.checker.getBaseTypeOfLiteralType(t) : t;
+      if (base !== t) {
+        work.push(base);
+      } else {
+        work.push(...t.getTypes());
+      }
+    } else if (t.isTypeReference()) {
+      work.push(...p.checker.getTypeArguments(t));
+      projected++;
+    } else if (t.isTypeParameter()) {
+      for (const bound of [t.getConstraint(), t.getDefault()]) {
+        if (bound) {
+          work.push(bound);
+        }
+      }
+    } else if (
+      t.isMappedType() ||
+      (t.isObjectType() &&
+        t.objectFlags & ObjectFlags.Instantiated &&
+        t.objectFlags & ObjectFlags.Anonymous)
+    ) {
+      // In particular, inspect the values, not the keys of a mapped type.
+      work.push(...p.checker.getTypeOfSymbol(p.checker.getPropertiesOfType(t)));
+      for (const index of t.getIndexInfos()) {
+        work.push(index.valueType);
+      }
+      for (const sig of [...t.getCallSignatures(), ...t.getConstructSignatures()]) {
+        for (const [i] of sig.getParameters().entries()) {
+          work.push(p.checker.getParameterType(sig, i));
+        }
+        const self = sig.getThisParameter();
+        if (self) {
+          work.push(p.checker.getTypeOfSymbol(self));
+        }
+        const pred = p.checker.getTypePredicateOfSignature(sig)?.type;
+        if (pred) {
+          work.push(pred);
+        }
+        work.push(sig.getReturnType());
+      }
+      projected++;
+    }
+    if (projected > budget) {
+      // Prove the remaining scalar envelope against these two actual
+      // environments, never by sweeping their global members or lib ASTs.
+      [
+        p.checker.getStringType(),
+        p.checker.getNumberType(),
+        p.checker.getBooleanType(),
+        p.checker.getBigIntType(),
+        p.checker.getESSymbolType(),
+      ].forEach(boxed);
+      break;
+    }
+  }
+  return owners;
+}
 
 function intrinsicGlobal(p: Project, symbol: NativeSymbol): boolean {
   return (
@@ -162,30 +241,7 @@ function references(p: Project, declaration: ts.Node, globalKeys: (s: NativeSymb
       : type.getSymbol();
     symbols.push(type.getAliasSymbol(), owner);
   }
-  function scalar(t: Type) {
-    if (!t.isUnionType() && !(t.flags & TypeFlags.Primitive)) {
-      return;
-    }
-    const base = p.checker.getBaseTypeOfLiteralType(t);
-    for (const part of base.isUnionType() ? base.getTypes() : [base]) {
-      if (part.flags & TypeFlags.Primitive) {
-        symbols.push(p.checker.getApparentType(part).getSymbol());
-      }
-    }
-  }
-  for (const value of new Set(p.checker.getTypeAtLocation(exposed))) {
-    scalar(value);
-    if (value.isMappedType()) {
-      // The checker instantiates the actual mapped value types. The keys
-      // of Record<"field", number> do not expose String's members.
-      p.checker.getTypeOfSymbol(p.checker.getPropertiesOfType(value)).forEach(scalar);
-      for (const index of value.getIndexInfos()) {
-        scalar(index.valueType);
-      }
-    } else if (value.isTypeReference() && (value.isTupleType() || p.checker.isArrayType(value))) {
-      p.checker.getTypeArguments(value).forEach(scalar);
-    }
-  }
+  symbols.push(...boxedSuppliers(p, exposed, names.length + implicit.length));
   return symbols;
 }
 
