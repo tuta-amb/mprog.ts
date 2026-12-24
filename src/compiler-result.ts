@@ -5,6 +5,7 @@ import {
   ObjectFlags,
   type Signature,
   SignatureKind,
+  SymbolFlags,
   type Type,
 } from "typescript/sync";
 
@@ -329,5 +330,56 @@ export function callerTypeSource(
 }
 
 export function callerTypeSpelling(checker: Checker, result: Type, call: ast.CallExpression) {
-  return callerTypeSource(checker, result, call)?.text;
+  const direct = callerTypeSource(checker, result, call);
+  if (direct) {
+    return direct.text;
+  }
+  // Even through higher-order calls, an inferred object can still have a
+  // genuine, nameable value declaration. Reuse it instead of reconstructing
+  // an anonymous signature (e.g. expanding a tuple-rest parameter by hand).
+  if (!result.isObjectType()) {
+    return;
+  }
+  const value = result.getSymbol()?.valueDeclaration?.resolve();
+  if (!value || !ast.isExpression(value)) {
+    return;
+  }
+  const owner = value.parent;
+  if (
+    !ast.isVariableDeclaration(owner) ||
+    owner.initializer !== value ||
+    !ast.isIdentifier(owner.name)
+  ) {
+    return;
+  }
+  const source = checker.getSymbolAtLocation(owner.name);
+  if (!source) {
+    return;
+  }
+  let name = checker.symbolToEntityName(source, SymbolFlags.Value, call);
+  if (!name) {
+    return;
+  }
+  const members: string[] = [];
+  while (ast.isQualifiedName(name)) {
+    members.push(name.right.text);
+    name = name.left;
+  }
+  members.reverse();
+  let visible = checker.resolveName(name.text, SymbolFlags.Value | SymbolFlags.Alias, call);
+  for (const member of members) {
+    if (!visible) {
+      return;
+    }
+    visible = checker.getPropertyOfType(checker.getTypeOfSymbolAtLocation(visible, call), member);
+  }
+  const bound =
+    visible && (visible.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(visible) : visible);
+  if (
+    bound &&
+    bound.id === source.id &&
+    checker.getTypeOfSymbolAtLocation(bound, call).id === result.id
+  ) {
+    return `typeof ${[name.text, ...members].join(".")}`;
+  }
 }

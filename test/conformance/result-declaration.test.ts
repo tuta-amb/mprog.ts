@@ -1591,6 +1591,77 @@ test("an exact stable object keeps TypeScript's own rest-tuple publication", (t)
   assert.equal(app.stdout.trim(), "2 5");
 });
 
+test("nested calls can preserve a native object's generic tuple method and private parameter", (t) => {
+  const model = `export class Stamp { #value=40; read(){return this.#value;} }
+    export const registry={score<K extends string>(...p:[key:K, stamp:Stamp,...rest:Stamp[]]):[K,number]{
+      return [p[0],p[1].read()+p.length-2];
+    }};
+    export function make(){return registry;}`;
+  const body = `import {Stamp, registry as actual, make} from "./model.js";
+    const registry={score(k:number){return k;}};
+    const local={bias:2, score<K extends string>(...p:[key:K, stamp:Stamp,...rest:Stamp[]]):[K,number]{
+      return [p[0],this.bias+p[1].read()+p.length-2];
+    }};
+    export const nested=id(id(local)), fromFactory=id(make());
+    console.log(nested.score("qa",new Stamp()).join(":"),fromFactory===actual,registry.score(42));`;
+  const files = {
+    "model.ts": model,
+    "main.ts": marked("id") + body,
+    "ops.tmacro": meta + "export function id<T>(v:Quote<T>):Quote<T>{return v;}",
+  };
+  const source = buildFixture(t, files);
+  const before = declarations({
+    "model.ts": model,
+    "main.ts": "declare function id<T>(v:T):T;" + body,
+  });
+  const valid = `import {nested,fromFactory} from "./main.js";import {Stamp} from "./model.js";
+    const n:["x",number]=nested.score("x",new Stamp());const r:["y",number]=fromFactory.score("y",new Stamp());`;
+  const wrong =
+    'import {nested,fromFactory} from "./main.js";class Stamp{#value=40;read(){return this.#value;}}nested.score("x",new Stamp());fromFactory.score("x",new Stamp());';
+  function check(types: Files) {
+    assert.deepEqual(consume(types, valid), []);
+    const rejected = consume(types, wrong);
+    assert.equal(rejected.length, 2);
+    for (const diagnostic of rejected) {
+      assert.match(diagnostic.text, /private/u);
+    }
+  }
+  check(before);
+  const expanded = source.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "model.ts": model, "main.ts": expanded.stdout });
+  check(after);
+  for (const name of ["nested", "fromFactory"]) {
+    assert.equal(
+      publishedVariableType(after, "main.d.ts", name),
+      publishedVariableType(before, "main.d.ts", name),
+    );
+  }
+  const built = source.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = source.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "qa:42 true 42");
+});
+
+test("a namespace export can name an exact anonymous factory result", (t) => {
+  const run = buildFixture(t, {
+    "ops.tmacro": meta + "export function id<T>(v:Quote<T>):Quote<T>{return v;}",
+    "library.ts": `export const actions={sum(...p:[n:number,...rest:number[]]){return p.reduce((a,b)=>a+b)}};
+      export function load(){return actions;}`,
+    "barrel.ts": 'export * as shelf from "./library.js";',
+    "main.ts":
+      marked("id") +
+      `import * as store from "./barrel.js";
+      export const tools=id(store.shelf.load());console.log(tools.sum(19,23));`,
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "42");
+});
+
 test("a direct const result cannot hide a changed selection or expose a structural subtype", (t) => {
   const app = (retain: boolean) =>
     buildFixture(t, {
