@@ -1,0 +1,47 @@
+# Temporary diagnostic branch only. Do not merge this workflow into the product.
+name: Windows recursive evidence probe
+on:
+  push:
+    branches: ["work/windows-recursive-probe"]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: |
+            .node-version
+            package.json
+            package-lock.json
+      - name: Select the project npm version
+        run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run check
+      - run: npm run build
+      - name: Previously timing out native recursive scalar projection
+        run: >-
+          node --test --test-concurrency=1
+          --test-name-pattern="native recursive scalar projection terminates"
+          test/conformance/configured-ambient-declarations.test.ts
+      - name: Native recursive constructor regression suite
+        run: node --test --test-concurrency=1 test/conformance/recursive-observations.test.ts
+      - name: Verify that the checkout stayed clean
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            exit 1
+          fi
