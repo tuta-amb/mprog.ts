@@ -1039,19 +1039,26 @@ export async function compileProject(
     });
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
-    for (const p of plans) {
-      expanded[p.file] = p.source;
-      // Only the native whole-project publisher may plan configured artifacts.
-      if (native) {
-        continue;
+    if (native) {
+      // An erased type argument can drop an original application from the final
+      // native graph. Carry its last source for the planner's complete input
+      // certificate, not as an extra root or a request to emit that file.
+      for (const [file, text] of sources) {
+        if (native.graph.applications.has(file)) {
+          expanded[file] = text;
+        }
       }
-      const emit = program.getJavaScriptEmit([abs(p.file)]);
-      diagnostics(emit.diagnostics);
-      for (const [path, file] of emit.outputFiles) {
-        js[key(relativeKey(path))] = file.text;
+      native.finish?.(project, runtimeImports?.edges ?? [], () => ledger.provenance(expanded));
+    } else {
+      for (const p of plans) {
+        expanded[p.file] = p.source;
+        const emit = program.getJavaScriptEmit([abs(p.file)]);
+        diagnostics(emit.diagnostics);
+        for (const [path, file] of emit.outputFiles) {
+          js[key(relativeKey(path))] = file.text;
+        }
       }
     }
-    native?.finish?.(project, runtimeImports?.edges ?? [], () => ledger.provenance(expanded));
     return { expanded, js, rounds };
   }
 }
