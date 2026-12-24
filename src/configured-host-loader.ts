@@ -261,7 +261,9 @@ export class ConfiguredHostLoader implements Disposable {
       const manifest = resolve(dir, "package.json");
       if (this.#observe(manifest) !== null) {
         if (!native || !sameFile(realpathSync(native), realpathSync(manifest))) {
-          throw new Error(`${path}: native package scope changed while validating ordinary helper`);
+          throw new Error(
+            `${path}: native package scope changed while validating ordinary helper (Node selected ${native ?? "(none)"}, observed ${manifest})`,
+          );
         }
         const parsed = JSON.parse(this.#read(manifest)) as { type?: string };
         return { dir, type: parsed.type };

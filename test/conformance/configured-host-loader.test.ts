@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { realpathSync, symlinkSync } from "node:fs";
+import { findPackageJSON } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   config,
   type DiskProject,
@@ -100,6 +103,54 @@ function packageFixture(f: DiskProject, source: string, target = "module.mjs") {
   put(join(lib, "wrong.cjs"), "module.exports={counter:-99,bump(){},unbound(){return false}};");
   installTarball(f, lib);
 }
+
+test("a local helper uses the physical manifest even when the temp path has an alias", (t) => {
+  const f = diskProject(t);
+  const helper = f.write("src/helper.ts", "export const value=42;" + record("helper"));
+  const observed = f.path("package.json");
+  const native = findPackageJSON(pathToFileURL(helper));
+  assert.ok(native);
+  const physical = realpathSync.native(native);
+  if (native !== observed) {
+    t.diagnostic(
+      JSON.stringify({
+        native,
+        observed,
+        physical,
+        observedPhysical: realpathSync.native(observed),
+      }),
+    );
+  }
+  assert.equal(physical, realpathSync.native(observed));
+  const main = project(
+    f,
+    'import {value} from "./helper.js";export function outer():Quote<number>{return quote{~{value}}}',
+  );
+  assert.deepEqual(runHost(f, main), { status: 0, value: 42, events: ["helper"] });
+});
+
+test("an ordinary helper reached through a junction cannot borrow a different package scope", (t) => {
+  const f = diskProject(t);
+  const sibling = join(f.work, "other");
+  put(join(sibling, "package.json"), { name: "fixture-consumer", private: true, type: "module" });
+  put(join(sibling, "src/helper.ts"), "export const value=42;" + record("helper"));
+  const main = project(
+    f,
+    'import {value} from "./linked/helper.js";' +
+      record("outer") +
+      "export function outer():Quote<number>{return quote{~{value}}}",
+  );
+  symlinkSync(join(sibling, "src"), f.path("src/linked"), "junction");
+  const result = runHost(f, main);
+  assert.equal(result.status, 1);
+  assert.match(result.error ?? "", /native package scope changed/u);
+  assert.ok(result.error?.includes(f.path("package.json")));
+  const selected = findPackageJSON(pathToFileURL(f.path("src/linked/helper.ts")));
+  assert.ok(selected);
+  assert.equal(realpathSync.native(selected), realpathSync.native(join(sibling, "package.json")));
+  assert.ok(result.error?.includes(selected));
+  assert.deepEqual(result.events, []);
+});
 
 test("ordinary package host uses real ESM import conditions, native live values and namespace identity", (t) => {
   const f = diskProject(t);
