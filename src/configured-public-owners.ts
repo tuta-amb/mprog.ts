@@ -2,12 +2,26 @@
  * bindings with no resolved filename. Never seed this walk from all @types
  * files or every export of a named import's package. */
 import * as ts from "typescript/ast";
-import { type Symbol as NativeSymbol, type Project, SymbolFlags, type Type } from "typescript/sync";
+import {
+  type Symbol as NativeSymbol,
+  type Project,
+  SymbolFlags,
+  type Type,
+  TypeFlags,
+} from "typescript/sync";
 import { requireSourceFile } from "./native-project.ts";
 
-function references(p: Project, declaration: ts.Node) {
+function intrinsicGlobal(p: Project, symbol: NativeSymbol): boolean {
+  return (
+    symbol.name === "globalThis" &&
+    !symbol.declarations.length &&
+    symbol === p.checker.resolveName("globalThis", SymbolFlags.Value)
+  );
+}
+function references(p: Project, declaration: ts.Node, globalKeys: (s: NativeSymbol) => void) {
   const names: ts.Node[] = [];
   const implicit: ts.Node[] = [];
+  const exposed: ts.Node[] = [];
   const symbols: (NativeSymbol | undefined)[] = [];
   function projectedOperands(node: ts.TypeNode, receiver: Type): readonly ts.Node[] | undefined {
     let n = node;
@@ -28,7 +42,7 @@ function references(p: Project, declaration: ts.Node) {
       // select a different (even default-library) member in the two programs.
       const namespace = receiver.getSymbol();
       return n.isTypeOf && !n.qualifier && namespace && namespace.flags & SymbolFlags.Module
-        ? []
+        ? (n.typeArguments ?? [])
         : undefined;
     }
     if (ts.isTypeQueryNode(n)) {
@@ -36,11 +50,26 @@ function references(p: Project, declaration: ts.Node) {
       const target =
         binding &&
         (binding.flags & SymbolFlags.Alias ? p.checker.getAliasedSymbol(binding) : binding);
-      return target && target.flags & SymbolFlags.Module ? [] : undefined;
+      return target && target.flags & SymbolFlags.Module ? (n.typeArguments ?? []) : undefined;
     }
     return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n) ? [] : undefined;
   }
-  function visit(n: ts.Node, exposeLiteral = true) {
+  function visit(n: ts.Node) {
+    // Ask for the actual type of declared values and public aliases. A
+    // literal nested in a conditional, mapped key or generic argument is
+    // not necessarily a value the consumer can observe.
+    if (
+      (ts.isTypeAliasDeclaration(n) ||
+        ts.isVariableDeclaration(n) ||
+        ts.isParameterDeclaration(n) ||
+        ts.isPropertyDeclaration(n) ||
+        ts.isPropertySignatureDeclaration(n) ||
+        ts.isFunctionLike(n) ||
+        ts.isIndexSignatureDeclaration(n)) &&
+      n.type
+    ) {
+      exposed.push(n.type);
+    }
     if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) {
       // Uses below resolve through the alias. An exported require is itself public.
       if (
@@ -50,6 +79,19 @@ function references(p: Project, declaration: ts.Node) {
         names.push(n.name);
       }
       return;
+    }
+    if (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.KeyOfKeyword) {
+      let operand = n.type;
+      while (ts.isParenthesizedTypeNode(operand)) {
+        operand = operand.type;
+      }
+      if (ts.isTypeQueryNode(operand)) {
+        const s = p.checker.getSymbolAtLocation(operand.exprName);
+        if (s && intrinsicGlobal(p, s)) {
+          globalKeys(s);
+          return;
+        }
+      }
     }
     if (ts.isIndexedAccessTypeNode(n)) {
       // Bracket lookups have no declaration symbol. Ask the checker for the
@@ -68,9 +110,9 @@ function references(p: Project, declaration: ts.Node) {
         ? projectedOperands(n.objectType, receiver)
         : undefined;
       for (const operand of operands ?? [n.objectType]) {
-        visit(operand, exposeLiteral);
+        visit(operand);
       }
-      visit(n.indexType, false); // a property name does not expose its boxed type
+      visit(n.indexType);
       return;
     }
     if (ts.isQualifiedName(n)) {
@@ -102,31 +144,47 @@ function references(p: Project, declaration: ts.Node) {
         symbols.push(module);
       }
     }
-    if (
-      ts.isArrayTypeNode(n) ||
-      ts.isTupleTypeNode(n) ||
-      ts.isKeywordTypeNode(n) ||
-      (exposeLiteral && ts.isLiteralTypeNode(n))
-    ) {
+    if (ts.isArrayTypeNode(n) || ts.isTupleTypeNode(n)) {
       implicit.push(n);
     }
-    n.forEachChild((child) =>
-      visit(child, exposeLiteral && !(ts.isImportTypeNode(n) && child === n.argument)),
-    );
+    n.forEachChild(visit);
   }
   visit(declaration);
   symbols.push(...p.checker.getSymbolAtLocation(names));
   for (const type of p.checker.getTypeAtLocation(implicit)) {
     // Anonymous tuples inherit the native global Array / ReadonlyArray; a
-    // lexically shadowing interface is not that intrinsic. A primitive's
-    // apparent type likewise identifies its actual boxed member supplier.
+    // lexically shadowing interface is not that intrinsic.
     const owner = type.isTupleType()
       ? p.checker.resolveName(
           type.getTarget().readonly ? "ReadonlyArray" : "Array",
           SymbolFlags.Type,
         )
-      : p.checker.getApparentType(type).getSymbol();
+      : type.getSymbol();
     symbols.push(type.getAliasSymbol(), owner);
+  }
+  function scalar(t: Type) {
+    if (!t.isUnionType() && !(t.flags & TypeFlags.Primitive)) {
+      return;
+    }
+    const base = p.checker.getBaseTypeOfLiteralType(t);
+    for (const part of base.isUnionType() ? base.getTypes() : [base]) {
+      if (part.flags & TypeFlags.Primitive) {
+        symbols.push(p.checker.getApparentType(part).getSymbol());
+      }
+    }
+  }
+  for (const value of new Set(p.checker.getTypeAtLocation(exposed))) {
+    scalar(value);
+    if (value.isMappedType()) {
+      // The checker instantiates the actual mapped value types. The keys
+      // of Record<"field", number> do not expose String's members.
+      p.checker.getTypeOfSymbol(p.checker.getPropertiesOfType(value)).forEach(scalar);
+      for (const index of value.getIndexInfos()) {
+        scalar(index.valueType);
+      }
+    } else if (value.isTypeReference() && (value.isTupleType() || p.checker.isArrayType(value))) {
+      p.checker.getTypeArguments(value).forEach(scalar);
+    }
   }
   return symbols;
 }
@@ -139,15 +197,88 @@ export function verifyPublicOwners(
   fail: (reason: string) => never,
 ) {
   const checked = new Set<NativeSymbol>();
-  const pending = roots.flatMap((name) =>
-    references(consumer, requireSourceFile(consumer.program, name)),
-  );
+  const pending: (NativeSymbol | undefined)[] = [];
+  let globalNamesChecked = false;
+  const collect = (d: ts.Node) =>
+    pending.push(...references(consumer, d, (s) => wholeGlobals(s, false)));
+  const sourceOf = (sf: ts.SourceFile) =>
+    consumer.program.isSourceFileDefaultLibrary(sf)
+      ? author.program.getSourceFile(sf.fileName)
+      : producers.get(sf.fileName);
+  // Only a demand for the intrinsic globalThis *itself* exposes all value
+  // names. An indexed or qualified read was already reduced to its member.
+  function wholeGlobals(symbol: NativeSymbol, values: boolean) {
+    if (!values && globalNamesChecked) {
+      return;
+    }
+    const original = author.checker.resolveName("globalThis", SymbolFlags.Value);
+    if (!original) {
+      return fail("missing native globalThis owner");
+    }
+    const members = (p: Project, g: NativeSymbol) =>
+      p.checker.getPropertiesOfType(p.checker.getTypeOfSymbol(g));
+    const before = new Map(members(author, original).map((s) => [s.escapedName, s]));
+    const after = members(consumer, symbol);
+    if (before.size !== after.length) {
+      fail("the native globalThis owner exposes different value names");
+    }
+    const origins = new Map<string, { path: string | undefined; library: boolean }>();
+    for (const s of after) {
+      const prior = before.get(s.escapedName);
+      if (!prior) {
+        fail(`the native globalThis owner no longer exposes the same value names at ${s.name}`);
+      }
+      if (!values) {
+        continue;
+      }
+      if (prior.declarations.length !== s.declarations.length) {
+        fail(`the native owner of globalThis.${s.name} changed`);
+      }
+      let builtin = true;
+      for (const [i, handle] of s.declarations.entries()) {
+        const a = prior.declarations[i];
+        let origin = origins.get(handle.path);
+        if (!origin) {
+          // Common pinned library handles need no syntax-tree walk.
+          const library = !!(
+            consumer.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary &&
+            author.program.getSourceFileMetadataByPath(handle.path)?.isDefaultLibrary
+          );
+          let path: string | undefined = handle.path;
+          if (!library) {
+            const file = consumer.program.getSourceFileByPath(handle.path);
+            path = file && sourceOf(file)?.path;
+          }
+          origin = { library, path };
+          origins.set(handle.path, origin);
+        }
+        if (
+          origin.path !== a.path ||
+          (a.path === handle.path && (a.index !== handle.index || a.kind !== handle.kind))
+        ) {
+          fail(`the native declaration owner of globalThis.${s.name} changed`);
+        }
+        builtin &&= origin.library;
+      }
+      if (!builtin) {
+        pending.push(s);
+      }
+    }
+    globalNamesChecked = true;
+  }
+  for (const name of roots) {
+    collect(requireSourceFile(consumer.program, name));
+  }
   while (pending.length) {
     const symbol = pending.pop();
     if (!symbol || checked.has(symbol)) {
       continue;
     }
     checked.add(symbol);
+    if (intrinsicGlobal(consumer, symbol)) {
+      wholeGlobals(symbol, true);
+      continue;
+    }
     if (symbol.flags & SymbolFlags.Alias) {
       pending.push(consumer.checker.getAliasedSymbol(symbol));
       continue;
@@ -161,9 +292,7 @@ export function verifyPublicOwners(
       }
       const file = decl.getSourceFile();
       const library = consumer.program.getSourceFileMetadata(file.fileName)?.isDefaultLibrary;
-      const source = library
-        ? author.program.getSourceFile(file.fileName)
-        : producers.get(file.fileName);
+      const source = sourceOf(file);
       if (!source) {
         fail(
           `the physical declaration owner of ${consumer.checker.getFullyQualifiedName(symbol)} changed to ${file.fileName}`,
@@ -186,7 +315,7 @@ export function verifyPublicOwners(
         original ??= author.checker.getSymbolAtPosition(source.fileName, name.getStart());
       }
       if (!library) {
-        pending.push(...references(consumer, decl));
+        collect(decl);
       }
     }
     if (original) {
