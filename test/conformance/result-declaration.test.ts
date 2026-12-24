@@ -4,6 +4,7 @@ import { test } from "node:test";
 import * as ast from "typescript/ast";
 import { API, ModuleKind, ModuleResolutionKind, type Program } from "typescript/sync";
 import { compileProject } from "../../src/api.ts";
+import { checkMacroDefinition } from "../../src/definition.ts";
 import { firstProject, requireSourceFile } from "../../src/native-project.ts";
 import { createProjectFileSystem } from "../../src/project-filesystem.ts";
 import { buildFixture } from "../support/build-fixture.ts";
@@ -1891,4 +1892,129 @@ test("a never IIFE that cannot start a statement keeps its native expression gro
   const app = run.app();
   assert.equal(app.status, 0, app.stderr);
   assert.equal(app.stdout.trim(), "stopped");
+});
+
+/** Stage C quote-context transport is a separate obligation from the public result
+ * witness. These fixtures intentionally remain red until that obligation is
+ * implemented. Keep them on a TDD branch, not a release branch. */
+const richQuoteCases = [
+  {
+    label: "inline contextual type",
+    prefix: "",
+    actual: "{inner:number;read():number}",
+    expression: "{inner:42,read(){return this.inner}}",
+    portable: "{inner:number;read():number}",
+  },
+  {
+    label: "private primitive alias shadowed by the caller",
+    prefix: "type Host=number;",
+    actual: "{inner:Host;read():number}",
+    expression: "{inner:42,read(){return this.inner}}",
+    portable: "{inner:number;read():number}",
+  },
+  {
+    label: "a contextual callback absent from the public result",
+    prefix: "",
+    actual: "{inner:number;read():number;map(n:number):number}",
+    expression: "{inner:42,read(){return this.inner},map(n){return n+1}}",
+    portable: "{inner:number;read():number;map(n:number):number}",
+  },
+] as const;
+const richPublic = "{read():number}";
+const richBody = 'export const api=row();console.log(api.read(),Object.hasOwn(api,"inner"));';
+function checkNarrowClient(api: Files) {
+  assert.deepEqual(consume(api, 'import {api} from "./main.js";const n:number=api.read();'), []);
+  assert.deepEqual(
+    consume(api, 'import {api} from "./main.js";api.inner;').map((d) => d.code),
+    [2339],
+  );
+}
+for (const fixture of richQuoteCases) {
+  test(`a pretyped rich quote keeps the receiver and public ABI: ${fixture.label}`, (t) => {
+    const baseline = declarations({
+      "main.ts": `function row():${richPublic}{${fixture.prefix}const q:${fixture.actual}=${fixture.expression};return q;}${richBody}`,
+    });
+    checkNarrowClient(baseline);
+    function run(explicit: boolean) {
+      const quote = explicit
+        ? `((${fixture.expression}) satisfies ${fixture.portable})`
+        : `(${fixture.expression})`;
+      return buildFixture(t, {
+        "main.ts": marked("row") + "type Host=string;" + richBody,
+        "ops.tmacro": `${meta}${fixture.prefix}export function row():Quote<${richPublic}>{const q:Quote<${fixture.actual}>=quote{${quote}};return q;}`,
+      });
+    }
+    // Control: authored, ordinary application-stage syntax can already give the
+    // exact implementation context. This is not authorization to paste Host.
+    for (const explicit of [true, false]) {
+      const project = run(explicit);
+      const built = project.build();
+      assert.equal(built.status, 0, built.stderr);
+      const expanded = project.expand();
+      assert.equal(expanded.status, 0, expanded.stderr);
+      checkNarrowClient(declarations({ "main.ts": expanded.stdout }));
+      const app = project.app();
+      assert.equal(app.status, 0, app.stderr);
+      assert.equal(app.stdout.trim(), "42 true");
+    }
+  });
+}
+
+test("a pretyped contextual quote does not certify a wrong receiver member, result or stage binding", (t) => {
+  const macro = (prefix: string, context: string, expr: string) =>
+    `${meta}${prefix}export function row():Quote<${richPublic}>{const q:Quote<${context}>=quote{(${expr})};return q as unknown as Quote<${richPublic}>;}`;
+  const bads = [
+    [
+      macro("", "{inner:number;read():number}", "{inner:42,read(){return this.missing}}"),
+      /TS2339.*missing/u,
+    ],
+    [
+      macro(
+        "",
+        "{inner:string;read():string}",
+        '({inner:"wrong",read(){return this.inner}}) satisfies {inner:string;read():string}',
+      ),
+      /not assignable/iu,
+    ],
+    [
+      macro(
+        "type Host=number;",
+        "{inner:Host;read():number}",
+        "({inner:42,read(){return this.inner}}) satisfies {inner:Host;read():number}",
+      ),
+      /MP_STAGE.*Host/u,
+    ],
+  ] as const;
+  for (const [definition, message] of bads) {
+    const f = buildFixture(t, {
+      "main.ts": marked("row") + "type Host=string;row();",
+      "ops.tmacro": definition,
+    });
+    const built = f.build();
+    assert.equal(built.status, 1, built.stdout);
+    assert.match(built.stderr, message);
+  }
+});
+
+test("an inaccessible host nominal context cannot adopt a same-spelled caller class", (t) => {
+  const host = "class Host {private readonly brand=1;read(){return this.brand;}}";
+  const definition = `${meta}${host}
+    export function row():Quote<{read():number}>{
+      const q:Quote<{inner:number;read():number;map(arg:Host):number}>=quote{
+        ({inner:42,read(){return this.inner},map(arg){return arg.read()}})
+      };
+      return q;
+    }`;
+  // This is not a malformed quote or an authored cross-stage type name.
+  // TypeScript really did supply Host to its method's contextual parameter.
+  assert.doesNotThrow(() => checkMacroDefinition("ops.tmacro", definition));
+  const run = buildFixture(t, {
+    "main.ts": marked("row") + host.replace("brand=1", "brand=99") + "export const api=row();",
+    "ops.tmacro": definition,
+  });
+  const built = run.build();
+  assert.equal(built.status, 1, built.stdout);
+  // Current TS2339/TS7006 are provisional false-context symptoms. A proper
+  // transport remedy should diagnose the unavailable native contextual type
+  // instead of silently binding to this unrelated class.
 });
