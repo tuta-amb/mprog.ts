@@ -8,9 +8,9 @@ import {
   type Project,
   SymbolFlags,
   type Type,
-  TypeFlags,
 } from "typescript/sync";
 import { conditionalOwners, scalarEnvelope } from "./configured-conditional-owners.ts";
+import { observeScalar, ordinaryScalarOwner, scalarOperands } from "./configured-scalar-owners.ts";
 import { requireSourceFile } from "./native-project.ts";
 
 /** Only inspect instantiated value surfaces. A reference keeps real inferable
@@ -19,8 +19,18 @@ function boxedSuppliers(p: Project, demands: readonly ts.Node[], sourceSites: nu
   const work = [...p.checker.getTypeAtLocation(demands)];
   const seen = new Set<Type>();
   const owners = new Set<NativeSymbol | undefined>();
+  const demand = (owner: NativeSymbol | undefined) => owners.add(owner);
+  let all = false;
+  function envelope() {
+    if (!all) {
+      all = true;
+      for (const t of scalarEnvelope(p)) {
+        demand(ordinaryScalarOwner(p.checker, t));
+      }
+    }
+  }
   const boxed = (t: Type) =>
-    owners.add(p.checker.getApparentType(p.checker.getBaseTypeOfLiteralType(t)).getSymbol());
+    observeScalar(p.checker, t, demand, (_, owner) => demand(owner), envelope);
   // A recursive alias can produce a fresh native instantiation at every
   // step. Bound speculative projection, not the number of explicit demands.
   const budget = 512 + 8 * (sourceSites + demands.length);
@@ -30,8 +40,9 @@ function boxedSuppliers(p: Project, demands: readonly ts.Node[], sourceSites: nu
       continue;
     }
     seen.add(t);
-    if (t.flags & TypeFlags.Primitive) {
-      boxed(t);
+    const values = scalarOperands(t);
+    if (values) {
+      values.forEach(boxed);
     } else if (t.isUnionType() || t.isIntersectionType()) {
       const base = t.isUnionType() ? p.checker.getBaseTypeOfLiteralType(t) : t;
       if (base !== t) {
@@ -78,7 +89,7 @@ function boxedSuppliers(p: Project, demands: readonly ts.Node[], sourceSites: nu
     if (projected > budget) {
       // Prove the remaining scalar envelope against these two actual
       // environments, never by sweeping their global members or lib ASTs.
-      scalarEnvelope(p).forEach(boxed);
+      envelope();
       break;
     }
   }

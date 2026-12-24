@@ -8,6 +8,7 @@ import {
   type Type,
   TypeFlags,
 } from "typescript/sync";
+import { observeScalar, ordinaryScalarOwner, scalarOperands } from "./configured-scalar-owners.ts";
 
 export function scalarEnvelope(p: Project) {
   return [
@@ -30,17 +31,18 @@ export function conditionalOwners(
   retain: (before: NativeSymbol, after: NativeSymbol, scope: string) => void,
   fail: (reason: string) => never,
 ) {
-  const box = (t: Type) =>
-    consumer.checker.getApparentType(consumer.checker.getBaseTypeOfLiteralType(t)).getSymbol();
   let all = false;
   function remaining() {
     if (!all) {
       all = true;
       for (const t of scalarEnvelope(consumer)) {
-        requireOwner(box(t));
+        requireOwner(ordinaryScalarOwner(consumer.checker, t));
       }
     }
   }
+
+  const scalar = (t: Type, observe: (arm: Type, wrapper: NativeSymbol | undefined) => void) =>
+    observeScalar(consumer.checker, t, requireOwner, observe, remaining);
 
   // Compound operands may pass their native type arguments into a deeper
   // relation. These slots also occur in declared heritage, even when the
@@ -67,8 +69,11 @@ export function conditionalOwners(
           return;
         }
         for (const arg of args) {
-          if (arg.flags & TypeFlags.Primitive) {
-            requireOwner(box(arg));
+          const values = scalarOperands(arg);
+          if (values) {
+            for (const t of values) {
+              scalar(t, (_, wrapper) => requireOwner(wrapper));
+            }
           } else {
             remaining();
             return;
@@ -121,7 +126,14 @@ export function conditionalOwners(
 
   const previous = new Map<NativeSymbol, { source: Type; members: Set<string> }>();
   function selected(t: Type, views: readonly Shape[], opaque: boolean) {
-    const wrapper = box(t);
+    scalar(t, (arm, wrapper) => selectedMember(arm, wrapper, views, opaque));
+  }
+  function selectedMember(
+    t: Type,
+    wrapper: NativeSymbol | undefined,
+    views: readonly Shape[],
+    opaque: boolean,
+  ) {
     if (!wrapper) {
       return;
     }
@@ -175,18 +187,21 @@ export function conditionalOwners(
     if (!opaque && !views.length) {
       return;
     }
-    for (const t of parts(check)) {
+    for (const t of check.flags & TypeFlags.EnumLike ? [check] : parts(check)) {
       if (t.flags & TypeFlags.Primitive) {
         selected(t, views, opaque);
       } else if (t.isTypeParameter()) {
         const bound = t.getConstraint();
-        if (bound && bound.flags & TypeFlags.Primitive) {
-          selected(bound, views, opaque);
+        const bounds = bound && scalarOperands(bound);
+        if (bounds) {
+          for (const t of bounds) {
+            selected(t, views, opaque);
+          }
         } else if (opaque || views.some((s) => !s.shallow)) {
           remaining();
         } else {
-          for (const scalar of scalarEnvelope(consumer)) {
-            selected(scalar, views, false);
+          for (const primitive of scalarEnvelope(consumer)) {
+            selected(primitive, views, false);
           }
         }
       } else {
