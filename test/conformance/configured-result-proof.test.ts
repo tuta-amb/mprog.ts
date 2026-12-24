@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { openConfiguredProject } from "../../src/configured-native.ts";
-import { config, diskProject, ok, rejected, tree } from "../support/configured-project.ts";
+import { config, diskProject, ok, put, rejected, tree } from "../support/configured-project.ts";
 
 const meta = 'import type {Quote} from "mprog.ts/meta";';
 const operations = (retain: boolean) =>
@@ -123,4 +124,120 @@ test("configured final result selection reopens the authored native graph after 
   f.write("src/ops.tmacro", operations(false));
   rejected(f.mprog("build", "-p", f.cfg), /selected native method|native result|published/u);
   assert.deepEqual(tree(f.path("out")), before);
+});
+
+for (const [label, imports, type, argument, value] of [
+  ["Date", "", "Date", "new Date(6)", "d.getTime()"],
+  ["namespace", 'import * as M from "./model.js";', "M.Model", "new M.Model()", "d.read()"],
+  [
+    "import type",
+    'import {make} from "./model.js";',
+    'import("./model.js").Model',
+    "make()",
+    "d.read()",
+  ],
+]) {
+  for (const declarationDir of [undefined, "out/types"]) {
+    test(`configured value-query proof keeps ${label} binding with declarationDir ${declarationDir}`, (t) => {
+      const f = diskProject(t);
+      const roots = ["src/main.ts", "src/ops.tmacro", "src/other.ts"];
+      f.write(
+        "tsconfig.json",
+        config(roots, {
+          lib: ["es2022", "dom"],
+          ...(declarationDir && { declarationDir }),
+        }),
+      );
+      f.write("src/ops.tmacro", operations(true));
+      f.write(
+        "src/model.ts",
+        'import {id} from "./ops.tmacro" with {type:"macro"}; export class Model {private readonly n=id(6);read(){return this.n}} export function make(){return new Model()}',
+      );
+      f.write("src/other.ts", "export class Model {private readonly n=6;read(){return this.n}}");
+      f.write(
+        "src/main.ts",
+        `import {id} from "./ops.tmacro" with {type:"macro"};
+          ${imports}
+          const val={fn(d:${type}){return ${value}},field:(d:${type})=>${value}};
+          export const out=id(val);
+          console.log(out.fn(${argument})+out.field(${argument}));`,
+      );
+      ok(f.native("--noEmit"));
+      ok(f.mprog("build", "-p", f.cfg));
+      assert.equal(ok(f.node(f.path("out/main.js"))).trim(), "12");
+      const dir = declarationDir ?? "out";
+      assert.match(readFileSync(f.path(`${dir}/main.d.ts`), "utf8"), /out: \(?typeof val\)?;/u);
+      const detached = join(f.elsewhere, "published");
+      put(join(f.elsewhere, "package.json"), { type: "module" });
+      for (const [name, bytes] of Object.entries(tree(f.path(dir)))) {
+        if (name.endsWith(".d.ts")) {
+          put(join(detached, name), bytes.toString());
+        }
+      }
+      const consumer = put(
+        join(f.elsewhere, "consumer.mts"),
+        `${imports.replaceAll("./model.js", "./published/model.js")}
+          import {out} from "./published/main.js";
+          import {Model as Other} from "./published/other.js";
+          type Narrow=${type.replaceAll("./model.js", "./published/model.js")} & {extra:number};
+          const n:number=out.fn(${argument})+out.field(${argument});
+          const method:typeof out.fn=(d:Narrow)=>d.extra;
+          // @ts-expect-error Function properties remain contravariant.
+          const field:typeof out.field=(d:Narrow)=>d.extra;
+          // @ts-expect-error The other class has a distinct private member.
+          out.fn(${imports ? "new Other()" : "6"});`,
+      );
+      ok(
+        f.node(
+          fileURLToPath(new URL("./bin/tsc", import.meta.resolve("typescript/package.json"))),
+          "--ignoreConfig",
+          "--noEmit",
+          "--strict",
+          "--module",
+          "nodenext",
+          consumer,
+        ),
+      );
+    });
+  }
+}
+
+test("configured publication cannot substitute an identically spelled private declaration", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.ts"], { lib: ["es2022", "dom"] }));
+  f.write("src/ops.tmacro", operations(true));
+  const nominal = "export class Token {private readonly brand=1;read(){return this.brand}}";
+  f.write("src/hot.ts", nominal);
+  f.write("src/cold.ts", nominal);
+  f.write(
+    "src/main.ts",
+    `import {id,drop} from "./ops.tmacro" with {type:"macro"};
+      import {Token as Hot} from "./hot.js";import {Token as Cold} from "./cold.js";
+      const rows={hot:{fn(n:Hot){return n.read()+1}},cold:{fn(n:Cold){return n.read()-1}}};
+      let mode:"cold"|"hot"="cold";drop(mode="hot");const val=rows[mode];export const out=id(val);`,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.equal(
+    ok(
+      f.node(
+        "--input-type=module",
+        "--eval",
+        `
+      import {out} from ${JSON.stringify(pathToFileURL(f.path("out/main.js")).href)};
+      import {Token} from ${JSON.stringify(pathToFileURL(f.path("out/hot.js")).href)};
+      console.log(out.fn(new Token()));`,
+      ),
+    ).trim(),
+    "2",
+  );
+  const before = tree(f.path("out"));
+  const receipt = tree(f.path(".mprog"));
+  // The authored program still checks. The macro cannot discard the selection
+  // of the actual private declaration and certify it with equivalent spelling.
+  f.write("src/ops.tmacro", operations(false));
+  ok(f.native("--noEmit"));
+  rejected(f.mprog("build", "-p", f.cfg), /Macro expansion changed|Cannot verify|native result/u);
+  assert.deepEqual(tree(f.path("out")), before);
+  assert.deepEqual(tree(f.path(".mprog")), receipt);
 });

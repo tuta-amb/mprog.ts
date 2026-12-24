@@ -1,5 +1,6 @@
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import * as ast from "typescript/ast";
+import { createFileSystemLayer } from "typescript/fs";
 import {
   API,
   type Checker,
@@ -10,6 +11,7 @@ import {
   NodeBuilderFlags,
   type Project,
   SignatureKind,
+  type Snapshot,
   SymbolFlags,
   TypeFlags,
   TypeFormatFlags,
@@ -780,9 +782,42 @@ export async function compileProject(
         view ??= open(entries, true);
         return select(view).program;
       };
+      // Bind the native declaration bytes in this caller revision. Configured
+      // output paths can have a different package mode or relative import base;
+      // a proof of the authored binding belongs at its actual source path.
+      const bind = (source: ast.SourceFile, output: string, text: string) => {
+        const file = native ? source.fileName : output;
+        const fileSystem = createFileSystemLayer([[file, text]]);
+        let view: Snapshot;
+        if (native) {
+          view = snap.update({ ensurePrograms: true, fileSystem });
+        } else {
+          const id = snap.operation.createdPrograms?.[0]?.id;
+          if (id === undefined) {
+            throw new Error("No native closed proof program.");
+          }
+          view = snap.update({
+            fileSystem,
+            reconfigurePrograms: [
+              {
+                id,
+                rootFiles: [...program.getRootFileNames(), file],
+                compilerOptions,
+                options: { moduleResolver: publicResolver },
+              },
+            ],
+          });
+        }
+        try {
+          return { project: select(view), file, [Symbol.dispose]: () => view.dispose() };
+        } catch (error) {
+          view.dispose();
+          throw error;
+        }
+      };
       try {
         run((source, exported) =>
-          publishedTypes(source, checker, exported, publication, api, ledger),
+          publishedTypes(source, project, exported, publication, bind, api, ledger),
         );
       } finally {
         view?.[Symbol.dispose]();

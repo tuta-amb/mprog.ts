@@ -1,5 +1,5 @@
 import * as ast from "typescript/ast";
-import { type Checker, SymbolFlags } from "typescript/sync";
+import { type Checker, type Project, SymbolFlags } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 
 type Const = ast.VariableDeclaration & { readonly name: ast.Identifier };
@@ -35,12 +35,13 @@ export interface LocalType<T> {
 
 export function localTypeReader<T>(
   source: ast.SourceFile,
-  checker: Checker,
+  caller: Project,
   facade: Checker,
   exact: (emitted: ast.Node) => ast.Node | undefined,
   print: (type: ast.TypeNode) => T,
   ledger: CaptureLedger,
 ): (d: ast.VariableDeclaration, guarded: boolean) => LocalType<T> | undefined {
+  const { checker, program } = caller;
   let locals: Map<number, Set<string>> | undefined;
   function sameType(id: number) {
     if (!locals) {
@@ -66,13 +67,20 @@ export function localTypeReader<T>(
     return locals.get(id);
   }
 
+  // A native module declaration belongs to its source file, not to the
+  // first statement (which can be an erased macro import). Members still
+  // require their precise declaration origins within that module.
+  function bindingId(decl: ast.Node) {
+    return ast.isSourceFile(decl) ? decl.path : ledger.declarationId(decl);
+  }
+
   // The AST preserves method versus property, variance, literals and overload
   // order. Authenticate the declarations of its names too: two same-spelled
   // private classes or unique symbols are not interchangeable. If an emitted
   // reference has no authenticated declaration, do not use this alternative.
   function bindings(root: ast.TypeNode): string | undefined {
     const local = new Map<ast.Node, number>();
-    const names: ast.Identifier[] = [];
+    const names: (ast.Identifier | ast.StringLiteral)[] = [];
     let supported = true;
     function visit(n: ast.Node) {
       if (!ast.isParenthesizedTypeNode(n)) {
@@ -81,7 +89,14 @@ export function localTypeReader<T>(
       if (ast.isIdentifier(n)) {
         names.push(n);
       }
-      if (ast.isImportTypeNode(n) || ast.isThisTypeNode(n)) {
+      if (ast.isImportTypeNode(n)) {
+        if (ast.isLiteralTypeNode(n.argument) && ast.isStringLiteral(n.argument.literal)) {
+          names.push(n.argument.literal);
+        } else {
+          supported = false;
+        }
+      }
+      if (ast.isThisTypeNode(n)) {
         supported = false;
       }
       n.forEachChild(visit);
@@ -107,6 +122,15 @@ export function localTypeReader<T>(
           refs.push(`local:${internal}`);
           continue;
         }
+        // An external binding must belong to the very same parsed source
+        // in the caller. A matching filename alone cannot prove identity.
+        if (decl.getSourceFile() !== root.getSourceFile()) {
+          if (program.getSourceFileByPath(handle.path) !== decl.getSourceFile()) {
+            return;
+          }
+          refs.push(bindingId(decl));
+          continue;
+        }
         if (!("name" in decl)) {
           return;
         }
@@ -126,7 +150,7 @@ export function localTypeReader<T>(
           if (!owner) {
             return;
           }
-          refs.push(ledger.declarationId(owner));
+          refs.push(bindingId(owner));
         }
       }
       result.push(refs);
