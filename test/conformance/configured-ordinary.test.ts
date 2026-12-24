@@ -4,6 +4,9 @@ import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
 import { runConfiguredBuild, runConfiguredPlan } from "../../src/build-worker.ts";
+import { ambientContributors } from "../../src/configured-ambient-profile.ts";
+import { isMacroSource, openConfiguredProject } from "../../src/configured-native.ts";
+import { cutImports } from "../../src/configured-ordinary.ts";
 import { config, diskProject, inspect, ok, rejected, tree } from "../support/configured-project.ts";
 
 const meta = 'import type {Quote} from "mprog.ts/meta";';
@@ -162,6 +165,32 @@ test("an ordinary external type branch cannot inject ambient types into otherwis
   const err = rejected(f.mprog("check", "-p", f.cfg), /ambient|build-only.*application/u);
   assert.match(err, /build-only\.ts/u);
   f.write("tsconfig.json", config(["src/app.ts", "src/build-only.ts"], { declaration: false }));
+  {
+    using native = openConfiguredProject(f.cfg, []);
+    const main = native.base.program.getSourceFile(f.path("src/app.ts"));
+    assert.ok(main);
+    const declaration = main.statements[0];
+    assert.ok(ts.isImportDeclaration(declaration));
+    const cut = cutImports(main, [declaration]);
+    using revised = native.open([[main.fileName, cut.source]], "application");
+    const appOnly = native.select(revised);
+    const rows = (view: typeof native.base) => ({
+      roots: view.program.getRootFileNames(),
+      sources: view.program.getSourceFileNames().filter((name) => name.endsWith("/build-only.ts")),
+      contributors: ambientContributors(view, isMacroSource).filter((name) =>
+        name.endsWith("/build-only.ts"),
+      ),
+      entryLookup: view.program.getSourceFile(f.path("src/build-only.ts"))?.fileName,
+    });
+    t.diagnostic(
+      JSON.stringify({
+        before: rows(native.base),
+        after: rows(appOnly),
+        diagnostics: native.base.program.getSemanticDiagnostics().map((d) => [d.code, d.fileName]),
+      }),
+    );
+  }
+  ok(f.native("--noEmit"));
   ok(f.mprog("build", "-p", f.cfg));
   assert.ok(existsSync(f.path("out/build-only.js")));
 });
