@@ -119,8 +119,8 @@ function rootPath(dir: string, outDir: string): string {
     bad("Expected an absolute output root", outDir);
   }
   const out = physicalPath(outDir, "output");
-  const name = below(dir, out);
-  if (name.split("/").some((p) => p.startsWith(".") || p.toLowerCase() === "node_modules")) {
+  const name = productName(below(dir, out));
+  if (name.split("/").some((p) => p.startsWith("."))) {
     bad("Output root must be a non-hidden project subdirectory", out);
   }
   plainPath(dir, out);

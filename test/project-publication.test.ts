@@ -295,6 +295,23 @@ test("a directory replaced by a link after selection cannot authorize publicatio
 });
 
 if (process.platform !== "win32") {
+  test("publication rejects a root its own receipt cannot represent", async (t) => {
+    const f = fixture(t);
+    const outDir = join(f.root, "build\\results");
+    const before = tree(f.root);
+    await assert.rejects(
+      publishProjectOutputs(f.read(), {
+        outDir,
+        files: [[join(outDir, "app.js"), "content"]],
+        mode: "full",
+        inputs: [f.config],
+        revalidate() {},
+      }),
+      /reserved|invalid/iu,
+    );
+    assert.deepEqual(tree(f.root), before);
+  });
+
   test("a config file link cannot prune products of its target", async (t) => {
     const f = fixture(t);
     await f.publish({ "app.js": "keep" });
