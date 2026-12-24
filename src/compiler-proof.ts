@@ -101,6 +101,7 @@ interface Range {
   readonly end: number;
 }
 export interface ResultBoundary {
+  readonly exact?: boolean;
   readonly original: Range;
   readonly witness: Range;
   readonly declaration: { readonly path: string; readonly index: number };
@@ -170,6 +171,7 @@ export function checkedResultOperand(
     !operand.isErrorType() &&
     !parameter.isErrorType() &&
     rebound.id === result.id &&
+    (!boundary.exact || (authentic.id === rebound.id && authentic.id === seal.id)) &&
     retainsTypeIdentity(checker, authentic, rebound, original) &&
     retainsTypeIdentity(checker, authentic, seal, original) &&
     checker.isTypeAssignableTo(operand, parameter) &&

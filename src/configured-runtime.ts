@@ -256,9 +256,38 @@ function moduleSyntax(path: string, text: string, at: string) {
     fail(at, `cannot verify Node ESM syntax for ${path}: ${detail}`);
   }
 }
+function importsName(stmt: ts.Statement, local: string): boolean {
+  if (!ts.isImportDeclaration(stmt)) {
+    return false;
+  }
+  const clause = stmt.importClause;
+  const bindings = clause?.namedBindings;
+  return (
+    clause?.name?.text === local ||
+    (!!bindings &&
+      (ts.isNamespaceImport(bindings)
+        ? bindings.name.text === local
+        : bindings.elements.some((item) => item.name.text === local)))
+  );
+}
 function directExport(api: API, path: string, text: string, name: string, at: string) {
   using parsed = api.createSourceFile(path, text);
-  const exported = parsed.sourceFile.statements.some((stmt) => {
+  const statements = parsed.sourceFile.statements;
+  const exported = statements.some((stmt) => {
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      // Node's syntax check already rejected missing local bindings and duplicate
+      // exports. An imported binding is the one remaining case that needs another
+      // module's link record; do not certify it from this module's text.
+      const item = stmt.exportClause.elements.find((item) => item.name.text === name);
+      return (
+        !!item && !statements.some((s) => importsName(s, (item.propertyName ?? item.name).text))
+      );
+    }
     const modifiers = stmt.getModifiers() ?? [];
     if (
       !modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ||
@@ -277,7 +306,10 @@ function directExport(api: API, path: string, text: string, name: string, at: st
     );
   });
   if (!exported) {
-    fail(at, "executable target has no directly verifiable named ESM export");
+    fail(
+      at,
+      `executable target has no locally verified named ESM export ${JSON.stringify(name)}; indirect re-exports are not supported`,
+    );
   }
 }
 

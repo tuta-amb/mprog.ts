@@ -4,7 +4,14 @@ import { SourceMap, type SourceMapPayload } from "node:module";
 import { basename } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { config, type DiskProject, diskProject, ok } from "../support/configured-project.ts";
+import {
+  config,
+  type DiskProject,
+  diskProject,
+  ok,
+  rejected,
+  tree,
+} from "../support/configured-project.ts";
 import { openEditor } from "../support/editor-client.ts";
 
 const ops = `import type {Quote} from "mprog.ts/meta";
@@ -161,6 +168,8 @@ async function navigation(f: DiskProject, out: string, give: string) {
     'import { stored } from "built-a";',
     'import { moved } from "built-b";',
     "export const result = stored + moved;",
+    "// @ts-expect-error The macro's declared public number is not the saved literal.",
+    "export const narrow: 89712 = moved;",
     "",
   ].join("\n");
   f.write("client/tsconfig.json", {
@@ -356,3 +365,65 @@ for (const [mode, roots] of [
     assert.equal(types.data.sources.includes(stockTypes.data.sources[0]), true);
   });
 }
+
+test("inherited emitBOM changes the public encoding, never native proof or mapped positions", async (t) => {
+  const { f, give, select } = project(t);
+  f.write(`src/${give}.mts`, `\uFEFF${donor}`);
+  const js = `${recv}.mjs`;
+  const decl = `types/${recv}.d.mts`;
+  for (const [bom, maps] of [
+    [true, true],
+    [false, true],
+    [true, false],
+  ] as const) {
+    select(
+      {
+        sourceMap: maps,
+        inlineSources: maps,
+        declaration: maps,
+        declarationMap: maps,
+        declarationDir: maps ? "out/types" : undefined,
+        newLine: "crlf",
+      },
+      { emitBOM: bom },
+    );
+    const stock = `stock-${bom}-${maps}`;
+    ok(
+      f.native(
+        "--outDir",
+        f.path(stock),
+        ...(maps ? ["--declarationDir", f.path(`${stock}/types`)] : []),
+      ),
+    );
+    ok(f.mprog("build", "-p", f.cfg));
+    const actual = (name: string) => readFileSync(f.path(`out/${name}`));
+    for (const name of maps ? [js, `${js}.map`, decl, `${decl}.map`] : [js]) {
+      assert.equal(
+        actual(name).subarray(0, 3).equals(Buffer.from("\uFEFF")),
+        bom && !name.endsWith(".map"),
+        name,
+      );
+      const sibling = name.replace(recv, "ordinary");
+      assert.deepEqual(actual(sibling), readFileSync(f.path(`${stock}/${sibling}`)), sibling);
+    }
+    assert.equal(existsSync(f.path(`out/${decl}`)), maps);
+    assert.equal(existsSync(f.path(`out/${js}.map`)), maps);
+    if (maps) {
+      assert.deepEqual(artifact(f, `out/${js}`).data.sourcesContent, [recipient, donor]);
+      assert.equal("sourcesContent" in artifact(f, `out/${decl}`).data, false);
+      atFrame(
+        stack(f, `out/${js}`, "crash", "copied fault"),
+        f.path(`src/${give}.mts`),
+        donor,
+        "new Error",
+      );
+      if (bom) {
+        await navigation(f, "out", give);
+      }
+    }
+  }
+  const previous = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write(`src/${recv}.mts`, recipient.replace("twice(67678)", 'twice("not a number")'));
+  rejected(f.mprog("build", "-p", f.cfg), /TS2345/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], previous);
+});

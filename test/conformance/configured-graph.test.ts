@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -94,13 +94,15 @@ test("native control: a packed macro has one source for two subpaths; the combin
       .slice(0, 2)
       .map((i) => {
         assert.ok(ts.isStringLiteral(i.moduleSpecifier));
-        return p.program.getResolvedModuleFromModuleSpecifier(i.moduleSpecifier)?.resolvedFileName;
+        const target = p.program.getResolvedModuleFromModuleSpecifier(i.moduleSpecifier);
+        assert.ok(target);
+        return target.resolvedFileName;
       });
-    assert.deepEqual(
-      targets,
-      new Array(2).fill(
-        toRootedFilePath(f.path("node_modules/fixture-macros/definition.tmacro"), undefined),
-      ),
+    assert.equal(targets.length, 2);
+    assert.equal(targets[0], targets[1]);
+    assert.equal(
+      realpathSync.native(targets[0]),
+      realpathSync.native(f.path("node_modules/fixture-macros/definition.tmacro")),
     );
     assert.ok(
       p.program

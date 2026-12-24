@@ -82,7 +82,7 @@ for (const maps of [false, true]) {
     assert.deepEqual(payload.sourcesContent, [receiverText, donorText]);
     const thrown = f.node("--enable-source-maps", "--input-type=module", "-e", `${load}run(true);`);
     assert.notEqual(thrown.status, 0);
-    const frame = thrown.stderr.split("\n").find((s) => s.trimStart().startsWith("at "));
+    const frame = thrown.stderr.split(/\r?\n/u).find((s) => s.trimStart().startsWith("at "));
     const spot = frame && /\((.+):(\d+):(\d+)\)$/u.exec(frame);
     assert.ok(spot, thrown.stderr);
     const path = spot[1].startsWith("file:") ? fileURLToPath(spot[1]) : spot[1];

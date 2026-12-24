@@ -118,8 +118,8 @@ test("a strict child cannot supply an unchecked structural result", (t) => {
   });
   const build = project.build();
   assert.equal(build.status, 1, build.stdout);
-  assert.match(build.stderr, /TS(?:2345|2353|2741)/u);
-  assert.match(build.stderr, /main\.ts\(6,12\)/u);
+  assert.match(build.stderr, /main\.ts\(6,12\): error TS(?:2345|2353|2741|2769):/u);
+  assert.match(build.stderr, /'other' does not exist in type 'Shape'/u);
 });
 
 test("invalid operands remain native errors even if a syntax formal would discard them", (t) => {

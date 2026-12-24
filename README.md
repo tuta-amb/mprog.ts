@@ -80,6 +80,13 @@ physical package under matching custom conditions, and checks emitted declaratio
 in a fresh TypeScript consumer without the mapper. The package remains responsible
 for describing its JavaScript accurately, as with an ordinary `.d.ts`.
 
+For this check and for imports carried by a quote, the executable can use a
+local export list such as `export { implementation as make }`. String export
+names work too. The JavaScript module must define the binding itself. Runtime
+transport doesn't yet follow `export { value } from "./other.js"`, `export *`,
+or an imported binding forwarded through a local export list. Use a public
+entry that defines the value instead.
+
 This profile currently needs a native JavaScript output plan and an explicit ESM
 format (`.mjs` or a module package). With `noEmit` or `emitDeclarationOnly`, it
 reports the unverified link rather than using an old build. Unmarked re-exports, namespace/default

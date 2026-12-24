@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as ts from "typescript/ast";
@@ -32,7 +32,7 @@ test("native session: two installed package exports bind one actual mapped imple
   });
   put(join(lib, "impl.tmacro"), authored);
   installTarball(f, lib);
-  const impl = toRootedFilePath(f.path("node_modules/real-macros/impl.tmacro"), undefined);
+  const impl = f.path("node_modules/real-macros/impl.tmacro");
   const text = [
     'import {pick as first} from "real-macros/a" ' + marked + ";",
     'import {pick as second} from "real-macros/b" ' + marked + ";",
@@ -53,13 +53,14 @@ test("native session: two installed package exports bind one actual mapped imple
     .filter(ts.isImportDeclaration)
     .map((stmt) => resolveMacroImport(p, stmt));
   assert.ok(first && second);
+  assert.equal(realpathSync.native(first.key), realpathSync.native(impl));
+  assert.equal(first.key, second.key);
   for (const edge of [first, second]) {
-    assert.equal(edge.key, impl);
     assert.equal(edge.canonical.originalText, authored);
-    assert.equal(edge.implementation.canonicalSourceFileName, impl);
+    assert.equal(edge.implementation.canonicalSourceFileName, edge.key);
     assert.deepEqual(edge.canonical.supplementalSourceFileNames, [edge.implementation.fileName]);
     assert.equal(edge.bindings[0].exportName, "pick");
-    assert.equal(edge.bindings[0].caller.getSourceFile().fileName, impl);
+    assert.equal(edge.bindings[0].caller.getSourceFile().fileName, edge.key);
     assert.equal(edge.bindings[0].builder.getSourceFile().fileName, edge.implementation.fileName);
     assert.equal(edge.bindings[0].caller.type?.getText(), "number");
     assert.equal(edge.bindings[0].builder.type?.getText(), "Quote<number>");
@@ -206,7 +207,11 @@ test("the shared demand loop uses the native package caller, discovery roots and
       session,
       graph,
       prepareModule: (name) => {
-        assert.equal(name, toRootedFilePath(f.path("node_modules/one/plugin.tmacro"), undefined));
+        assert.ok(graph.definitions.has(name));
+        assert.equal(
+          realpathSync.native(name),
+          realpathSync.native(f.path("node_modules/one/plugin.tmacro")),
+        );
         return {
           shim: "not TypeScript",
           typeParams: { pick: [] },

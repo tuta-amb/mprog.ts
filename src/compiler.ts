@@ -42,7 +42,7 @@ import { publicTypeBoundary } from "./compiler-public-types.ts";
 import { publishedTypes, type ReadPublication } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
-import { callerTypeSpelling } from "./compiler-result.ts";
+import { callerResultType } from "./compiler-result.ts";
 import { type PendingResult, rebaseResults } from "./compiler-result-stack.ts";
 import type {
   CompileResult,
@@ -976,10 +976,13 @@ export async function compileProject(
           throw new Error("Macro must return an expression");
         }
         const publicType = checker.getReturnTypeOfSignature(signature);
-        const sourceType = callerTypeSpelling(checker, publicType, node);
+        const sourceType = callerResultType(checker, publicType, node, (candidate) =>
+          p.calls.has(candidate),
+        );
         const typeNode =
           !sourceType && checker.typeToTypeNode(publicType, node, NodeBuilderFlags.NoTruncation);
-        const contract = sourceType ?? (typeNode ? api.printer.printNode(typeNode) : undefined);
+        const contract =
+          sourceType?.text ?? (typeNode ? api.printer.printNode(typeNode) : undefined);
         if (!contract) {
           throw new Error("Cannot express the declared result type at this application");
         }
@@ -1006,6 +1009,7 @@ export async function compileProject(
           start: start + separator.length,
           end: operandEnd + after.length,
           boundary: {
+            exact: sourceType?.exact,
             original,
             witness: { start: start + left.length, end: operandEnd + 2 },
             declaration: { path: decl.path, index: decl.index },

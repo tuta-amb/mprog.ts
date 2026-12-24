@@ -20,7 +20,8 @@ test("the final uncast parent operand is checked after surviving child macros se
     "main.ts": application,
   }).build();
   assert.equal(built.status, 1, built.stdout);
-  assert.match(built.stderr, /TS(?:2322|2345)|declared result|public result/iu);
+  assert.match(built.stderr, /main\.ts\(3,\d+\): error TS(?:2322|2345|2769):/u);
+  assert.match(built.stderr, /'"a"' is not assignable to (?:parameter of )?type '"b"'/u);
   assert.deepEqual(built.stdout.trim().split(/\r?\n/u), ["same", "drop"]);
 });
 
