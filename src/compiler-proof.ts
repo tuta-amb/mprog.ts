@@ -121,7 +121,7 @@ export function checkedResultOperand(
   source: ast.SourceFile,
   boundary: ResultBoundary,
   checker: Checker,
-): { operand: ast.Expression; widening?: string } | undefined {
+): { operand: ast.Expression; widening?: string; inferredObject?: boolean } | undefined {
   const node = callAt(source, boundary.witness);
   const original = callAt(source, boundary.original);
   if (!original || !node || node.arguments.length !== 1 || !ast.isAsExpression(node.parent)) {
@@ -176,6 +176,37 @@ export function checkedResultOperand(
       }
       return { operand: node.arguments[0], widening: type.literal.getText() };
     }
-    return { operand: node.arguments[0] };
+    return {
+      operand: node.arguments[0],
+      inferredObject:
+        authentic.isObjectType() &&
+        authentic.id === operand.id &&
+        authentic.id === inferred.id &&
+        authentic.id === rebound.id &&
+        authentic.id === seal.id,
+    };
   }
+}
+
+/** Recheck the actual inserted operand, not the generic proof helper.
+ * Keeping the inner assertion preserves the public type and context even if
+ * inference changes. Only an exact result can use inferred declaration emit. */
+export function inferredObjectSurface(source: ast.SourceFile, span: Range, checker: Checker) {
+  const n = ast.getTokenAtPosition(source, span.end - 1).parent;
+  if (
+    !ast.isSatisfiesExpression(n) ||
+    n.type.kind !== ast.SyntaxKind.UnknownKeyword ||
+    !ast.isAsExpression(n.expression) ||
+    n.expression.end !== span.start ||
+    n.end !== span.end
+  ) {
+    throw new Error("Cannot locate the inserted native declaration witness");
+  }
+  const result = checker.getTypeFromTypeNode(n.expression.type);
+  return (
+    result.isObjectType() &&
+    !result.isErrorType() &&
+    checker.getTypeAtLocation(n.expression.expression).id === result.id &&
+    checker.getTypeAtLocation(n).id === result.id
+  );
 }

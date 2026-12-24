@@ -1376,6 +1376,10 @@ test("an exported nested record keeps its native method and declaration after a 
   assert.equal(run.app().stdout.trim(), "25");
 });
 
+// This builder deliberately returns a real structural subtype. Its callers
+// must keep the original public seal, including its external bindings.
+const projectedId =
+  "export function view<T extends object>(v:Quote<T>):Quote<T>{return quote{({...~{v}, implementationDetail:true})};}";
 test("a native declaration may print the same local record as an inline type or a value query", async (t) => {
   const body =
     "const val={fn(n:number){return n+1}};export const out=id(val);console.log(out.fn(5));";
@@ -1406,8 +1410,8 @@ test("a native declaration may print the same local record as an inline type or 
   const client = 'import {out} from "./main.js";const six:number=out.fn(5);';
   const wrong = 'import {out} from "./main.js";out.fn("wrong");';
   const files = {
-    "main.ts": marked("id") + body,
-    "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
+    "main.ts": marked("view as id") + body,
+    "ops.tmacro": `${meta}${projectedId}`,
   };
   const built = await compileProject({ entry: "main.ts", files });
   const after = snapshot(built.expanded);
@@ -1455,10 +1459,10 @@ test("a local value query cannot conceal a change of the private declaration in 
       entry: "main.ts",
       files: {
         ...sources,
-        "main.ts": marked("drop,id") + body,
+        "main.ts": marked("drop,view as id") + body,
         "ops.tmacro":
           meta +
-          `export function id<T>(v:Quote<T>):Quote<T>{return v;}export function drop<T>(v:Quote<T>):Quote<number>{return quote{${retain ? "(~{v},0)" : "0"}};}`,
+          `${projectedId}export function drop<T>(v:Quote<T>):Quote<number>{return quote{${retain ? "(~{v},0)" : "0"}};}`,
       },
     });
   await assert.rejects(build(false), /(?:changed|authentic|native result)/u);
@@ -1525,8 +1529,8 @@ for (const [label, imports, type, argument, result] of [
     check(before);
     const files = {
       ...modules(true),
-      "main.ts": marked("id") + body,
-      "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
+      "main.ts": marked("view as id") + body,
+      "ops.tmacro": `${meta}${projectedId}export function id<T>(v:Quote<T>):Quote<T>{return v;}`,
     };
     const run = buildFixture(t, files);
     const compiled = run.build();
@@ -1540,3 +1544,196 @@ for (const [label, imports, type, argument, result] of [
     check(after);
   });
 }
+
+test("an exact stable object keeps TypeScript's own rest-tuple publication", (t) => {
+  const body = `
+    const args={
+      dates(...values:[first:Date,...tail:Date[]]){return values.length;},
+      pair(options:[amount:number,label:string]){return options[0]+options[1].length;}
+    };
+    export const api=id(args);
+    console.log(api.dates(new Date(),new Date()),api.pair([4,"a"]));`;
+  const before = declarations({ "main.ts": "declare function id<T>(x:T):T;" + body });
+  const forced = declarations({ "main.ts": body.replace("id(args)", "(args as typeof args)") });
+  assert.notEqual(
+    publishedVariableType(before, "main.d.ts", "api"),
+    publishedVariableType(forced, "main.d.ts", "api"),
+    "an unnecessary type query changes native declaration serialization",
+  );
+  const valid =
+    'import {api} from "./main.js";const n:number=api.dates(new Date())+api.pair([42,"a"]);';
+  const wrong = 'import {api} from "./main.js";api.dates(42);';
+  function check(api: Files) {
+    assert.deepEqual(consume(api, valid), []);
+    assert.deepEqual(
+      consume(api, wrong).map((d) => d.code),
+      [2345],
+    );
+  }
+  check(before);
+  check(forced);
+  const run = buildFixture(t, {
+    "main.ts": marked("id") + body,
+    "ops.tmacro": meta + "export function id<T>(v:Quote<T>):Quote<T>{return v;}",
+  });
+  const compiled = run.build();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "main.ts": expanded.stdout });
+  assert.equal(
+    publishedVariableType(after, "main.d.ts", "api"),
+    publishedVariableType(before, "main.d.ts", "api"),
+  );
+  check(after);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "2 5");
+});
+
+test("a direct const result cannot hide a changed selection or expose a structural subtype", (t) => {
+  const app = (retain: boolean) =>
+    buildFixture(t, {
+      "main.ts":
+        marked("id, gate, view") +
+        `
+      const rows={cold:{read(){return 11}},hot:{read(){return 42}}};
+      let mode:"cold"|"hot"="cold";gate(mode="hot");
+      const args=rows[mode];export const api=id(args);
+      const extra={read:args.read,privateDetail:99};export const limited=view(extra);
+      console.log(api.read(),limited.read());`,
+      "ops.tmacro": `${meta}export function id<T>(v:Quote<T>):Quote<T>{return v;}
+      export function gate<T>(v:Quote<T>):Quote<number>{return quote{${retain ? "(~{v}, 0)" : "0"}};}
+      export function view(v:Quote<{read():number}>):Quote<{read():number}>{return v;}`,
+    });
+  const bad = app(false).build();
+  assert.equal(bad.status, 1, bad.stdout);
+  assert.match(bad.stderr, /main\.ts:\d+:\d+:.*(?:selected native|signature|instantiation)/iu);
+  const good = app(true);
+  const expanded = good.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const emitted = declarations({ "main.ts": expanded.stdout });
+  const leak = 'import {limited} from "./main.js"; limited.privateDetail;';
+  assert.deepEqual(
+    consume(emitted, leak).map((d) => d.code),
+    [2339],
+  );
+  const built = good.build();
+  assert.equal(built.status, 0, built.stderr);
+  const run = good.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "42 42");
+});
+
+test("exact sequenced, invoked and imported object results keep native public aliases and tuple signatures", (t) => {
+  const model = "export const imported={count(...v:[n:number,...rest:number[]]){return v.length}};";
+  const body = `
+    import {imported} from "./model.js";
+    const local={count(...v:[n:number,...rest:number[]]){return v.length+1}};
+    type Local=typeof local;
+    export interface Named {count(...n:[first:number,...rest:number[]]):number;}
+    const named:Named=local;
+    export const sequenced=seq(local), invoked=invoke(local), fromModule=id(imported);
+    export const alias=id<Local>(local), namedResult=id<Named>(named);
+    console.log(sequenced.count(1),invoked.count(1),fromModule.count(1),alias.count(1),namedResult.count(1));`;
+  const names = ["sequenced", "invoked", "fromModule", "alias", "namedResult"];
+  const decl = "declare function id<T>(v:T):T;declare const seq:typeof id,invoke:typeof id;";
+  const before = declarations({ "main.ts": decl + body, "model.ts": model });
+  const run = buildFixture(t, {
+    "main.ts": marked("id,seq,invoke") + body,
+    "model.ts": model,
+    "ops.tmacro": `${meta}
+      export function id<T>(v:Quote<T>):Quote<T>{return v;}
+      export function seq<T>(v:Quote<T>):Quote<T>{return quote{(void 0,~{v})};}
+      export function invoke<T>(v:Quote<T>):Quote<T>{return quote{(()=>~{v})()};}`,
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "main.ts": expanded.stdout, "model.ts": model });
+  for (const name of names) {
+    assert.equal(
+      publishedVariableType(after, "main.d.ts", name),
+      publishedVariableType(before, "main.d.ts", name),
+    );
+  }
+  const valid =
+    'import {sequenced,invoked,fromModule,alias,namedResult,type Named} from "./main.js";const result:Named=namedResult;const n:number=sequenced.count(1)+invoked.count(2,3)+fromModule.count(4)+alias.count(5)+result.count(6);';
+  for (const api of [before, after]) {
+    assert.deepEqual(consume(api, valid), []);
+    assert.deepEqual(
+      consume(api, 'import {fromModule} from "./main.js";fromModule.count();').map((d) => d.code),
+      [2555],
+    );
+  }
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "2 2 1 2 2");
+});
+
+test("inferred object declarations keep native contextual callbacks and generic results", (t) => {
+  const body = `
+    export interface Result {get(value:Date):number;}
+    const factory=<T>(read:(n:number)=>T):T=>read(42);
+    const value:Result={get(d){return d.getTime()}};
+    export const api=from(factory,value);console.log(api.get(new Date(42)));`;
+  const run = buildFixture(t, {
+    "main.ts": marked("from") + body,
+    "ops.tmacro": `${meta}
+      export function from<T>(create:Quote<<U>(read:(n:number)=>U)=>U>,value:Quote<T>):Quote<T>{return quote{~{create}(n=>(n.toFixed(),~{value}))};}`,
+  });
+  const reference = declarations({
+    "main.ts": "declare function from<T>(create:<U>(read:(n:number)=>U)=>U,value:T):T;" + body,
+  });
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "main.ts": expanded.stdout }, ({ program, checker }) => {
+    const source = requireSourceFile(program, absolute("main.ts"));
+    const named = source.statements.find(ast.isInterfaceDeclaration);
+    assert.ok(named);
+    const calls: ast.CallExpression[] = [];
+    function visit(n: ast.Node) {
+      if (ast.isCallExpression(n)) {
+        let fn = n.expression;
+        while (ast.isParenthesizedExpression(fn)) {
+          fn = fn.expression;
+        }
+        if (ast.isIdentifier(fn) && fn.text === "factory") {
+          calls.push(n);
+        }
+      }
+      n.forEachChild(visit);
+    }
+    visit(source);
+    assert.equal(calls.length, 1);
+    const callback = calls[0].arguments[0];
+    assert.ok(ast.isArrowFunction(callback));
+    assert.equal(
+      checker.getTypeAtLocation(callback.parameters[0].name).id,
+      checker.getNumberType().id,
+    );
+    const sig = checker.getResolvedSignature(calls[0]);
+    assert.equal(checker.isUnknownSignature(sig), false);
+    assert.equal(
+      checker.getReturnTypeOfSignature(sig).id,
+      checker.getTypeAtLocation(named.name).id,
+      "the generated call itself must infer Result, not unknown hidden behind the outer assertion",
+    );
+  });
+  assert.equal(
+    publishedVariableType(after, "main.d.ts", "api"),
+    publishedVariableType(reference, "main.d.ts", "api"),
+  );
+  for (const api of [reference, after]) {
+    assert.deepEqual(
+      consume(api, 'import {api} from "./main.js";api.get(42);').map((d) => d.code),
+      [2345],
+    );
+  }
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "42");
+});
