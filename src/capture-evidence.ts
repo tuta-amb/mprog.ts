@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import {
   type Checker,
   type Symbol as NativeSymbol,
+  SymbolFlags,
   type Type,
   TypeFormatFlags,
 } from "typescript/sync";
@@ -34,43 +35,191 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   });
 }
 
-/** Native type displays distinguish instantiations; supplement them with real
- * declaration identities, including the arguments hidden behind a named alias.
- * This is a context-change check, never a means of constructing type syntax. */
-export function typeFacts(
-  type: Type,
+/** Authenticate the finite defining equations, not an approximation of their
+ * values. Native bindings provide every constructor and formal slot. Unknown
+ * type-level computations cannot be closed merely because a name recurs. */
+function constructorEquation(
+  root: NativeSymbol,
   checker: Checker,
   anchor: Anchor,
-  seen = new Set<number>(),
-): Atom[] {
-  if (seen.has(type.id)) {
-    return ["recursive"];
+): Atom[] | undefined {
+  const defined = new Set<NativeSymbol>();
+  const facts: Atom[] = [];
+  let recursive = false;
+  function definition(s: NativeSymbol): boolean {
+    if (defined.has(s)) {
+      return true;
+    }
+    const d = s.declarations.length === 1 && s.declarations[0].resolve();
+    if (!d || !ts.isTypeAliasDeclaration(d)) {
+      return false;
+    }
+    defined.add(s);
+    const params = checker.getSymbolAtLocation(d.typeParameters?.map((p) => p.name) ?? []);
+    facts.push("definition", anchor(d), d.type.getText());
+    function closed(n: ts.TypeNode): boolean {
+      if (ts.isTypeReferenceNode(n)) {
+        const binding = checker.getSymbolAtLocation(n.typeName);
+        if (!binding) {
+          return false;
+        }
+        const slot = params.indexOf(binding);
+        if (slot >= 0) {
+          facts.push("parameter", String(slot));
+          return !n.typeArguments?.length;
+        }
+        const target =
+          binding.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(binding) : binding;
+        const declaration = target.declarations.length === 1 && target.declarations[0].resolve();
+        const args = n.typeArguments ?? [];
+        if (
+          !declaration ||
+          !ts.isTypeAliasDeclaration(declaration) ||
+          args.length !== (declaration.typeParameters?.length ?? 0)
+        ) {
+          return false;
+        }
+        recursive ||= target === root;
+        facts.push("application", anchor(declaration));
+        return args.every(closed) && definition(target);
+      }
+      if (ts.isTupleTypeNode(n)) {
+        return n.elements.every(closed);
+      }
+      if (ts.isUnionTypeNode(n) || ts.isIntersectionTypeNode(n)) {
+        return n.types.every(closed);
+      }
+      if (ts.isArrayTypeNode(n)) {
+        return closed(n.elementType);
+      }
+      if (
+        ts.isParenthesizedTypeNode(n) ||
+        ts.isOptionalTypeNode(n) ||
+        ts.isRestTypeNode(n) ||
+        ts.isNamedTupleMember(n) ||
+        (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.ReadonlyKeyword)
+      ) {
+        return closed(n.type);
+      }
+      if (ts.isTypeLiteralNode(n)) {
+        return n.members.every(
+          (m) =>
+            ts.isPropertySignatureDeclaration(m) &&
+            !ts.isComputedPropertyName(m.name) &&
+            !!m.type &&
+            closed(m.type),
+        );
+      }
+      return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n);
+    }
+    return closed(d.type);
   }
-  const atoms: Atom[] = [
-    String(type.flags),
-    checker.typeToString(type, undefined, TypeFormatFlags.NoTruncation),
-  ];
-  const alias = type.getAliasSymbol();
-  const symbol = type.getSymbol();
-  if (alias) {
-    atoms.push("alias", ...symbolFacts(alias, anchor));
+  return definition(root) && recursive ? facts : undefined;
+}
+
+function unprovedCycle(d: ts.TypeAliasDeclaration): never {
+  const sf = d.getSourceFile();
+  const at = sf.getLineAndCharacterOfPosition(d.name.getStart());
+  throw new Error(
+    `${sf.fileName}:${at.line + 1}:${at.character + 1}: Cannot certify the recursively expanding native type '${d.name.text}' within its observation bound.`,
+  );
+}
+
+/** Native displays distinguish instantiations; record actual declarations and
+ * substitutions as well. Never unfold an infinite polymorphic tuple as if it
+ * were a disk-full of distinct authored argument lists. */
+export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] {
+  const seen = new Set<Type>();
+  const expanded = new Map<NativeSymbol, number>();
+  const equations = new Map<NativeSymbol, Atom[] | undefined>();
+  // A depth limit alone misses branching substitutions (e.g. Pair<T,T>).
+  // Charge visited nodes only inside a repeated, as-yet unproven projection.
+  let frontier: { readonly owner: ts.TypeAliasDeclaration; remaining: number } | undefined;
+  function visit(t: Type): Atom[] {
+    if (seen.has(t)) {
+      return ["recursive"];
+    }
+    const parent = frontier;
+    if (frontier && --frontier.remaining < 0) {
+      unprovedCycle(frontier.owner);
+    }
+    const alias = t.getAliasSymbol();
+    const depth = (alias && expanded.get(alias)) ?? 0;
+    let equation: Atom[] | undefined;
+    if (alias && depth && alias.declarations.length === 1) {
+      const d = alias.declarations[0].resolve();
+      if (d && ts.isTypeAliasDeclaration(d)) {
+        if (!equations.has(alias)) {
+          equations.set(alias, constructorEquation(alias, checker, anchor));
+        }
+        equation = equations.get(alias);
+        if (!equation) {
+          frontier ??= { owner: d, remaining: 256 };
+          if (depth >= 16) {
+            unprovedCycle(d);
+          }
+        }
+      }
+    }
+    const atoms: Atom[] = [
+      String(t.flags),
+      checker.typeToString(t, undefined, TypeFormatFlags.NoTruncation),
+    ];
+    if (alias) {
+      atoms.push("alias", ...symbolFacts(alias, anchor));
+    }
+    const symbol = t.getSymbol();
+    if (symbol) {
+      atoms.push("symbol", ...symbolFacts(symbol, anchor));
+    }
+    seen.add(t);
+    const args = t.getAliasTypeArguments();
+    const supplied = args.map((a) => visit(a));
+    for (const proof of supplied) {
+      atoms.push("(", ...proof, ")");
+    }
+    if (equation) {
+      atoms.push("recursive constructor", ...equation);
+    } else {
+      // A target slot may repeat an already recorded alias argument. Match
+      // the actual evidence, not checker interning: equivalent native values
+      // can have different handles in a fresh snapshot.
+      const keys = supplied.map((proof) => JSON.stringify(proof));
+      const project = (a: Type) => {
+        const index = args.indexOf(a);
+        let proof: Atom[];
+        if (index >= 0) {
+          proof = supplied[index];
+        } else if (!alias) {
+          proof = visit(a);
+        } else {
+          expanded.set(alias, depth + 1);
+          proof = visit(a);
+          if (depth) {
+            expanded.set(alias, depth);
+          } else {
+            expanded.delete(alias);
+          }
+        }
+        const slot = keys.length ? keys.indexOf(JSON.stringify(proof)) : -1;
+        if (slot >= 0) {
+          atoms.push("alias argument slot", String(slot));
+        } else {
+          atoms.push("(", ...proof, ")");
+        }
+      };
+      if (t.isTypeReference()) {
+        checker.getTypeArguments(t).forEach(project);
+      }
+      if (t.isUnionType() || t.isIntersectionType()) {
+        t.getTypes().forEach(project);
+      }
+    }
+    seen.delete(t);
+    frontier = parent;
+    return atoms;
   }
-  if (symbol) {
-    atoms.push("symbol", ...symbolFacts(symbol, anchor));
-  }
-  seen.add(type.id);
-  const children = [...type.getAliasTypeArguments()];
-  if (type.isTypeReference()) {
-    children.push(...checker.getTypeArguments(type));
-  }
-  if (type.isUnionType() || type.isIntersectionType()) {
-    children.push(...type.getTypes());
-  }
-  for (const child of children) {
-    atoms.push("(", ...typeFacts(child, checker, anchor, seen), ")");
-  }
-  seen.delete(type.id);
-  return atoms;
+  return visit(type);
 }
 
 function isLiteralName(n: ts.Identifier) {
