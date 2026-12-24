@@ -44,6 +44,7 @@
     "docs/design/reflection.md",
     "docs/design/result-abi.md",
     "docs/design/spec-audit.md",
+    "docs/design/source-maps.md",
     "docs/design/trusted-worker.md"
   ],
   "typescript": {
@@ -73,6 +74,7 @@
     "check:example": "npm run build && tsc -p examples/validator/tsconfig.json --runExternalCode --noEmit"
   },
   "dependencies": {
+    "@jridgewell/sourcemap-codec": "1.6.0",
     "typescript": "7.1.2",
     "vscode-jsonrpc": "8.2.1"
   },

@@ -2,7 +2,7 @@
 
 **Stage D proposal, not an implementation or release claim.** A file should mean the same thing in Helix, in a clean checkout, and when compiled from outside the package. Let TypeScript own that meaning. mprog adds expansion, verifies any bindings it moves, and publishes only the result it checked. No project crawler, package resolver, language server or persistent semantic cache.
 
-This refines [the architecture](architecture.md) against [G09–G11](quality-gates.md). The [language contract](../SPEC.md) still owns demand, the public result ABI, hygiene and lifetimes. D does not make macros safer to execute; macro implementations are trusted build inputs.
+See [native source maps through expansion](source-maps.md) for the detailed publication contract. This refines [the architecture](architecture.md) against [G09–G11](quality-gates.md). The [language contract](../SPEC.md) still owns demand, the public result ABI, hygiene and lifetimes. D does not make macros safer to execute; macro implementations are trusted build inputs.
 
 ## Pick a project, not a pile of files
 
