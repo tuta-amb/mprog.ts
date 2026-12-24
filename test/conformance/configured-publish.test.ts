@@ -319,19 +319,13 @@ test("native control: inline sources and a copied token use original UTF-16 posi
   ok(f.native());
   originalInline(f, source);
 });
-test("configured publication: inline maps describe authored text/positions, or the unsupported transform preserves the previous tree", (t) => {
+test("configured publication: inline maps describe authored text and original UTF-16 positions", (t) => {
   const { f, source, select } = inlineCase(t);
   select(false);
   ok(f.mprog("build", "-p", f.cfg));
   assert.equal(ok(exported(f, "out/main.js", "n")).trim(), "1");
-  const good = tree(f.path("out"));
   select(true);
-  const mapped = f.mprog("build", "-p", f.cfg);
-  if (mapped.status !== 0) {
-    rejected(mapped, /inlineSourceMap|inlineSourc|source.?map/iu);
-    assert.deepEqual(tree(f.path("out")), good);
-    return;
-  }
+  ok(f.mprog("build", "-p", f.cfg));
   originalInline(f, source);
   assert.equal(ok(exported(f, "out/main.js", "n")).trim(), "1");
 });

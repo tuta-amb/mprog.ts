@@ -1672,6 +1672,25 @@ test("exact sequenced, invoked and imported object results keep native public al
   assert.equal(app.stdout.trim(), "2 2 1 2 2");
 });
 
+function onlyCallTo(source: ast.SourceFile, name: string): ast.CallExpression {
+  const calls: ast.CallExpression[] = [];
+  function visit(n: ast.Node) {
+    if (ast.isCallExpression(n)) {
+      let fn = n.expression;
+      while (ast.isParenthesizedExpression(fn)) {
+        fn = fn.expression;
+      }
+      if (ast.isIdentifier(fn) && fn.text === name) {
+        calls.push(n);
+      }
+    }
+    n.forEachChild(visit);
+  }
+  visit(source);
+  assert.equal(calls.length, 1);
+  return calls[0];
+}
+
 test("inferred object declarations keep native contextual callbacks and generic results", (t) => {
   const body = `
     export interface Result {get(value:Date):number;}
@@ -1692,28 +1711,14 @@ test("inferred object declarations keep native contextual callbacks and generic 
     const source = requireSourceFile(program, absolute("main.ts"));
     const named = source.statements.find(ast.isInterfaceDeclaration);
     assert.ok(named);
-    const calls: ast.CallExpression[] = [];
-    function visit(n: ast.Node) {
-      if (ast.isCallExpression(n)) {
-        let fn = n.expression;
-        while (ast.isParenthesizedExpression(fn)) {
-          fn = fn.expression;
-        }
-        if (ast.isIdentifier(fn) && fn.text === "factory") {
-          calls.push(n);
-        }
-      }
-      n.forEachChild(visit);
-    }
-    visit(source);
-    assert.equal(calls.length, 1);
-    const callback = calls[0].arguments[0];
+    const factoryCall = onlyCallTo(source, "factory");
+    const callback = factoryCall.arguments[0];
     assert.ok(ast.isArrowFunction(callback));
     assert.equal(
       checker.getTypeAtLocation(callback.parameters[0].name).id,
       checker.getNumberType().id,
     );
-    const sig = checker.getResolvedSignature(calls[0]);
+    const sig = checker.getResolvedSignature(factoryCall);
     assert.equal(checker.isUnknownSignature(sig), false);
     assert.equal(
       checker.getReturnTypeOfSignature(sig).id,
@@ -1736,4 +1741,154 @@ test("inferred object declarations keep native contextual callbacks and generic 
   const app = run.app();
   assert.equal(app.status, 0, app.stderr);
   assert.equal(app.stdout.trim(), "42");
+});
+
+// TypeScript uses the concrete return context to infer a return-only type
+// parameter; a second generic identity call must not replace that context.
+test("a result-only generic factory receives its genuine instantiated Set context", (t) => {
+  const app = `const factory=<U>()=>new Set<U>();export const api=from<string>(factory);
+    api.add("ok");console.log(api.size);`;
+  const native = declarations({
+    "main.ts": "function from<T>(make:<U>()=>Set<U>):Set<T>{return make();}" + app,
+  });
+  const checkClient = (api: Files) => {
+    assert.deepEqual(consume(api, 'import {api} from "./main.js";api.add("ok");'), []);
+    assert.deepEqual(
+      consume(api, 'import {api} from "./main.js";api.add(42);').map((d) => d.code),
+      [2345],
+    );
+  };
+  checkClient(native);
+  const run = buildFixture(t, {
+    "main.ts": marked("from") + app,
+    "ops.tmacro":
+      meta +
+      "export function from<T>(make:Quote<<U>()=>Set<U>>):Quote<Set<T>>{return quote{~{make}()};}",
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "main.ts": expanded.stdout }, ({ program, checker }) => {
+    const source = requireSourceFile(program, absolute("main.ts"));
+    const signature = checker.getResolvedSignature(onlyCallTo(source, "factory"));
+    assert.equal(checker.isUnknownSignature(signature), false);
+    assert.equal(
+      checker.getTypeArgumentsForResolvedSignature(signature)[0]?.id,
+      checker.getStringType().id,
+      "the actual factory call, not an assertion around it, must infer string",
+    );
+  });
+  assert.equal(
+    publishedVariableType(after, "main.d.ts", "api"),
+    publishedVariableType(native, "main.d.ts", "api"),
+  );
+  checkClient(after);
+  const result = run.app();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "1");
+});
+
+test("a permissive native Set assertion is not a directional result proof", (t) => {
+  const data = "const factory=():Set<string|number>=>new Set([42]);";
+  const rejected = withNative(
+    { "main.ts": data + "const api:Set<string>=factory();" },
+    "main.ts",
+    ({ program }) => diagnostics(program),
+  );
+  assert.deepEqual(
+    rejected.map((d) => d.code),
+    [2322],
+  );
+  declarations({ "main.ts": data + "export const api=factory() as Set<string>;" });
+  const bad = buildFixture(t, {
+    "main.ts": marked("from") + data + "export const api=from<string>(factory);",
+    "ops.tmacro":
+      meta +
+      "export function from<T>(make:Quote<()=>Set<string|number>>):Quote<Set<T>>{return quote{~{make}()} as unknown as Quote<Set<T>>;}",
+  }).build();
+  assert.equal(bad.status, 1, bad.stdout);
+  assert.match(bad.stderr, /assignable|declared result|result.*contract/iu);
+});
+
+test("a return-only never result keeps the bottom type without pretending a value is never", (t) => {
+  const app = `const factory=<U>():U=>{throw new Error("stopped");};
+    export const stop=()=>from<never>(factory);
+    try{stop();}catch(e){if(e instanceof Error)console.log(e.message);}`;
+  const baseline = declarations({
+    "main.ts": `function from<T>(make:<U>()=>U):T{return make();}${app}`,
+  });
+  const run = buildFixture(t, {
+    "main.ts": marked("from") + app,
+    "ops.tmacro": `${meta}export function from<T>(make:Quote<<U>()=>U>):Quote<T>{return quote{~{make}()};}`,
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "main.ts": expanded.stdout }, ({ program, checker }) => {
+    const call = onlyCallTo(requireSourceFile(program, absolute("main.ts")), "factory");
+    const signature = checker.getResolvedSignature(call);
+    assert.equal(checker.isUnknownSignature(signature), false);
+    assert.equal(
+      checker.getTypeArgumentsForResolvedSignature(signature)[0]?.id,
+      checker.getNeverType().id,
+    );
+  });
+  const client = 'import {stop} from "./main.js"; const unreachable:never=stop();';
+  for (const api of [baseline, after]) {
+    assert.deepEqual(consume(api, client), []);
+  }
+  const ran = run.app();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), "stopped");
+
+  const bad = buildFixture(t, {
+    "main.ts": marked("wrong") + "const value=()=>42;export const stop=()=>wrong(value);",
+    "ops.tmacro": `${meta}export function wrong(make:Quote<()=>number>):Quote<never>{return quote{~{make}()} as unknown as Quote<never>;}`,
+  }).build();
+  assert.equal(bad.status, 1, bad.stdout);
+  assert.match(bad.stderr, /main\.ts\(\d+,\d+\): error TS(?:2345|2769):/u);
+  assert.match(bad.stderr, /type 'number' is not assignable to parameter of type 'never'/iu);
+});
+
+test("an unwrapped standalone call must not lose a context-only never instantiation", (t) => {
+  const run = buildFixture(t, {
+    "main.ts":
+      marked("from") +
+      `function factory<U>():U{throw new Error("stopped");}
+      try{from<never>(factory);}catch(e){if(e instanceof Error)console.log(e.message);}`,
+    "ops.tmacro": `${meta}export function from<T>(make:Quote<<U>()=>U>):Quote<T>{return quote{~{make}()};}`,
+  });
+  const expanded = run.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  declarations({ "main.ts": expanded.stdout }, ({ program, checker }) => {
+    const call = onlyCallTo(requireSourceFile(program, absolute("main.ts")), "factory");
+    assert.equal(
+      checker.getReturnTypeOfSignature(checker.getResolvedSignature(call)).id,
+      checker.getNeverType().id,
+      "even a discarded call must keep its genuine result in the emitted program",
+    );
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "stopped");
+});
+
+test("a never IIFE that cannot start a statement keeps its native expression grouping", (t) => {
+  const expression = 'function stop():never{throw new Error("stopped")}()';
+  // It is valid native expression syntax, not a standalone function declaration.
+  declarations({ "main.ts": `export function run(){return (${expression});}` });
+  const run = buildFixture(t, {
+    "main.ts":
+      marked("halt") + "try{halt();}catch(e){if(e instanceof Error)console.log(e.message)}",
+    "ops.tmacro": `${meta}export function halt():Quote<never>{return quote{${expression}};}`,
+  });
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "stopped");
 });

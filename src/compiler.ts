@@ -30,9 +30,11 @@ import { checkDependencies } from "./compiler-evidence.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import { NativeObservations } from "./compiler-observations.ts";
 import {
+  callAt,
   checkedResultOperand,
   inferredObjectSurface,
   resultWitnessPrefix,
+  returnsNever,
   unsuppressedText,
   verifyBoundaries,
 } from "./compiler-proof.ts";
@@ -61,6 +63,8 @@ import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
+import type { MapProvenance } from "./source-map-provenance.ts";
+import { needsStatementSeparator } from "./statement-list.ts";
 import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
 import type { TypeOccurrence } from "./type-recipe.ts";
 
@@ -314,7 +318,11 @@ function inspect(
 interface ConfiguredExpansion extends Pick<CompilerOptions, "maxRounds" | "reportPhase"> {
   readonly session: ConfiguredSession;
   readonly graph: ReturnType<typeof discoverApplication>;
-  readonly finish?: (project: Project, imports: readonly RuntimeEdge[]) => void;
+  readonly finish?: (
+    project: Project,
+    imports: readonly RuntimeEdge[],
+    provenance: () => MapProvenance,
+  ) => void;
   readonly prepareModule: NonNullable<CompilerOptions["prepareModule"]>;
 }
 export async function compileProject(
@@ -435,6 +443,9 @@ export async function compileProject(
   // Distinct from the result's lifetime: certify an insertion before a nested
   // residual can shift its ranges. Any later transport is a ledger capture.
   let objectSurface: { file: string; start: number; end: number } | undefined;
+  let unwrappedNever:
+    | Pick<PendingResult, "file" | "start" | "end" | "prefix" | "suffix">
+    | undefined;
   let residualBatch: ReturnType<typeof linkResiduals>;
   const runtimeImports = native && new ConfiguredImports();
   let typeBatch:
@@ -495,6 +506,21 @@ export async function compileProject(
     });
     for (const { file, parsed } of live) {
       nativePaths.set(file, parsed.fileName);
+    }
+    if (unwrappedNever) {
+      const { file, start, end, prefix, suffix } = unwrappedNever;
+      unwrappedNever = undefined;
+      const call = callAt(requireSourceFile(program, abs(file)), { start, end });
+      if (!call || !returnsNever(checker, call)) {
+        // Some expressions cannot start a statement; others lose contextual
+        // inference. Restore the checked grouping before reporting trial
+        // diagnostics. The next ordinary snapshot still checks everything.
+        apply(file, [
+          { start, end: start, text: prefix },
+          { start: end, end, text: suffix },
+        ]);
+        continue;
+      }
     }
     diagnostics([
       ...program.getGlobalDiagnostics(),
@@ -725,21 +751,24 @@ export async function compileProject(
           },
           { start: proof.operand.end, end, text: literal ? ")" : ") as never)" },
         ];
-      } else if (proof.directNever) {
-        if (ast.isCallExpression(operand)) {
-          const signature = checker.getResolvedSignature(operand);
-          if (
-            !checker.isUnknownSignature(signature) &&
-            checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
-          ) {
-            // Even parentheses around the *whole* call disable native never
-            // narrowing. Keep the original callee, arguments and their effects.
-            seal = [
-              { start, end: operand.getStart(), text: "" },
-              { start: operand.end, end, text: "" },
-            ];
-          }
-        }
+      } else if (
+        proof.directNever &&
+        ast.isCallExpression(operand) &&
+        returnsNever(checker, operand)
+      ) {
+        // Even parentheses around the whole call disable native never flow.
+        // Check the unwrapped call again in its actual statement position.
+        seal = [
+          { start, end: operand.getStart(), text: "" },
+          { start: operand.end, end, text: "" },
+        ];
+        unwrappedNever = {
+          file: proof.file,
+          start,
+          end: start + operand.end - operand.getStart(),
+          prefix: proof.prefix,
+          suffix: proof.suffix + ")",
+        };
       }
       if (surface) {
         // The next normal project snapshot authenticates these driver-owned
@@ -963,7 +992,8 @@ export async function compileProject(
         // is typed never, so it cannot widen that call or suggest a different
         // overload. Both arms are live to TS: a literal false would discard
         // incoming narrowing in the generated operand. Nothing here executes.
-        const prefix = "((function(): boolean { return true; })() ? ";
+        const separator = needsStatementSeparator(node) ? ";" : "";
+        const prefix = `${separator}((function(): boolean { return true; })() ? `;
         const original = { start: start + prefix.length, end: node.end + prefix.length };
         const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
@@ -971,7 +1001,9 @@ export async function compileProject(
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
         const nextProof: PendingResult = {
           file: p.file,
-          start,
+          // The separator belongs to the statement list, outside the proof that
+          // will be replaced by a seal (or erased for a direct never call).
+          start: start + separator.length,
           end: operandEnd + after.length,
           boundary: {
             original,
@@ -1090,19 +1122,26 @@ export async function compileProject(
     });
     const expanded: Record<string, string> = Object.create(null);
     const js: Record<string, string> = Object.create(null);
-    for (const p of plans) {
-      expanded[p.file] = p.source;
-      // Only the native whole-project publisher may plan configured artifacts.
-      if (native) {
-        continue;
+    if (native) {
+      // An erased type argument can drop an original application from the final
+      // native graph. Carry its last source for the planner's complete input
+      // certificate, not as an extra root or a request to emit that file.
+      for (const [file, text] of sources) {
+        if (native.graph.applications.has(file)) {
+          expanded[file] = text;
+        }
       }
-      const emit = program.getJavaScriptEmit([abs(p.file)]);
-      diagnostics(emit.diagnostics);
-      for (const [path, file] of emit.outputFiles) {
-        js[key(relativeKey(path))] = file.text;
+      native.finish?.(project, runtimeImports?.edges ?? [], () => ledger.provenance(expanded));
+    } else {
+      for (const p of plans) {
+        expanded[p.file] = p.source;
+        const emit = program.getJavaScriptEmit([abs(p.file)]);
+        diagnostics(emit.diagnostics);
+        for (const [path, file] of emit.outputFiles) {
+          js[key(relativeKey(path))] = file.text;
+        }
       }
     }
-    native?.finish?.(project, runtimeImports?.edges ?? []);
     return { expanded, js, rounds };
   }
 }

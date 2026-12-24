@@ -90,9 +90,11 @@ export function verifyBoundaries(
 
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
- * where a type query (notably typeof this) could denote a different receiver. */
+ * where a type query (notably typeof this) could denote a different receiver.
+ * The concrete overload preserves the result's context; the constrained
+ * overload admits a richer operand without concealing its actual type. */
 export const resultWitnessPrefix = (contract: string): string =>
-  `(function<R>() { return function<A extends R>(v:A): R { return v; }; })<(${contract})>()((`;
+  `(function<R>() { function check(v:R):R; function check<A extends R>(v:A):R; function check(v:R):R{return v;} return check; })<(${contract})>()((`;
 
 interface Range {
   readonly start: number;
@@ -114,6 +116,14 @@ export function callAt(
     }
     node = node.parent;
   }
+}
+
+export function returnsNever(checker: Checker, call: ast.CallExpression) {
+  const signature = checker.getResolvedSignature(call);
+  return (
+    !checker.isUnknownSignature(signature) &&
+    checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
+  );
 }
 
 /** Only driver-owned ranges authorize proof erasure. Both the authentic
@@ -150,19 +160,20 @@ export function checkedResultOperand(
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);
   const seal = checker.getTypeFromTypeNode(node.parent.type);
   const signature = checker.getResolvedSignature(node);
-  const [inferred] = checker.getTypeArgumentsForResolvedSignature(signature);
+  if (checker.isUnknownSignature(signature)) {
+    return;
+  }
+  const parameter = checker.getParameterType(signature, 0);
   const operand = checker.getTypeAtLocation(node.arguments[0]);
   const result = checker.getReturnTypeOfSignature(signature);
   if (
-    inferred &&
-    !checker.isUnknownSignature(signature) &&
     !operand.isErrorType() &&
-    !inferred.isErrorType() &&
+    !parameter.isErrorType() &&
     rebound.id === result.id &&
     retainsTypeIdentity(checker, authentic, rebound, original) &&
     retainsTypeIdentity(checker, authentic, seal, original) &&
-    checker.isTypeAssignableTo(operand, inferred) &&
-    checker.isTypeAssignableTo(inferred, authentic)
+    checker.isTypeAssignableTo(operand, parameter) &&
+    checker.isTypeAssignableTo(parameter, authentic)
   ) {
     const regular = authentic.isLiteralType() && authentic.getRegularType();
     if (regular && regular.id !== authentic.id) {
@@ -182,7 +193,7 @@ export function checkedResultOperand(
       inferredObject:
         authentic.isObjectType() &&
         authentic.id === operand.id &&
-        authentic.id === inferred.id &&
+        authentic.id === parameter.id &&
         authentic.id === rebound.id &&
         authentic.id === seal.id,
     };

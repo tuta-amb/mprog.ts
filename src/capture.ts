@@ -1,10 +1,11 @@
-/** A build-local provenance map. A copied byte keeps its diagnostic origin but
+/** A build-local provenance map. Copied syntax keeps its diagnostic origin but
  * is a new occurrence: binders in two copies must never acquire one identity.
  * No native AST/checker object survives the snapshot that produced evidence. */
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import { type Atom, inspectCapture } from "./capture-evidence.ts";
 import type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
+import { appendOriginRun, type MapProvenance, type OriginRun } from "./source-map-provenance.ts";
 
 export type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
 export interface CaptureEdit {
@@ -22,7 +23,7 @@ interface Span {
   readonly byte: number;
   readonly file: string;
   readonly original: number;
-  /** Generated text points at a call; copied source keeps exact UTF-16 offsets. */
+  /** Generated text has only a diagnostic edit anchor; copied source has exact UTF-16 offsets. */
   readonly exact: boolean;
   readonly generation: number;
   readonly receiverOrigin?: string;
@@ -151,6 +152,33 @@ export class CaptureLedger {
       .originalText.slice(0, source.offset)
       .split(/\r\n|[\n\r\u2028\u2029]/u);
     return { ...source, line: lines.length, column: lines[lines.length - 1].length + 1 };
+  }
+
+  /** Project only the final checked applications. Even identical replacement text
+   * can be synthetic or belong to a different authored location. */
+  provenance(expanded: Readonly<Record<string, string>>): MapProvenance {
+    const result: MapProvenance[number][] = [];
+    for (const [file, text] of Object.entries(expanded)) {
+      const { originalText, spans } = this.#file(file);
+      const runs: OriginRun[] = [];
+      let covered = 0;
+      let identity = originalText === text;
+      for (const span of spans) {
+        if (!span.length) {
+          continue; // The initial ledger of an empty source has one zero-length span.
+        }
+        identity &&= span.exact && span.file === file && span.original === covered;
+        appendOriginRun(runs, span.exact ? [span.length, span.file, span.original] : [span.length]);
+        covered += span.length;
+      }
+      if (covered !== text.length) {
+        throw new Error(`${file}: capture coverage differs from the final checked source length.`);
+      }
+      if (!identity) {
+        result.push([file, runs]);
+      }
+    }
+    return result;
   }
 
   /** Stable across native revisions, including clones of the same source. */

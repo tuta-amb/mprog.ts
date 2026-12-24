@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import {
   cp,
   lstat,
@@ -12,10 +12,11 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { checkInstalledWorker } from "./support/worker-package.mjs";
 
@@ -196,6 +197,166 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
       await writeFile(check, 'import {answer} from "./out/main.mjs"; const ok:number=answer;');
       const native = join(consumer, "node_modules/typescript/bin/tsc");
       node([native, "--ignoreConfig", "--module", "nodenext", "--strict", "--noEmit", check], work);
+    },
+  );
+
+  await t.test(
+    "installed native maps retain real cross-file syntax and downstream types",
+    async () => {
+      const project = join(consumer, "packed maps 🦊");
+      const donor = [
+        'import {store} from "../ops.tmacro" with {type:"macro"};',
+        '/*🦊*/ export const saved = store((fail:boolean) => { if(fail) throw new Error("packed copied fault"); return 42; });',
+        "",
+      ].join("\r\n");
+      const receiver = [
+        'import {replay} from "../ops.tmacro" with {type:"macro"};',
+        "/*🦊*/ export const run = replay();",
+        "",
+      ].join("\r\n");
+      await mkdir(join(project, "src/a"), { recursive: true });
+      await mkdir(join(project, "src/b"), { recursive: true });
+      await writeFile(join(project, "src/a/seed.mts"), donor);
+      await writeFile(join(project, "src/b/main.mts"), receiver);
+      await writeFile(
+        join(project, "src/ops.tmacro"),
+        `import type {Quote} from "mprog.ts/meta";
+let held:Quote<(fail:boolean)=>number>|undefined;
+export function store(fn:Quote<(fail:boolean)=>number>):Quote<number>{held=fn;return quote{0};}
+export function replay():Quote<(fail:boolean)=>number>{if(!held)throw Error("no saved function");return held;}`,
+      );
+      const cfg = join(project, "tsconfig.json");
+      const native = join(consumer, "node_modules/typescript/bin/tsc");
+      const product = join(project, "out/b/main.mjs");
+      const decl = join(project, "out/types/b/main.d.mts");
+      const nativePoint = (text, token) => {
+        const offset = text.indexOf(token);
+        assert.notEqual(offset, -1, token);
+        const lines = text.slice(0, offset).split("\n");
+        return { line: lines.length - 1, col: lines.at(-1).length };
+      };
+      const at = (text, map, token, original, productPath, sourcePath) => {
+        const from = nativePoint(text, token);
+        const to = nativePoint(original, token);
+        const result = new SourceMap(map).findEntry(from.line, from.col);
+        assert.deepEqual(
+          [
+            result.generatedLine,
+            result.generatedColumn,
+            result.originalLine,
+            result.originalColumn,
+          ],
+          [from.line, from.col, to.line, to.col],
+        );
+        assert.equal(
+          new URL(result.originalSource, pathToFileURL(productPath)).href,
+          pathToFileURL(join(project, sourcePath)).href,
+        );
+      };
+      const downstream = join(consumer, "packed downstream.mts");
+      // DeclarationDir is deliberately separate. The downstream module imports
+      // the actual declaration, not the original application or macro type.
+      await writeFile(
+        downstream,
+        'import {run} from "./packed maps 🦊/out/types/b/main.mjs"; const result: number=run(false);\n// @ts-expect-error The packed declaration must not accept strings.\nrun("bad");',
+      );
+      for (const inline of [false, true]) {
+        await writeFile(
+          cfg,
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              module: "nodenext",
+              target: "es2022",
+              types: [],
+              rootDir: "src",
+              outDir: "out",
+              declarationDir: "out/types",
+              declaration: true,
+              declarationMap: true,
+              inlineSources: true,
+              ...(inline ? { inlineSourceMap: true } : { sourceMap: true }),
+            },
+            files: ["src/a/seed.mts", "src/b/main.mts"],
+            contentMappers: [{ package: "mprog.ts", extensions: [".tmacro"] }],
+          }),
+        );
+        node([native, "-p", cfg, "--runExternalCode", "--noEmit"], work);
+        node([bin, "build", "-p", cfg], work);
+        const emitted = await readFile(product, "utf8");
+        assert.doesNotMatch(emitted, /from ["'][^"']*(?:tmacro|mprog\.ts)[^"']*["']/u);
+        const trailer = emitted
+          .trimEnd()
+          .split("\n")
+          .at(-1)
+          .match(/^\/\/# sourceMappingURL=(.+)$/u)?.[1];
+        assert.ok(trailer);
+        assert.equal(trailer.startsWith("data:application/json;base64,"), inline);
+        assert.equal(existsSync(`${product}.map`), !inline);
+        const map = inline
+          ? JSON.parse(
+              Buffer.from(trailer.slice("data:application/json;base64,".length), "base64").toString(
+                "utf8",
+              ),
+            )
+          : JSON.parse(await readFile(`${product}.map`, "utf8"));
+        assert.equal(map.sources.length, 2);
+        at(emitted, map, "new Error", donor, product, "src/a/seed.mts");
+        assert.ok(map.sourcesContent.includes(donor));
+        assert.ok(map.sourcesContent.includes(receiver));
+        const declarations = await readFile(decl, "utf8");
+        const types = JSON.parse(await readFile(`${decl}.map`, "utf8"));
+        at(declarations, types, "run", receiver, decl, "src/b/main.mts");
+        assert.equal("sourcesContent" in types, false);
+
+        const [answer, frame] = JSON.parse(
+          node(
+            [
+              "--enable-source-maps",
+              "--input-type=module",
+              "-e",
+              `import {run} from ${JSON.stringify(pathToFileURL(product).href)};
+const answer=run(false);
+try{run(true)}catch(e){if(e.message!=="packed copied fault")throw e;console.log(JSON.stringify([answer,e.stack.split("\\n")[1].trim()]));}`,
+            ],
+            work,
+          ),
+        );
+        assert.equal(answer, 42);
+        const point = nativePoint(donor, "new Error");
+        const suffix = `:${point.line + 1}:${point.col + 1}`;
+        const path = join(project, "src/a/seed.mts");
+        const real = realpathSync.native(path);
+        assert.ok(
+          [path, real, pathToFileURL(path).href, pathToFileURL(real).href].some(
+            (file) => frame.endsWith(`${file}${suffix}`) || frame.endsWith(`${file}${suffix})`),
+          ),
+          frame,
+        );
+        node(
+          [native, "--ignoreConfig", "--module", "nodenext", "--strict", "--noEmit", downstream],
+          work,
+        );
+
+        // Only owned application products and the private publication stamp.
+        // Neither host implementation nor generated checker views enter output.
+        assert.deepEqual(
+          (await readdir(join(project, "out"), { recursive: true }))
+            .map((name) => name.replaceAll("\\", "/"))
+            .filter((name) => !["a", "b", "types", "types/a", "types/b"].includes(name))
+            .sort(),
+          [
+            ".mprog-owner",
+            "a/seed.mjs",
+            "b/main.mjs",
+            "types/a/seed.d.mts",
+            "types/a/seed.d.mts.map",
+            "types/b/main.d.mts",
+            "types/b/main.d.mts.map",
+            ...(inline ? [] : ["a/seed.mjs.map", "b/main.mjs.map"]),
+          ].sort(),
+        );
+      }
     },
   );
 

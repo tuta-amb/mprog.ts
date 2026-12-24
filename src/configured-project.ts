@@ -27,6 +27,10 @@ import {
 import { type RuntimeEdge, type RuntimeProof, verifyRuntimeProof } from "./configured-runtime.ts";
 import { checkProjectOutputRoot, readProjectOwnership } from "./project-ownership.ts";
 
+import { guardHostedMapRoute } from "./source-map-address.ts";
+import { composeSourceMaps } from "./source-map-composition.ts";
+import { emitsSourceMaps, type MapProvenance } from "./source-map-provenance.ts";
+
 interface Request {
   readonly config: string;
   readonly entry?: string;
@@ -347,6 +351,7 @@ export function checkedWorkerGraph(session: ConfiguredSession, expectedRevision:
 export interface ConfiguredCandidate {
   readonly revision: string;
   readonly expanded: readonly (readonly [file: string, text: string])[];
+  readonly provenance?: MapProvenance;
   readonly runtimeProofs?: readonly RuntimeProof[];
   readonly hostExecutable?: HostExecutableEvidence;
 }
@@ -381,7 +386,7 @@ export function planConfigured(
   checkStructure(p);
   const roots = p.program.getRootFileNames();
   const ordinary = session.ordinaryRoots;
-  const files = new Map<string, string>();
+  let files = new Map<string, string>();
   let expanded: string | undefined;
   function planFrom(application: Project, conditionalSite?: string) {
     if (!conditionalSite) {
@@ -407,6 +412,9 @@ export function planConfigured(
     if (!conditionalSite && !publishing) {
       return;
     }
+    if (candidate) {
+      guardHostedMapRoute(application);
+    }
     const emitted = application.program.emitToString();
     diagnostics(emitted.diagnostics, application.program);
     if (emitted.emitSkipped) {
@@ -428,7 +436,16 @@ export function planConfigured(
         conditionalSite ?? r.config,
       );
     }
-    if (publishing) {
+    if (publishing && candidate && graph && emitsSourceMaps(cfg.options)) {
+      files = composeSourceMaps(
+        p,
+        application,
+        graph.applications,
+        new Map(candidate.expanded),
+        candidate.provenance,
+        emitted.outputFiles,
+      );
+    } else if (publishing) {
       for (const [name, product] of emitted.outputFiles) {
         files.set(name, product.text);
       }
@@ -462,17 +479,6 @@ export function planConfigured(
     if (r.entry !== undefined && ![...graph.applications].some((n) => sameFile(n, r.entry ?? ""))) {
       throw new Error(
         `The selected project ${r.config} does not own ${r.entry} as an application source.`,
-      );
-    }
-    if (
-      active &&
-      r.build &&
-      !noEmit &&
-      (cfg.options.declarationMap ||
-        (!declarationOnly && (cfg.options.sourceMap || cfg.options.inlineSourceMap)))
-    ) {
-      throw new Error(
-        `${r.config}: source maps for transformed macro sources are not supported yet; no files were published.`,
       );
     }
     if (!candidate) {

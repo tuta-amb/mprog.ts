@@ -4,6 +4,7 @@
 import * as ast from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import type { CheckedCallee, Projection } from "./projection.ts";
+import { needsStatementSeparator } from "./statement-list.ts";
 
 export const HOST_VIEW = "$mprog$host";
 export const CALLER_VIEW = "$mprog$caller";
@@ -136,6 +137,7 @@ export function editorSites(
           view: `${n.getText()}.${member}`,
           hoverMember: member,
           kind: shorthand ? "shorthand" : "expression",
+          leadingTerminator: needsStatementSeparator(n),
         });
       }
       return;

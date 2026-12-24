@@ -1,6 +1,7 @@
 /** Trusted, synchronous ordinary ESM in one fresh configured build worker.
  * TypeScript supplies checked local edges and actual JS emit. Node resolves
  * executable package edges and links/evaluates every ordinary module itself. */
+
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import {
@@ -19,6 +20,7 @@ import { namedValues } from "./configured-ambient-profile.ts";
 import { verifyImportConditions } from "./configured-conditions.ts";
 import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
 import { type ConfiguredSession, isMarked, sameFile } from "./configured-native.ts";
+import { hostedMapDelimiter } from "./source-map-address.ts";
 
 export interface HostObservation {
   readonly path: string;
@@ -442,7 +444,14 @@ export class ConfiguredHostLoader implements Disposable {
         "ordinary executable helpers cannot have marked macro calls in this profile",
       );
     }
-    const emit = program.getJavaScriptEmit([source.fileName]);
+    // This is private build-time JS, never an application product. A hosted
+    // public map route need not make an otherwise valid helper unexecutable.
+    const selected = [source.fileName];
+    using localMap = hostedMapDelimiter(this.#project, selected)
+      ? this.#session.open([], "authoring", true)
+      : undefined;
+    const emitter = localMap ? this.#session.select(localMap).program : program;
+    const emit = emitter.getJavaScriptEmit(selected);
     const js = [...emit.outputFiles].filter(
       ([path, f]) =>
         /\.m?js$/u.test(path) && f.sourceFileName && sameFile(f.sourceFileName, source.fileName),

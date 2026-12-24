@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import type { HostExecutableEvidence, HostResolution } from "./configured-host-loader.ts";
 import type { RuntimeProof } from "./configured-runtime.ts";
 import type { DefinitionDiagnostic } from "./definition-diagnostic.ts";
+import type { MapProvenance } from "./source-map-provenance.ts";
 
 export interface BuildSite {
   readonly file: string;
@@ -13,6 +14,13 @@ export interface BuildSite {
   readonly macro: string;
 }
 type Files = [string, string][];
+const candidateFields = [
+  "revision",
+  "expanded",
+  "provenance",
+  "runtimeProofs",
+  "hostExecutable",
+] as const;
 export interface Run {
   v: 1;
   kind: "run";
@@ -44,6 +52,7 @@ export interface ConfiguredPlanRun {
   candidate?: {
     readonly revision: string;
     readonly expanded: readonly (readonly [string, string])[];
+    readonly provenance?: MapProvenance;
     readonly runtimeProofs?: readonly RuntimeProof[];
     readonly hostExecutable?: HostExecutableEvidence;
   };
@@ -80,6 +89,7 @@ export type Reply =
       revision: string;
       expanded: Files;
       rounds: number;
+      provenance?: MapProvenance;
       runtimeProofs?: readonly RuntimeProof[];
       hostExecutable?: HostExecutableEvidence;
     }
@@ -105,7 +115,7 @@ function files(v: unknown): v is Files {
     return false;
   }
   const names = new Set<string>();
-  return v.every((pair: unknown) => {
+  for (const pair of v) {
     if (
       !Array.isArray(pair) ||
       pair.length !== 2 ||
@@ -116,8 +126,8 @@ function files(v: unknown): v is Files {
       return false;
     }
     names.add(pair[0]);
-    return true;
-  });
+  }
+  return true;
 }
 export function isRun(v: unknown): v is Run {
   return (
@@ -153,7 +163,7 @@ function isConfiguredPlanRun(v: unknown): v is ConfiguredPlanRun {
     (v.candidate === undefined ||
       (record(v.candidate) &&
         configuredCandidate(v.candidate) &&
-        only(v.candidate, ["revision", "expanded", "runtimeProofs", "hostExecutable"]))) &&
+        only(v.candidate, candidateFields))) &&
     only(v, ["v", "kind", "config", "removedPaths", "build", "entry", "candidate"])
   );
 }
@@ -303,11 +313,55 @@ function hostExecutable(v: unknown): v is HostExecutableEvidence {
   );
 }
 
+/** Only shape and expanded coverage are knowable at IPC. The fresh native planner
+ * must separately authenticate original file membership, bounds, and copied slices. */
+function mapProvenance(v: unknown, expanded: Files): v is MapProvenance {
+  if (!Array.isArray(v)) {
+    return false;
+  }
+  const lengths = new Map(expanded.map(([file, text]) => [file, text.length]));
+  for (const row of v) {
+    if (
+      !Array.isArray(row) ||
+      row.length !== 2 ||
+      !absolutePath(row[0]) ||
+      !Array.isArray(row[1])
+    ) {
+      return false;
+    }
+    const size = lengths.get(row[0]);
+    if (size === undefined) {
+      return false;
+    }
+    lengths.delete(row[0]);
+    let used = 0;
+    for (const run of row[1]) {
+      if (
+        !Array.isArray(run) ||
+        (run.length !== 1 && run.length !== 3) ||
+        !uint(run[0]) ||
+        run[0] === 0 ||
+        run[0] > size - used ||
+        (run.length === 3 &&
+          (!absolutePath(run[1]) || !uint(run[2]) || !Number.isSafeInteger(run[2] + run[0])))
+      ) {
+        return false;
+      }
+      used += run[0];
+    }
+    if (used !== size) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function configuredCandidate(v: Record<string, unknown>) {
   return (
     revision(v.revision) &&
     files(v.expanded) &&
     v.expanded.every(([name]) => absolutePath(name)) &&
+    (v.provenance === undefined || mapProvenance(v.provenance, v.expanded)) &&
     (v.runtimeProofs === undefined ||
       (Array.isArray(v.runtimeProofs) && v.runtimeProofs.every(runtimeProof))) &&
     (v.hostExecutable === undefined || hostExecutable(v.hostExecutable))
@@ -373,7 +427,7 @@ export function isReply(v: unknown): v is Reply {
       return (
         configuredCandidate(v) &&
         uint(v.rounds) &&
-        only(v, ["v", "kind", "revision", "expanded", "rounds", "runtimeProofs", "hostExecutable"])
+        only(v, ["v", "kind", "rounds", ...candidateFields])
       );
     case "configured-plan":
       return plan(v.plan) && only(v, ["v", "kind", "plan"]);
