@@ -9,7 +9,9 @@ import {
   config,
   type DiskProject,
   diskProject,
+  inspect,
   installTarball,
+  ok,
   put,
 } from "../support/configured-project.ts";
 
@@ -341,5 +343,105 @@ test("ordinary executable evidence includes missing nearer manifests", (t) => {
   assert.match(
     result.error ?? "",
     /package\.json: an ordinary executable build dependency changed/u,
+  );
+});
+
+test("a single Node module must not stand in for two different native TypeScript sources", (t) => {
+  const f = diskProject(t);
+  f.write(
+    "src/real/counter.ts",
+    "export enum Step{One=1}let n=0;export function take(){return n+=Step.One}" + record("counter"),
+  );
+  f.write("src/first.ts", record("first") + "export {};");
+  symlinkSync(f.path("src/real"), f.path("src/alias"), "junction");
+  const main = project(
+    f,
+    'import "./first.js";import {take as real} from "./real/counter.js";import {take as alias} from "./alias/counter.js";' +
+      record("outer") +
+      'export function outer():Quote<string>{const answer=[real(),alias()].join(":");return quote{~{answer}}}',
+  );
+  const sources = inspect(f, ({ program }) => {
+    const direct = program.getSourceFile(f.path("src/real/counter.ts"));
+    const linked = program.getSourceFile(f.path("src/alias/counter.ts"));
+    assert.ok(direct && linked);
+    assert.notEqual(direct, linked);
+    assert.equal(realpathSync.native(direct.fileName), realpathSync.native(linked.fileName));
+    return [direct.fileName, linked.fileName];
+  });
+  const rejected = runHost(f, main);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.error ?? "", /distinct native TypeScript sources/u);
+  for (const source of sources) {
+    assert.ok(rejected.error?.includes(source));
+  }
+  assert.deepEqual(rejected.events, []);
+
+  // With matching preserve-symlinks semantics these really are two module
+  // instances, even though the files have the same bytes and physical path.
+  f.write("tsconfig.json", config(["src/main.ts"], { preserveSymlinks: true }));
+  assert.deepEqual(runHost(f, main, "outer", { flags: ["--preserve-symlinks"] }), {
+    status: 0,
+    value: "1:1",
+    events: ["first", "counter", "counter", "outer"],
+  });
+});
+
+test("an aliased local helper must not switch bare packages after a sibling initializes", (t) => {
+  const f = diskProject(t);
+  f.write("src/real/library/helper.ts", 'import {n} from "nested";export {n};');
+  for (const side of ["real", "view"]) {
+    const lib = `src/${side}/node_modules/nested`;
+    f.write(`${lib}/package.json`, {
+      name: "nested",
+      type: "module",
+      exports: { types: "./index.d.ts", import: "./index.mjs" },
+    });
+    f.write(`${lib}/index.d.ts`, "export declare const n:number;");
+    f.write(
+      `${lib}/index.mjs`,
+      `(globalThis.${flag}??=[]).push("${side}");export const n=${side === "real" ? 13 : 42};`,
+    );
+  }
+  symlinkSync(f.path("src/real/library"), f.path("src/view/library"), "junction");
+  f.write("src/early.ts", record("early") + "export {};");
+  const main = project(
+    f,
+    'import "./early.js";import {n} from "./view/library/helper.js";export function outer():Quote<number>{return quote{~{n}}}',
+  );
+  const result = runHost(f, main);
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.events, []);
+  assert.match(result.error ?? "", /different physical package scopes/u);
+
+  // Same checker, actual alternate Node identity. Its preserved parent selects
+  // the package next to the authored view, not the one next to the real file.
+  f.write("tsconfig.json", config(["src/main.ts"], { preserveSymlinks: true }));
+  assert.deepEqual(runHost(f, main, "outer", { flags: ["--preserve-symlinks"] }), {
+    status: 0,
+    value: 42,
+    events: ["early", "view"],
+  });
+
+  // Conversely, a native path mapping really can select the physical parent's
+  // package. The publishing planner must replay that executable lookup, not
+  // switch back to the lexical importer's package after a successful expansion.
+  f.write(
+    "tsconfig.json",
+    config(["src/main.ts"], {
+      paths: { nested: ["./src/real/node_modules/nested/index.d.ts"] },
+    }),
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  const url = pathToFileURL(f.path("out/main.js")).href;
+  assert.equal(
+    ok(
+      f.node(
+        "--input-type=module",
+        "-e",
+        `console.log((await import(${JSON.stringify(url)})).result)`,
+      ),
+    ).trim(),
+    "13",
   );
 });

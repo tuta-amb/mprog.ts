@@ -122,10 +122,13 @@ its ordinary TypeScript meaning.
 A `.tmacro` can import a synchronous, named-export ESM build helper. Before any
 initializer in that demanded dependency graph runs, mprog checks the exact ordinary
 modules and their static imports without evaluating them. Node then loads the real
-modules, with native live bindings, cycles and exceptions. For a package selected by
-custom conditions, start Node with the same conditions as the TypeScript project.
-CommonJS, default exports,
-top-level `await`, dynamic `import()` and `require()` in these helpers aren’t supported.
+modules, with native live bindings, cycles and exceptions. Local TypeScript helpers
+run their checked JavaScript emit, including through directory symlinks. If Node
+would collapse two different TypeScript sources into one module, use one import
+path or enable `preserveSymlinks` in TypeScript and `--preserve-symlinks` in Node.
+For a package selected by custom conditions, start Node with the same conditions
+as the TypeScript project. CommonJS, default exports, top-level `await`, dynamic
+`import()` and `require()` in these helpers aren’t supported.
 
 ### Inspecting and inserting types
 

@@ -10,7 +10,7 @@ import {
   type ModuleHooks,
   registerHooks,
 } from "node:module";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import * as ts from "typescript/ast";
@@ -58,6 +58,32 @@ function revision(path: string): string | null {
     createHash("sha256").update(readFileSync(path)).digest("hex"),
   ]);
 }
+// Resolve the already checked absolute file, never its package specifier.
+// Node chooses the module instance (including its symlink policy); TypeScript
+// supplies the source, emit and relative edges for that exact physical input.
+function checkedNodeFile(file: string, at: string): string {
+  const authored = pathToFileURL(file);
+  const selected = createRequire(authored).resolve(fileURLToPath(authored));
+  if (realpathSync.native(selected) !== realpathSync.native(file)) {
+    return reject(at, `Node no longer resolves the checked local source: ${file}`);
+  }
+  return selected;
+}
+function executionParent(
+  session: ConfiguredSession,
+  importer: string,
+  names: Selection | undefined,
+  at: string,
+) {
+  // A typed import in an ordinary TS helper runs from a real Node module.
+  // Keep the original source as the checker owner, even if Node executes its
+  // emit at a different path. Mapped builders retain their authored origin;
+  // untyped transitive JS already starts from its resolved executable URL.
+  const owner = names !== undefined && session.base.program.getSourceFile(importer);
+  return owner && !owner.contentMapper && !owner.canonicalSourceFileName
+    ? checkedNodeFile(owner.fileName, at)
+    : importer;
+}
 function nodeResolve(specifier: string, importer: string, at: string): string {
   const parent = pathToFileURL(importer);
   const probe = "./mprog-native-ordinary-resolution-check.mjs";
@@ -92,13 +118,14 @@ export function verifyHostObservations(
     }
   }
   for (const entry of evidence.resolutions) {
-    if (nodeResolve(entry.specifier, entry.importer, entry.importer) !== entry.url) {
+    const parent = executionParent(session, entry.importer, entry.names, entry.importer);
+    if (nodeResolve(entry.specifier, parent, entry.importer) !== entry.url) {
       throw new Error(`${entry.importer}: ordinary executable module resolution changed; retry.`);
     }
     if (!isBuiltin(entry.url)) {
       verifyImportConditions(
         entry.specifier,
-        entry.importer,
+        parent,
         entry.url,
         session.base.parsedCommandLine.options.customConditions ?? [],
         entry.importer,
@@ -123,6 +150,7 @@ interface PlannedModule {
   readonly url: string;
   readonly text: string;
   readonly edges: Map<string, Link>;
+  readonly source?: ts.SourceFile;
   verifiedNames?: Set<string>;
 }
 function relativeSpecifier(text: string) {
@@ -256,14 +284,15 @@ export class ConfiguredHostLoader implements Disposable {
     }
   }
   #resolve(specifier: string, importer: string, at: string, names?: Selection) {
-    const url = nodeResolve(specifier, importer, at);
+    const parent = executionParent(this.#session, importer, names, at);
+    const url = nodeResolve(specifier, parent, at);
     if (!isBuiltin(url)) {
       // One physical package may contain distinct, individually well-typed
       // editions. Its parent directory or a matching URL is not a condition
       // witness for the declaration admitted by the configured checker.
       verifyImportConditions(
         specifier,
-        importer,
+        parent,
         url,
         this.#project.parsedCommandLine.options.customConditions ?? [],
         at,
@@ -292,12 +321,12 @@ export class ConfiguredHostLoader implements Disposable {
     });
     return url;
   }
-  #remember(url: string, text: string, at: string) {
+  #remember(url: string, text: string, at: string, source?: ts.SourceFile) {
     this.#bytes += Buffer.byteLength(text);
     if (this.#modules.size >= 512 || this.#bytes > 16 * 1024 * 1024) {
       reject(at, "ordinary executable graph exceeds its checked source budget");
     }
-    const module = { url, text, edges: new Map<string, Link>() };
+    const module = { url, text, source, edges: new Map<string, Link>() };
     this.#modules.set(url, module);
     return module;
   }
@@ -305,7 +334,14 @@ export class ConfiguredHostLoader implements Disposable {
     if (isBuiltin(url)) {
       return { url, local: false };
     }
-    if (this.#modules.has(url)) {
+    const prior = this.#modules.get(url);
+    if (prior) {
+      if (prior.source) {
+        return reject(
+          at,
+          `one Node module cannot be both local TypeScript emit and a package executable: ${url}`,
+        );
+      }
       return { url, local: false };
     }
     const file = fileURLToPath(url);
@@ -376,8 +412,17 @@ export class ConfiguredHostLoader implements Disposable {
     return this.#external(url, at);
   }
   #local(source: ts.SourceFile, at: string): Link {
-    const url = pathToFileURL(source.fileName).href;
-    if (this.#modules.has(url)) {
+    const url = pathToFileURL(checkedNodeFile(source.fileName, at)).href;
+    const prior = this.#modules.get(url);
+    if (prior) {
+      if (prior.source !== source) {
+        return reject(
+          at,
+          prior.source
+            ? `distinct native TypeScript sources ${prior.source.fileName} and ${source.fileName} select one Node module: ${url}; use one import path`
+            : `native TypeScript source ${source.fileName} shares its Node module with a package executable: ${url}`,
+        );
+      }
       return { url, local: true };
     }
     const { program } = this.#project;
@@ -407,7 +452,7 @@ export class ConfiguredHostLoader implements Disposable {
     }
     const [path, file] = js[0];
     const checked = staticEdges(this.#api, path, file.text, at);
-    const module = this.#remember(url, file.text, at);
+    const module = this.#remember(url, file.text, at, source);
     // Native output decides which imports remain. A supported emitted edge
     // must have an actual matching checked source import, never a guessed
     // sibling output or a TS path-only alias.
@@ -437,6 +482,9 @@ export class ConfiguredHostLoader implements Disposable {
     const entry = this.#modules.get(root);
     if (!entry) {
       return reject(at, "an ordinary builder import must have a file-backed native ESM namespace");
+    }
+    if (pathToFileURL(checkedNodeFile(fileURLToPath(root), at)).href !== root) {
+      return reject(at, "the native synchronous loader selects a different executable entry");
     }
     const verified = entry.verifiedNames;
     if (verified && required.every((name) => verified.has(name))) {
@@ -535,7 +583,11 @@ export class ConfiguredHostLoader implements Disposable {
                 return { url: edge.url, format: "module", shortCircuit: true };
               }
               const resolved = next(specifier, context);
-              if (edge && resolved.url !== edge.url) {
+              // An ordinary root is required by its certified absolute file;
+              // do not fall through to Node's raw .ts loader on a mismatch.
+              const entry = isAbsolute(specifier) ? pathToFileURL(specifier).href : undefined;
+              const expected = edge?.url ?? (entry && this.#modules.has(entry) ? entry : undefined);
+              if (expected && resolved.url !== expected) {
                 reject(at, "native executable resolution changed after preflight");
               }
               return resolved;
