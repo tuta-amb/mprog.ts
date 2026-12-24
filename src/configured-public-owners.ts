@@ -2,14 +2,45 @@
  * bindings with no resolved filename. Never seed this walk from all @types
  * files or every export of a named import's package. */
 import * as ts from "typescript/ast";
-import { type Symbol as NativeSymbol, type Project, SymbolFlags } from "typescript/sync";
+import { type Symbol as NativeSymbol, type Project, SymbolFlags, type Type } from "typescript/sync";
 import { requireSourceFile } from "./native-project.ts";
 
 function references(p: Project, declaration: ts.Node) {
   const names: ts.Node[] = [];
   const implicit: ts.Node[] = [];
   const symbols: (NativeSymbol | undefined)[] = [];
-  function visit(n: ts.Node) {
+  function projectedOperands(node: ts.TypeNode, receiver: Type): readonly ts.Node[] | undefined {
+    let n = node;
+    while (
+      ts.isParenthesizedTypeNode(n) ||
+      (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.ReadonlyKeyword)
+    ) {
+      n = n.type;
+    }
+    if (ts.isArrayTypeNode(n)) {
+      return [n.elementType];
+    }
+    if (ts.isTupleTypeNode(n)) {
+      return n.elements;
+    }
+    if (ts.isImportTypeNode(n)) {
+      // An export= value is not necessarily a namespace. Its supplier can
+      // select a different (even default-library) member in the two programs.
+      const namespace = receiver.getSymbol();
+      return n.isTypeOf && !n.qualifier && namespace && namespace.flags & SymbolFlags.Module
+        ? []
+        : undefined;
+    }
+    if (ts.isTypeQueryNode(n)) {
+      const binding = p.checker.getSymbolAtLocation(n.exprName);
+      const target =
+        binding &&
+        (binding.flags & SymbolFlags.Alias ? p.checker.getAliasedSymbol(binding) : binding);
+      return target && target.flags & SymbolFlags.Module ? [] : undefined;
+    }
+    return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n) ? [] : undefined;
+  }
+  function visit(n: ts.Node, exposeLiteral = true) {
     if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) {
       // Uses below resolve through the alias. An exported require is itself public.
       if (
@@ -18,6 +49,28 @@ function references(p: Project, declaration: ts.Node) {
       ) {
         names.push(n.name);
       }
+      return;
+    }
+    if (ts.isIndexedAccessTypeNode(n)) {
+      // Bracket lookups have no declaration symbol. Ask the checker for the
+      // actual member(s), including finite key aliases and globalThis values.
+      const [receiver, index] = p.checker.getTypeAtLocation([n.objectType, n.indexType]);
+      const keys = index.isUnionType() ? index.getTypes() : [index];
+      const selected = keys.map((k) =>
+        k.isStringLiteralType() || k.isNumberLiteralType()
+          ? p.checker.getPropertyOfType(receiver, String(k.value))
+          : undefined,
+      );
+      symbols.push(...selected);
+      // A named lookup does not expose unrelated namespace exports or wrapper
+      // members. Generic array methods can still depend on their element type.
+      const operands = selected.every((s) => s?.declarations.length)
+        ? projectedOperands(n.objectType, receiver)
+        : undefined;
+      for (const operand of operands ?? [n.objectType]) {
+        visit(operand, exposeLiteral);
+      }
+      visit(n.indexType, false); // a property name does not expose its boxed type
       return;
     }
     if (ts.isQualifiedName(n)) {
@@ -49,15 +102,31 @@ function references(p: Project, declaration: ts.Node) {
         symbols.push(module);
       }
     }
-    if (ts.isArrayTypeNode(n)) {
+    if (
+      ts.isArrayTypeNode(n) ||
+      ts.isTupleTypeNode(n) ||
+      ts.isKeywordTypeNode(n) ||
+      (exposeLiteral && ts.isLiteralTypeNode(n))
+    ) {
       implicit.push(n);
     }
-    n.forEachChild(visit);
+    n.forEachChild((child) =>
+      visit(child, exposeLiteral && !(ts.isImportTypeNode(n) && child === n.argument)),
+    );
   }
   visit(declaration);
   symbols.push(...p.checker.getSymbolAtLocation(names));
   for (const type of p.checker.getTypeAtLocation(implicit)) {
-    symbols.push(type.getAliasSymbol(), type.getSymbol());
+    // Anonymous tuples inherit the native global Array / ReadonlyArray; a
+    // lexically shadowing interface is not that intrinsic. A primitive's
+    // apparent type likewise identifies its actual boxed member supplier.
+    const owner = type.isTupleType()
+      ? p.checker.resolveName(
+          type.getTarget().readonly ? "ReadonlyArray" : "Array",
+          SymbolFlags.Type,
+        )
+      : p.checker.getApparentType(type).getSymbol();
+    symbols.push(type.getAliasSymbol(), owner);
   }
   return symbols;
 }

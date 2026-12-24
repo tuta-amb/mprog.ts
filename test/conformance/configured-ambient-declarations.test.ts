@@ -8,7 +8,7 @@ import { config, diskProject, inspect, ok, rejected, tree } from "../support/con
 const tsc = fileURLToPath(new URL("./bin/tsc", import.meta.resolve("typescript/package.json")));
 const macro =
   'import {seven} from "./value.tmacro" with {type:"macro"};export const answer=seven();';
-function fixture(t: TestContext) {
+function fixture(t: TestContext, extra: (edition: string) => string = () => "") {
   const f = diskProject(t);
   f.write(
     "tsconfig.json",
@@ -22,6 +22,8 @@ function fixture(t: TestContext) {
       `${dir}/edition/index.d.ts`,
       `
       type GlobalEdition="${edition}";
+      declare var selectedEdition:"${edition}";
+      ${extra(edition)}
       declare module "virtual-shape" {export type Public="${edition}";}
       declare namespace Profile {type Edition="${edition}";const value:"${edition}";}
       interface Array<T>{readonly edition:"${edition}";}
@@ -38,19 +40,32 @@ function fixture(t: TestContext) {
   return { f, app, verify };
 }
 
-for (const api of ["GlobalEdition", 'import("virtual-shape").Public']) {
+const readonlyEdition = (edition: string) =>
+  `interface ReadonlyArray<T>{readonly edition:"${edition}";}`;
+const stringEdition = (edition: string) => `interface String{readonly edition:"${edition}";}`;
+for (const [api, view, extra] of [
+  ["GlobalEdition", "API"],
+  ['import("virtual-shape").Public', "API"],
+  ['(typeof globalThis)["selectedEdition"]', "API"],
+  ['string["edition"]', "API", stringEdition],
+  ["string", 'API["edition"]', stringEdition],
+  ['"public"', 'API["edition"]', stringEdition],
+  ["readonly [1,2]", 'API["edition"]', readonlyEdition],
+] as const) {
   test(`standalone publication preserves the actual native owner of ${api}`, (t) => {
-    const { f, app } = fixture(t);
-    app(`${macro}export type API="author";`);
+    const { f, app } = fixture(t, extra);
+    app(`${macro}export type API=7;`);
     ok(f.mprog("build", "-p", f.cfg));
     const before = tree(f.path("out"));
     const receipt = tree(f.path(".mprog"));
-    const body = `export type API=${api};const witness:API="author";`;
+    const body = `export type API=${api};const witness:${view}="author";`;
     app(body);
     ok(f.native("--outDir", f.path("stock")));
     const probe = f.write(
       "probe.mts",
-      'import type {API} from "./stock/app.js";const witness:API="consumer";',
+      `import type {API} from "./stock/app.js";const witness:${view}="consumer";
+      // @ts-expect-error: downstream no longer admits the original edition
+      const old:${view}="author";`,
     );
     const cfg = f.write("probe.json", {
       compilerOptions: { strict: true, module: "nodenext", types: ["edition"], noEmit: true },
@@ -98,6 +113,8 @@ for (const api of [
   'typeof import("facade")',
   'typeof import("legacy")',
   'typeof import("legacy").changing',
+  '(typeof import("facade"))["stable"|"changing"]',
+  "typeof globalThis.selectedEdition",
 ]) {
   test(`the selected dependency of ${api} retains its physical ambient supplier`, (t) => {
     const { f, app, verify } = facade(t);
@@ -112,7 +129,7 @@ test("unrelated ambient types do not veto literal, local, or selected stable pub
   app(`
     import type {GlobalEdition} from "./local.js";
     import type * as Facade from "facade";
-    export type API=[GlobalEdition, "GlobalEdition", typeof import("legacy").stable, typeof import("facade").stable,typeof Facade.stable];
+    export type API=readonly [GlobalEdition, "GlobalEdition", typeof import("legacy").stable, typeof import("facade").stable,typeof Facade.stable];
   `);
   ok(f.native("--noEmit"));
   verify();
@@ -185,5 +202,86 @@ test("a primitive CommonJS export= retains its ambient supplier even when its ty
   f.write("node_modules/legacy/index.d.cts", "declare const api: GlobalEdition; export=api;");
   app('export type API=typeof import("legacy");const witness:API="author";');
   ok(f.native("--noEmit"));
+  assert.throws(verify, /standalone declaration proof.*owner/u);
+});
+
+test("a finite native indexed lookup does not publish unrelated module or global members", (t) => {
+  const { f, app } = facade(t);
+  app(`${macro}
+    declare global {var locallyEmitted:"local";}
+    import type * as FacadeNS from "facade";
+    type Key = "stable";
+    export type Facade=(typeof import("facade"))[Key];
+    export type Namespace=(typeof FacadeNS)[Key];
+    export type Legacy=(typeof import("legacy"))["stable"];
+    export type Own=(typeof globalThis)["locallyEmitted"];
+    const check: readonly [Facade, Legacy, Own]=["stable","stable","local"];
+  `);
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+});
+test("a genuine stock tuple or boxed primitive is not shadowed by a local interface", (t) => {
+  const { f, app, verify } = fixture(t);
+  app(`
+    interface ReadonlyArray<T>{readonly edition:GlobalEdition;}
+    interface String{readonly edition:GlobalEdition;}
+    export type Tuple=readonly [1,2];
+    export type Plain=string;
+  `);
+  ok(f.native("--noEmit"));
+  verify();
+});
+
+test("an indexed CommonJS export= value does not masquerade as a module namespace", (t) => {
+  const { f, app } = fixture(
+    t,
+    (edition) => `type Scalar=${edition === "author" ? "number" : "string"};`,
+  );
+  f.write("node_modules/legacy/package.json", { name: "legacy", exports: "./index.d.cts" });
+  f.write("node_modules/legacy/index.d.cts", "declare const api: Scalar; export=api;");
+  const body =
+    'export type API=(typeof import("legacy"))["toString"];declare const format:API;format(16);';
+  app(body);
+  ok(f.native("--outDir", f.path("stock")));
+  const probe = f.write(
+    "probe.mts",
+    `
+    import type {API} from "./stock/app.js";declare const format:API;
+    format();
+    // @ts-expect-error: this is String.toString, not the author's Number.toString
+    format(16);
+  `,
+  );
+  const cfg = f.write("probe.json", {
+    compilerOptions: { strict: true, module: "nodenext", types: ["edition"], noEmit: true },
+    files: [probe],
+  });
+  ok(f.node(tsc, "-p", cfg));
+  app(macro + body);
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+
+test("module spellings and property keys do not expose an unrelated augmentation of String or Array", (t) => {
+  const { f, app, verify } = fixture(t, stringEdition);
+  f.write("node_modules/counts/package.json", {
+    name: "counts",
+    type: "module",
+    exports: "./index.d.ts",
+  });
+  f.write(
+    "node_modules/counts/index.d.ts",
+    "export declare const one:1; export declare const two:2;",
+  );
+  app(`
+    export type Count=(typeof import("counts"))["one"|"two"];
+    export type Size=string["length"];
+    export type CountSize=number[]["length"];
+  `);
+  ok(f.native("--noEmit"));
+  verify();
+});
+test("a selected generic array member still depends on the actual element type", (t) => {
+  const { app, verify } = fixture(t);
+  app('export type Get=GlobalEdition[]["at"];');
   assert.throws(verify, /standalone declaration proof.*owner/u);
 });
