@@ -90,10 +90,10 @@ export function verifyBoundaries(
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
  * where a type query (notably typeof this) could denote a different receiver.
- * R supplies concrete context for result-only generic calls; A still infers
- * the operand's structural subtype for the two directional checks below. */
+ * [R] supplies concrete context even when R is never (R | A would collapse
+ * to A). P infers the actual argument list without widening its operand. */
 export const resultWitnessPrefix = (contract: string): string =>
-  `(function<R>() { return function<A extends R>(v:R | A): R { return v; }; })<(${contract})>()((`;
+  `(function<R>() { return function<P extends [R]>(...v:[R] | P): R { return v[0]; }; })<(${contract})>()((`;
 
 interface Range {
   readonly start: number;
@@ -115,6 +115,14 @@ export function callAt(
     }
     node = node.parent;
   }
+}
+
+export function returnsNever(checker: Checker, call: ast.CallExpression) {
+  const signature = checker.getResolvedSignature(call);
+  return (
+    !checker.isUnknownSignature(signature) &&
+    checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
+  );
 }
 
 /** Only driver-owned ranges authorize proof erasure. Both the authentic
@@ -151,7 +159,12 @@ export function checkedResultOperand(
   const rebound = checker.getTypeFromTypeNode(bind.typeArguments[0]);
   const seal = checker.getTypeFromTypeNode(node.parent.type);
   const signature = checker.getResolvedSignature(node);
-  const [inferred] = checker.getTypeArgumentsForResolvedSignature(signature);
+  const [parameters] = checker.getTypeArgumentsForResolvedSignature(signature);
+  const slots =
+    parameters?.isTypeReference() && checker.isTupleType(parameters)
+      ? checker.getTypeArguments(parameters)
+      : undefined;
+  const inferred = slots?.length === 1 ? slots[0] : undefined;
   const operand = checker.getTypeAtLocation(node.arguments[0]);
   const result = checker.getReturnTypeOfSignature(signature);
   if (

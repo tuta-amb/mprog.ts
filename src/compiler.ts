@@ -28,9 +28,11 @@ import { checkDependencies } from "./compiler-evidence.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
 import { NativeObservations } from "./compiler-observations.ts";
 import {
+  callAt,
   checkedResultOperand,
   inferredObjectSurface,
   resultWitnessPrefix,
+  returnsNever,
   unsuppressedText,
   verifyBoundaries,
 } from "./compiler-proof.ts";
@@ -399,6 +401,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   // Distinct from the result's lifetime: certify an insertion before a nested
   // residual can shift its ranges. Any later transport is a ledger capture.
   let objectSurface: { file: string; start: number; end: number } | undefined;
+  let unwrappedNever:
+    | Pick<PendingResult, "file" | "start" | "end" | "prefix" | "suffix">
+    | undefined;
   let residualBatch: ReturnType<typeof linkResiduals>;
   let typeBatch:
     | {
@@ -445,6 +450,21 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     });
     for (const { file, parsed } of live) {
       nativePaths.set(file, parsed.fileName);
+    }
+    if (unwrappedNever) {
+      const { file, start, end, prefix, suffix } = unwrappedNever;
+      unwrappedNever = undefined;
+      const call = callAt(requireSourceFile(program, abs(file)), { start, end });
+      if (!call || !returnsNever(checker, call)) {
+        // Some expressions cannot start a statement; others lose contextual
+        // inference. Restore the checked grouping before reporting trial
+        // diagnostics. The next ordinary snapshot still checks everything.
+        apply(file, [
+          { start, end: start, text: prefix },
+          { start: end, end, text: suffix },
+        ]);
+        continue;
+      }
     }
     diagnostics([
       ...program.getGlobalDiagnostics(),
@@ -628,21 +648,24 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           },
           { start: proof.operand.end, end, text: literal ? ")" : ") as never)" },
         ];
-      } else if (proof.directNever) {
-        if (ast.isCallExpression(operand)) {
-          const signature = checker.getResolvedSignature(operand);
-          if (
-            !checker.isUnknownSignature(signature) &&
-            checker.getReturnTypeOfSignature(signature).id === checker.getNeverType().id
-          ) {
-            // Even parentheses around the *whole* call disable native never
-            // narrowing. Keep the original callee, arguments and their effects.
-            seal = [
-              { start, end: operand.getStart(), text: "" },
-              { start: operand.end, end, text: "" },
-            ];
-          }
-        }
+      } else if (
+        proof.directNever &&
+        ast.isCallExpression(operand) &&
+        returnsNever(checker, operand)
+      ) {
+        // Even parentheses around the whole call disable native never flow.
+        // Check the unwrapped call again in its actual statement position.
+        seal = [
+          { start, end: operand.getStart(), text: "" },
+          { start: operand.end, end, text: "" },
+        ];
+        unwrappedNever = {
+          file: proof.file,
+          start,
+          end: start + operand.end - operand.getStart(),
+          prefix: proof.prefix,
+          suffix: proof.suffix + ")",
+        };
       }
       if (surface) {
         // The next normal project snapshot authenticates these driver-owned
