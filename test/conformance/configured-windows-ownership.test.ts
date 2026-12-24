@@ -8,7 +8,40 @@ import {
   publishProjectOutputs,
   readProjectOwnership,
 } from "../../src/project-publication.ts";
-import { diskProject, ok, tree } from "../support/configured-project.ts";
+import { config, diskProject, ok, tree } from "../support/configured-project.ts";
+
+test("two native product spellings for a new directory remain publishable on the next build", (t) => {
+  const f = diskProject(t);
+  f.write(
+    "tsconfig.json",
+    config(["src/nested/main.ts"], {
+      outDir: "build",
+      declarationDir: "build/NESTED",
+    }),
+  );
+  f.write("src/nested/main.ts", "export const answer = 42;");
+  // Native JS lives under nested/, declarations under NESTED/nested/.
+  // On a folding volume these share a parent that does not exist yet.
+  // Emit the native control elsewhere so it cannot pre-create that parent.
+  ok(f.native("--outDir", f.path("stock"), "--declarationDir", f.path("stock/NESTED")));
+  const products = ["nested/main.js", "NESTED/nested/main.d.ts"];
+  const expected = products.map((name) => readFileSync(f.path(`stock/${name}`)));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.deepEqual(
+    products.map((name) => readFileSync(f.path(`build/${name}`))),
+    expected,
+  );
+  f.write("build/nested/private.txt", "unrelated");
+  const before = tree(f.path("build"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.deepEqual(tree(f.path("build")), before);
+  f.write("src/nested/main.ts", "export const answer = 43;");
+  ok(f.mprog("build", "-p", f.cfg));
+  for (const name of products) {
+    assert.match(readFileSync(f.path(`build/${name}`), "utf8"), /43/u);
+  }
+  assert.equal(readFileSync(f.path("build/nested/private.txt"), "utf8"), "unrelated");
+});
 
 if (process.platform === "win32") {
   test("Windows 8.3 and long directories share one native build, receipt and output boundary", async (t) => {
