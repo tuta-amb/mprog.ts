@@ -51,6 +51,7 @@ import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
+import { needsStatementSeparator } from "./statement-list.ts";
 import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
 import type { TypeOccurrence } from "./type-recipe.ts";
 
@@ -846,7 +847,8 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         // is typed never, so it cannot widen that call or suggest a different
         // overload. Both arms are live to TS: a literal false would discard
         // incoming narrowing in the generated operand. Nothing here executes.
-        const prefix = "((function(): boolean { return true; })() ? ";
+        const separator = needsStatementSeparator(node) ? ";" : "";
+        const prefix = `${separator}((function(): boolean { return true; })() ? `;
         const original = { start: start + prefix.length, end: node.end + prefix.length };
         const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
@@ -854,7 +856,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
         const nextProof: PendingResult = {
           file: p.file,
-          start,
+          // The separator belongs to the statement list, outside the proof that
+          // will be replaced by a seal (or erased for a direct never call).
+          start: start + separator.length,
           end: operandEnd + after.length,
           boundary: {
             original,

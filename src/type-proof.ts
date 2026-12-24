@@ -4,6 +4,7 @@ import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject } from "./native-project.ts";
 import { literalKeys } from "./reflection-keys.ts";
+import { needsStatementSeparator } from "./statement-list.ts";
 import {
   applicationAnchor,
   type DeclarationAnchor,
@@ -129,7 +130,7 @@ export function nativeOutputKeys(
 ): ReadonlySet<string> | undefined {
   const file = call.getSourceFile();
   const start = call.getStart();
-  const prefix = "((function():boolean{return true;})() ? ";
+  const prefix = `${needsStatementSeparator(call) ? ";" : ""}((function():boolean{return true;})() ? `;
   const left = prefix + call.getText() + " : (void (0 as unknown as ";
   const key = `keyof (${recipe.text})`;
   const suffix = "), (function():never{throw 0;})()))";

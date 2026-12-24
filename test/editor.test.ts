@@ -697,3 +697,38 @@ test("a marked alias qualified as a type retains native namespace syntax and dia
   });
   assert.equal(didExecute(), false);
 });
+
+test("native editor casts keep semicolonless host and quoted calls in their statements", {
+  timeout: 30_000,
+}, async (t) => {
+  const source = [
+    'import type {Quote} from "mprog.ts/meta";',
+    'import "./probe.mjs";',
+    'import {child} from "./child.tmacro" with {type:"macro"};',
+    "export function local(n: Quote<number>): Quote<number> {return n;}",
+    "export function answer(): Quote<number> {",
+    "  void 0",
+    "  child(quote{1})",
+    "  return quote{(() => { const b = 2",
+    "    local(b)",
+    "    return b })()}",
+    "}",
+  ].join("\r\n");
+  const caller = 'import {answer} from "./definition.tmacro" with {type:"macro"}; answer();';
+  const child =
+    'import type {Quote} from "mprog.ts/meta"; export function child(n:Quote<number>):Quote<number>{return n;}';
+  const { editor, uri, callerUri, didExecute } = await project(t, source, caller, {
+    "child.tmacro": child,
+  });
+  await editor.open(uri, source, "tmacro");
+  assert.deepEqual(await editor.diagnostics(uri), []);
+  assert.deepEqual(await editor.diagnostics(callerUri), []);
+  const bad = source.replace("local(b)", 'local("bad")');
+  await editor.change(uri, bad, 2);
+  const at = bad.indexOf('"bad"');
+  const errors = await editor.diagnostics(uri);
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.equal(errors[0].code, 2345);
+  assert.deepEqual(errors[0].range.start, pos(bad, at));
+  assert.equal(didExecute(), false);
+});
