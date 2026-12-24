@@ -294,6 +294,19 @@ export function portableTypeRecipe(node: ast.Node): boolean {
   return !forbidden(node);
 }
 
+function entity(n: ast.Expression): string | undefined {
+  if (ast.isIdentifier(n)) {
+    return n.getText();
+  }
+  if (n.kind === ast.SyntaxKind.ThisKeyword) {
+    return "this";
+  }
+  if (ast.isPropertyAccessExpression(n) && !n.questionDotToken && ast.isIdentifier(n.name)) {
+    const base = entity(n.expression);
+    return base && `${base}.${n.name.getText()}`;
+  }
+}
+
 /** Inferred method types in particular need their native declaration (and its
  * receiver/variance), not a newly printed function type. A value query on a
  * real qualified name is erased; it never evaluates a property or argument. */
@@ -307,18 +320,6 @@ export function callerTypeSource(
       return { text: arg.getText(), node: arg, query: false };
     }
   }
-  function entity(n: ast.Expression): string | undefined {
-    if (ast.isIdentifier(n)) {
-      return n.getText();
-    }
-    if (n.kind === ast.SyntaxKind.ThisKeyword) {
-      return "this";
-    }
-    if (ast.isPropertyAccessExpression(n) && !n.questionDotToken && ast.isIdentifier(n.name)) {
-      const base = entity(n.expression);
-      return base && `${base}.${n.name.getText()}`;
-    }
-  }
   if (result.isObjectType() || result.isUniqueESSymbolType()) {
     for (const arg of call.arguments) {
       const path = entity(arg);
@@ -329,17 +330,10 @@ export function callerTypeSource(
   }
 }
 
-export function callerTypeSpelling(checker: Checker, result: Type, call: ast.CallExpression) {
-  const direct = callerTypeSource(checker, result, call);
-  if (direct) {
-    return direct.text;
-  }
+function objectOrigin(checker: Checker, result: Type, call: ast.CallExpression) {
   // Even through higher-order calls, an inferred object can still have a
   // genuine, nameable value declaration. Reuse it instead of reconstructing
   // an anonymous signature (e.g. expanding a tuple-rest parameter by hand).
-  if (!result.isObjectType()) {
-    return;
-  }
   const value = result.getSymbol()?.valueDeclaration?.resolve();
   if (!value || !ast.isExpression(value)) {
     return;
@@ -382,4 +376,62 @@ export function callerTypeSpelling(checker: Checker, result: Type, call: ast.Cal
   ) {
     return `typeof ${[name.text, ...members].join(".")}`;
   }
+}
+
+/** An ordinary, nongeneric factory can publicly name its return even when
+ * its backing value is private. ReturnType must be the caller's native
+ * utility, not a shadow; an overloaded or instantiated call is not evidence. */
+function factoryReturn(
+  checker: Checker,
+  result: Type,
+  call: ast.CallExpression,
+  marked: (candidate: ast.CallExpression) => boolean,
+) {
+  for (let arg of call.arguments) {
+    while (ast.isParenthesizedExpression(arg)) {
+      arg = arg.expression;
+    }
+    if (!ast.isCallExpression(arg) || arg.questionDotToken || marked(arg)) {
+      continue;
+    }
+    const name = entity(arg.expression);
+    if (!name || checker.getTypeAtLocation(arg).id !== result.id) {
+      continue;
+    }
+    const signatures = checker.getSignaturesOfType(
+      checker.getTypeAtLocation(arg.expression),
+      SignatureKind.Call,
+    );
+    const [signature] = signatures;
+    if (
+      signatures.length !== 1 ||
+      signature.getTypeParameters().length ||
+      checker.isUnknownSignature(signature) ||
+      checker.getResolvedSignature(arg).id !== signature.id ||
+      checker.getReturnTypeOfSignature(signature).id !== result.id
+    ) {
+      continue;
+    }
+    const utility = checker.resolveName("ReturnType", SymbolFlags.Type);
+    if (utility && checker.resolveName("ReturnType", SymbolFlags.Type, call)?.id === utility.id) {
+      return `ReturnType<typeof ${name}>`;
+    }
+  }
+}
+
+export function callerResultType(
+  checker: Checker,
+  result: Type,
+  call: ast.CallExpression,
+  marked: (candidate: ast.CallExpression) => boolean,
+) {
+  const direct = callerTypeSource(checker, result, call);
+  if (direct) {
+    return { text: direct.text, exact: false };
+  }
+  if (!result.isObjectType()) {
+    return;
+  }
+  const text = objectOrigin(checker, result, call) ?? factoryReturn(checker, result, call, marked);
+  return text ? { text, exact: true } : undefined;
 }

@@ -1662,6 +1662,102 @@ test("a namespace export can name an exact anonymous factory result", (t) => {
   assert.equal(app.stdout.trim(), "42");
 });
 
+test("an ordinary exported factory can name its private result without importing its backing value", (t) => {
+  const model = `export class Stamp{ #n=40; value(){return this.#n;} }
+    const hidden={score<K extends string>(...p:[key:K,value:Stamp,...tail:Stamp[]]):[K,number]{
+      return [p[0],p[1].value()+p.length-2];
+    }};
+    let calls=0;export function load(){calls++;return hidden;}export function count(){return calls;}`;
+  const body = `import {load as produce,Stamp,count} from "./library.js";
+    export const api=id(produce());console.log(api.score("ok",new Stamp(),new Stamp(),new Stamp()).join(":"),count());`;
+  const before = declarations({
+    "library.ts": model,
+    "main.ts": "declare function id<T>(x:T):T;" + body,
+  });
+  const app = buildFixture(t, {
+    "library.ts": model,
+    "ops.tmacro": meta + "export function id<T>(x:Quote<T>):Quote<T>{return x;}",
+    "main.ts": marked("id") + body,
+  });
+  const expanded = app.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const after = declarations({ "library.ts": model, "main.ts": expanded.stdout });
+  const client = `import {api} from "./main.js";import {Stamp} from "./library.js";const v:["ok",number]=api.score("ok",new Stamp());
+    // @ts-expect-error No structurally similar private stamp is the real Stamp.
+    api.score("ok",{value(){return 40;}});`;
+  for (const api of [before, after]) {
+    assert.deepEqual(consume(api, client), []);
+  }
+  assert.equal(
+    publishedVariableType(after, "main.d.ts", "api"),
+    publishedVariableType(before, "main.d.ts", "api"),
+  );
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const ran = app.app();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), "ok:42 1");
+});
+
+const privateFactory = `const hidden={read(...p:[s:string,...r:string[]]){return "ok" as const}};
+  export function load(){return hidden;}`;
+for (const [label, model, call, expected, shadow] of [
+  [
+    "overloaded",
+    `const hot={read(...p:[s:string,...r:string[]]){return "hot" as const}},
+    cold={read(...p:[n:number,...r:number[]]){return "cold" as const}};
+    export function load(k:"hot"):typeof hot;export function load(k:"cold"):typeof cold;
+    export function load(k:"hot"|"cold"){return k==="hot"?hot:cold;}`,
+    'load("hot")',
+    "hot",
+    "",
+  ],
+  [
+    "generic",
+    `export function load<T extends string>(k:T){return {key:k,read(...p:[s:T,...r:T[]]){return p[0]}}}`,
+    'load("hot" as const)',
+    "hot",
+    "",
+  ],
+  ["unnamed callee", privateFactory, "(()=>load())()", "ok", ""],
+  ["shadowed utility", privateFactory, "load()", "ok", "type ReturnType<T>={lie:true};"],
+]) {
+  test(`an unsafe ReturnType factory recipe fails closed: ${label}`, (t) => {
+    const pre = `import {load} from "./library.js";${shadow}`;
+    const native = (value: string) =>
+      declarations({ "library.ts": model, "main.ts": pre + "export const api=" + value + ";" });
+    const client = `import {api} from "./main.js";const result:"${expected}"=api.read("hot");`;
+    assert.deepEqual(consume(native(call), client), []);
+    if (label !== "unnamed callee") {
+      assert.ok(
+        consume(native("(null! as ReturnType<typeof load>)"), client).length,
+        "the blindly applied factory utility changes the detached caller",
+      );
+    }
+    const app = buildFixture(t, {
+      "library.ts": model,
+      "main.ts": marked("id") + pre + `export const api=id(${call});`,
+      "ops.tmacro": meta + "export function id<T>(x:Quote<T>):Quote<T>{return x;}",
+    });
+    const built = app.build();
+    assert.equal(built.status, 1, built.stdout);
+    assert.match(built.stderr, /declared result type.*nameable/iu);
+  });
+}
+
+test("using a genuine factory signature does not authorize an erroneous generated value", (t) => {
+  const app = buildFixture(t, {
+    "library.ts": privateFactory,
+    "main.ts": marked("bad") + 'import {load} from "./library.js";export const api=bad(load());',
+    "ops.tmacro":
+      meta +
+      `export function bad<T>(value:Quote<T>):Quote<T>{return quote{({read:()=>42})} as unknown as Quote<T>;}`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /assignable|overload/iu);
+});
+
 test("a direct const result cannot hide a changed selection or expose a structural subtype", (t) => {
   const app = (retain: boolean) =>
     buildFixture(t, {
