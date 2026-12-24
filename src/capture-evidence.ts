@@ -173,25 +173,39 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
       atoms.push("symbol", ...symbolFacts(symbol, anchor));
     }
     seen.add(t);
-    const child = (a: Type) => atoms.push("(", ...visit(a), ")");
     const args = t.getAliasTypeArguments();
-    args.forEach(child);
+    const supplied = args.map((a) => visit(a));
+    for (const proof of supplied) {
+      atoms.push("(", ...proof, ")");
+    }
     if (equation) {
       atoms.push("recursive constructor", ...equation);
     } else {
+      // A target slot may repeat an already recorded alias argument. Match
+      // the actual evidence, not checker interning: equivalent native values
+      // can have different handles in a fresh snapshot.
+      const keys = supplied.map((proof) => JSON.stringify(proof));
       const project = (a: Type) => {
-        // Passing through an actual supplied argument peels finite nesting;
-        // only a checker-produced projection expands this constructor.
-        if (!alias || args.includes(a)) {
-          child(a);
-          return;
-        }
-        expanded.set(alias, depth + 1);
-        child(a);
-        if (depth) {
-          expanded.set(alias, depth);
+        const index = args.indexOf(a);
+        let proof: Atom[];
+        if (index >= 0) {
+          proof = supplied[index];
+        } else if (!alias) {
+          proof = visit(a);
         } else {
-          expanded.delete(alias);
+          expanded.set(alias, depth + 1);
+          proof = visit(a);
+          if (depth) {
+            expanded.set(alias, depth);
+          } else {
+            expanded.delete(alias);
+          }
+        }
+        const slot = keys.length ? keys.indexOf(JSON.stringify(proof)) : -1;
+        if (slot >= 0) {
+          atoms.push("alias argument slot", String(slot));
+        } else {
+          atoms.push("(", ...proof, ")");
         }
       };
       if (t.isTypeReference()) {

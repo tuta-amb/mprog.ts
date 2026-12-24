@@ -86,3 +86,20 @@ test("a dependent fresh tuple cycle that has no closed observation gets a source
     /main\.ts:\d+:\d+: Cannot certify the recursively expanding native type 'Growing'/u,
   );
 });
+
+test("deep finite alias arguments remain ordinary checked application types", async () => {
+  const depth = 18;
+  const nested = `${"Box<".repeat(depth)}7${">".repeat(depth)}`;
+  const selection = `value${"[0]".repeat(depth)}`;
+  const result = await compileProject({
+    entry: "main.ts",
+    files: {
+      "value.tmacro": counter,
+      "main.ts":
+        trigger +
+        `type Box<T>=readonly[T];export type Public=${nested};declare const value:Public;const n:7=${selection};`,
+    },
+  });
+  assert.match(result.expanded["main.ts"], /type Public=Box<Box</u);
+  assert.doesNotMatch(result.js["main.js"], /seven\(/u);
+});
