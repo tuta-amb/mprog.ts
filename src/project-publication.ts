@@ -10,7 +10,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
   below,
@@ -18,6 +18,7 @@ import {
   digest,
   nextReceipt,
   type ProjectOwnership,
+  physicalPath,
   plainPath,
   productName,
   readProjectOwnership,
@@ -63,15 +64,18 @@ function prepare(
     ) {
       throw new Error(`Invalid native output path: ${absolute}`);
     }
-    const name = productName(below(root, absolute));
+    // Normalize directories only. A different product filename cannot inherit
+    // permission to replace an existing file, even on a folding volume.
+    const target = join(physicalPath(dirname(absolute), "output"), basename(absolute));
+    const name = productName(below(root, target));
     if (mode === "declarations" && !declaration(name)) {
       throw new Error(`Unexpected non-declaration output: ${name}`);
     }
     if (next.has(name)) {
       throw new Error(`Duplicate output path: ${name}`);
     }
-    plainPath(root, absolute);
-    const old = readRegular(absolute);
+    plainPath(root, target);
+    const old = readRegular(target);
     if (old !== undefined && previous.get(name) !== digest(old)) {
       throw new Error(`Output is unowned or modified: ${absolute}`);
     }
@@ -199,7 +203,9 @@ export async function publishProjectOutputs(
     if (fresh.record !== ownership.record || fresh.token !== ownership.token) {
       throw new Error("Project ownership changed during analysis");
     }
-    checkProjectOutputRoot(fresh, root, inputs);
+    if (checkProjectOutputRoot(fresh, request.outDir, inputs) !== root) {
+      throw new Error("Output root changed during publication");
+    }
     const candidate = prepare(fresh, root, files, mode);
     makeDir(root, created);
     const rootLock = join(root, ".mprog-publish.lock");
@@ -241,7 +247,9 @@ export async function publishProjectOutputs(
     if (final.record !== fresh.record || final.token !== fresh.token) {
       throw new Error("Project ownership changed before commit");
     }
-    checkProjectOutputRoot(final, root, inputs);
+    if (checkProjectOutputRoot(final, request.outDir, inputs) !== root) {
+      throw new Error("Output root changed during publication");
+    }
     const verified = prepare(final, root, files, mode);
     if (
       verified.receipt !== candidate.receipt ||

@@ -279,3 +279,41 @@ test("the actual volume determines whether distinct case spellings can coexist",
     assert.equal(readFileSync(join(f.out, "a.js"), "utf8"), "lower");
   }
 });
+
+test("a directory replaced by a link after selection cannot authorize publication", async (t) => {
+  const f = fixture(t);
+  await f.publish({ "app.js": "keep" });
+  const owner = f.read();
+  const before = tree(f.root);
+  const moved = `${f.root}-moved`;
+  fs.renameSync(f.root, moved);
+  t.after(() => rmSync(moved, { recursive: true, force: true }));
+  symlinkSync(moved, f.root, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => checkProjectOutputRoot(owner, f.out), /alias|link|changed/iu);
+  await assert.rejects(f.publish({}), /alias|link/iu);
+  assert.deepEqual(tree(moved), before);
+});
+
+if (process.platform !== "win32") {
+  test("a config file link cannot prune products of its target", async (t) => {
+    const f = fixture(t);
+    await f.publish({ "app.js": "keep" });
+    const alias = join(f.root, "alias.json");
+    symlinkSync(f.config, alias);
+    const state = readProjectOwnership(alias);
+    assert.equal(state.config, alias);
+    assert.equal(state.record, f.read().record);
+    const before = tree(f.root);
+    await assert.rejects(
+      publishProjectOutputs(state, {
+        outDir: f.out,
+        files: [],
+        mode: "full",
+        inputs: [alias],
+        revalidate: () => assert.fail("must reject before revalidation"),
+      }),
+      /alias|link/iu,
+    );
+    assert.deepEqual(tree(f.root), before);
+  });
+}
