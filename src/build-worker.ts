@@ -121,7 +121,7 @@ export async function runBuild(
 }
 
 /** Private configured entry, not part of the installed package's public API.
- * Return checked source bytes only; the supervisor owns native emit and publication. */
+ * Return checked source and publication evidence; the supervisor owns native emit and publication. */
 export async function runConfiguredBuild(
   {
     config,
@@ -141,6 +141,7 @@ export async function runConfiguredBuild(
     revision: reply.revision,
     expanded: reply.expanded,
     rounds: reply.rounds,
+    provenance: reply.provenance,
     runtimeProofs: reply.runtimeProofs,
     hostExecutable: reply.hostExecutable,
   };
@@ -170,6 +171,7 @@ export async function runConfiguredPlan({
       candidate: candidate && {
         revision: candidate.revision,
         expanded: candidate.expanded,
+        provenance: candidate.provenance,
         runtimeProofs: candidate.runtimeProofs,
         hostExecutable: candidate.hostExecutable,
       },
@@ -489,6 +491,7 @@ async function execute(message: unknown) {
         revision: result.revision,
         expanded: result.expanded.map(([file, text]) => [file, text]),
         rounds: result.rounds,
+        provenance: result.provenance,
         runtimeProofs: result.runtimeProofs,
         hostExecutable: result.hostExecutable,
       };

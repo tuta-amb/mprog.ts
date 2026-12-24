@@ -58,6 +58,7 @@ import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
+import type { MapProvenance } from "./source-map-provenance.ts";
 import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
 import type { TypeOccurrence } from "./type-recipe.ts";
 
@@ -311,7 +312,11 @@ function inspect(
 interface ConfiguredExpansion extends Pick<CompilerOptions, "maxRounds" | "reportPhase"> {
   readonly session: ConfiguredSession;
   readonly graph: ReturnType<typeof discoverApplication>;
-  readonly finish?: (project: Project, imports: readonly RuntimeEdge[]) => void;
+  readonly finish?: (
+    project: Project,
+    imports: readonly RuntimeEdge[],
+    provenance: () => MapProvenance,
+  ) => void;
   readonly prepareModule: NonNullable<CompilerOptions["prepareModule"]>;
 }
 export async function compileProject(
@@ -1046,7 +1051,7 @@ export async function compileProject(
         js[key(relativeKey(path))] = file.text;
       }
     }
-    native?.finish?.(project, runtimeImports?.edges ?? []);
+    native?.finish?.(project, runtimeImports?.edges ?? [], () => ledger.provenance(expanded));
     return { expanded, js, rounds };
   }
 }
