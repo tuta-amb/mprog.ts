@@ -89,9 +89,11 @@ export function verifyBoundaries(
 
 /** All helper binders are self-contained. Crucially the public type argument
  * appears at the original application site, not inside an invented function
- * where a type query (notably typeof this) could denote a different receiver. */
+ * where a type query (notably typeof this) could denote a different receiver.
+ * R supplies concrete context for result-only generic calls; A still infers
+ * the operand's structural subtype for the two directional checks below. */
 export const resultWitnessPrefix = (contract: string): string =>
-  `(function<R>() { return function<A extends R>(v:A): R { return v; }; })<(${contract})>()((`;
+  `(function<R>() { return function<A extends R>(v:R | A): R { return v; }; })<(${contract})>()((`;
 
 interface Range {
   readonly start: number;

@@ -38,8 +38,10 @@ Carry a private compiler-owned record for each expansion: original site and revi
 **Ordinary case.** Bind the expected type where it actually lives. For example, if the authentic result in a method is its polymorphic `this`, an erased, collision-free `type Expected = typeof this` at an equivalent **caller** location can witness it. Verify that alias against the originating `R` with the original call still in place. Then use the certified reference, not the contextual spelling, in a check-only native constrained identity application in the original expression slot:
 
 ```ts
-(function<A extends Expected>(value: A): Expected { return value; })(E)
+(function<A extends Expected>(value: Expected | A): Expected { return value; })(E)
 ```
+
+The concrete `Expected` arm gives a return-only generic call the same context as a native typed return. For example, `make<U>(): Set<U>` should infer `Set<string>` in a `Set<string>` result. The constrained `A` arm still lets TypeScript infer a richer operand without rejecting its extra fields. Neither arm is an assertion.
 
 At the actual rebound nodes certify **both** the generic constraint and the function return annotation against the authentic, caller-anchored `R`. The final seal needs the same check. Comparing the two generated occurrences to one another is insufficient. Inside this synthetic ordinary function, raw `typeof this` can mean the function's `any` receiver instead of the method's `this`; with `noImplicitThis: false` even both native relations against that incorrect target can pass. Reuse simple intrinsic or already-certified names without a new alias when safe. If no lexical site has the necessary type binders, owner and flow context, fail at the macro call; moving the type query to the top of a file is not a fallback.
 
