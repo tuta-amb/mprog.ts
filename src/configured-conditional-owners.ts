@@ -1,0 +1,175 @@
+/** Provenance for a comparison, not another conditional-type evaluator. */
+import type * as ts from "typescript/ast";
+import {
+  type Symbol as NativeSymbol,
+  ObjectFlags,
+  type Project,
+  SymbolFlags,
+  type Type,
+  TypeFlags,
+} from "typescript/sync";
+
+export function scalarEnvelope(p: Project) {
+  return [
+    p.checker.getStringType(),
+    p.checker.getNumberType(),
+    p.checker.getBooleanType(),
+    p.checker.getBigIntType(),
+    p.checker.getESSymbolType(),
+  ];
+}
+// Beyond a finite local projection, require matching scalar suppliers rather
+// than spending unbounded work expanding a user-generated type.
+const projectionLimit = 32;
+const parts = (t: Type) => (t.isUnionType() || t.isIntersectionType() ? t.getTypes() : [t]);
+
+export function conditionalOwners(
+  author: Project,
+  consumer: Project,
+  requireOwner: (s: NativeSymbol | undefined) => void,
+  retain: (before: NativeSymbol, after: NativeSymbol, scope: string) => void,
+  fail: (reason: string) => never,
+) {
+  const box = (t: Type) =>
+    consumer.checker.getApparentType(consumer.checker.getBaseTypeOfLiteralType(t)).getSymbol();
+  let all = false;
+  function remaining() {
+    if (!all) {
+      all = true;
+      for (const t of scalarEnvelope(consumer)) {
+        requireOwner(box(t));
+      }
+    }
+  }
+
+  // Compound operands may pass their native type arguments into a deeper
+  // relation. Only inspect direct slots. In particular, never enumerate a
+  // recursively growing object's properties to prove a conditional.
+  const projected = new Set<Type>();
+  function payload(t: Type) {
+    if (projected.has(t)) {
+      return;
+    }
+    projected.add(t);
+    if (t.isTypeReference()) {
+      const args = consumer.checker.getTypeArguments(t);
+      if (args.length > projectionLimit) {
+        remaining();
+        return;
+      }
+      for (const arg of args) {
+        if (arg.flags & TypeFlags.Primitive) {
+          requireOwner(box(arg));
+        } else {
+          remaining();
+          return;
+        }
+      }
+    } else if (
+      t.isMappedType() ||
+      t.flags & TypeFlags.InstantiableNonPrimitive ||
+      (t.isObjectType() && t.objectFlags & ObjectFlags.Instantiated)
+    ) {
+      remaining();
+    }
+    // Plain authored declarations keep their named dependencies in the normal walk.
+  }
+  type Shape = { names: readonly string[] | undefined; shallow: boolean };
+  const shapes = new Map<Type, Shape>();
+  function shape(t: Type) {
+    let view = shapes.get(t);
+    if (!view) {
+      const props = t.getProperties();
+      const named =
+        props.length <= projectionLimit &&
+        !t.getIndexInfos().length &&
+        !t.getCallSignatures().length &&
+        !t.getConstructSignatures().length &&
+        props.every((s) => t.getProperty(s.name) === s);
+      view = {
+        names: named ? props.map((s) => s.name) : undefined,
+        shallow:
+          named &&
+          consumer.checker.getTypeOfSymbol(props).every((v) => v.flags & TypeFlags.Primitive),
+      };
+      shapes.set(t, view);
+    }
+    return view;
+  }
+
+  const previous = new Map<NativeSymbol, { source: Type; members: Set<string> }>();
+  function selected(t: Type, views: readonly Shape[], opaque: boolean) {
+    const wrapper = box(t);
+    if (!wrapper) {
+      return;
+    }
+    if (opaque || views.some((s) => !s.names)) {
+      requireOwner(wrapper);
+      return;
+    }
+    let before = previous.get(wrapper);
+    if (!before) {
+      const original = author.checker.resolveName(wrapper.name, SymbolFlags.Type);
+      if (!original || consumer.checker.resolveName(wrapper.name, SymbolFlags.Type) !== wrapper) {
+        fail(`missing native boxed owner of ${wrapper.name}`);
+      }
+      before = { source: author.checker.getDeclaredTypeOfSymbol(original), members: new Set() };
+      previous.set(wrapper, before);
+    }
+    for (const view of views) {
+      for (const name of view.names ?? []) {
+        if (before.members.has(name)) {
+          continue;
+        }
+        before.members.add(name);
+        const a = before.source.getProperty(name);
+        const b = t.getProperty(name);
+        if (a && b) {
+          // An instantiated or mapped member can keep the same declaration
+          // while its inherited type argument changes. Retain the receiver's
+          // real heritage instead of treating an empty/synthetic owner as proof.
+          if (
+            (a.flags | b.flags) & SymbolFlags.Transient ||
+            !a.declarations.length ||
+            !b.declarations.length
+          ) {
+            requireOwner(wrapper);
+          }
+          retain(a, b, wrapper.name);
+        } else if (a || b) {
+          fail(`the native owner of ${wrapper.name}.${name} changed`);
+        }
+      }
+    }
+  }
+  return (n: ts.ConditionalTypeNode) => {
+    const [check, constraint] = consumer.checker.getTypeAtLocation([n.checkType, n.extendsType]);
+    const targets = parts(constraint);
+    const opaque = targets.some((t) => t.flags & TypeFlags.InstantiableNonPrimitive);
+    const views = targets
+      .filter((t) => t.isObjectType())
+      .map(shape)
+      .filter((s) => s.names?.length !== 0);
+    if (!opaque && !views.length) {
+      return;
+    }
+    for (const t of parts(check)) {
+      if (t.flags & TypeFlags.Primitive) {
+        selected(t, views, opaque);
+      } else if (t.isTypeParameter()) {
+        const bound = t.getConstraint();
+        if (bound && bound.flags & TypeFlags.Primitive) {
+          selected(bound, views, opaque);
+        } else if (opaque || views.some((s) => !s.shallow)) {
+          remaining();
+        } else {
+          for (const scalar of scalarEnvelope(consumer)) {
+            selected(scalar, views, false);
+          }
+        }
+      } else {
+        payload(t);
+      }
+    }
+  };
+}

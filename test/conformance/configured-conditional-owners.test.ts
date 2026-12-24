@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { type TestContext, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  config,
+  type DiskProject,
+  diskProject,
+  ok,
+  rejected,
+  tree,
+} from "../support/configured-project.ts";
+
+const tsc = fileURLToPath(new URL("./bin/tsc", import.meta.resolve("typescript/package.json")));
+const macro =
+  'import {seven} from "./seven.tmacro" with {type:"macro"};export const answer=seven();';
+const selection = 'export type Public = "foo" extends {readonly ambientFlag:true} ? 1 : 2;';
+
+function fixture(t: TestContext, author: string, ordinary: string) {
+  const f = diskProject(t);
+  f.write(
+    "src/seven.tmacro",
+    'import type {Quote} from "mprog.ts/meta";export function seven():Quote<number>{return quote {7};}',
+  );
+  f.write("tsconfig.json", config(["src/app.ts"], { types: ["edition"], typeRoots: ["./author"] }));
+  f.write("author/edition/index.d.ts", author);
+  f.write("node_modules/@types/edition/index.d.ts", ordinary);
+  return f;
+}
+function detached(f: DiskProject, out: string, proof: string, types = ["edition"]) {
+  const probe = f.write("consumer.mts", `import type * as P from "./${out}/app.js"; ${proof}`);
+  const cfg = f.write("consumer.json", {
+    compilerOptions: {
+      strict: true,
+      noEmit: true,
+      module: "nodenext",
+      lib: ["es2022"],
+      types,
+    },
+    files: [probe],
+  });
+  ok(f.node(tsc, "-p", cfg));
+}
+function witness(name: string, value: number) {
+  return `declare const actual:${name}; const expected:${value}=actual; const inhabitant:${name}=${value};`;
+}
+const yes = "interface String{readonly ambientFlag:true;}";
+const no = "interface String{readonly ambientFlag:false;}";
+const omitted = "interface String{readonly unrelatedFlag:true;}";
+for (const [caseName, author, ordinary, original, published] of [
+  ["selected member has another supplier", yes, no, 1, 2],
+  ["selected member disappears", yes, omitted, 1, 2],
+  ["selected member appears", omitted, yes, 2, 1],
+] as const) {
+  test(`structural conditional: ${caseName} cannot change the public branch`, (t) => {
+    const f = fixture(t, author, ordinary);
+    f.write("src/app.ts", `${macro}export type Public=7;`);
+    ok(f.mprog("build", "-p", f.cfg));
+    const before = tree(f.path("out"));
+    const receipt = tree(f.path(".mprog"));
+
+    f.write("src/app.ts", `${macro}${selection}${witness("Public", original)}`);
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", published));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+    assert.deepEqual(tree(f.path("out")), before);
+    assert.deepEqual(tree(f.path(".mprog")), receipt);
+  });
+}
+test("conditional types keep native literal, selected shared member and absent-member results without exposing the entire boxed String", (t) => {
+  const f = fixture(t, yes, no);
+  const publicTypes = `
+    export type True = "foo" extends "foo" ? 1 : 2;
+    export type False = "foo" extends "bar" ? 1 : 2;
+    export type Builtin = "foo" extends {readonly length:number} ? 1 : 2;
+    export type Absent = "foo" extends {readonly neverPresent:true} ? 1 : 2;
+    export type Map = Record<"field", 1>;
+    export type PlainTuple = ["foo"] extends ["foo"] ? 1 : 2;
+    type Literal="foo";
+    export type ViaLeft = Literal extends {readonly length:number} ? 1 : 2;
+    export type ViaRight = "foo" extends Literal ? 1 : 2;
+  `;
+  const proof = (ns: string) =>
+    `declare const observed:readonly [${ns}True,${ns}False,${ns}Builtin,${ns}Absent,${ns}Map["field"],${ns}ViaLeft,${ns}ViaRight,${ns}PlainTuple];const expected:readonly [1,2,1,2,1,1,1,1]=observed;`;
+  f.write("src/app.ts", `${macro}${publicTypes}${proof("")}`);
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", proof("P."));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", proof("P."));
+});
+test("a shared physical supplier can select either conditional branch", (t) => {
+  const f = fixture(t, omitted, yes);
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], { types: ["edition"], typeRoots: ["./node_modules/@types"] }),
+  );
+  for (const [source, value] of [
+    [yes, 1],
+    [no, 2],
+  ] as const) {
+    f.write("node_modules/@types/edition/index.d.ts", source);
+    f.write("src/app.ts", `${macro}${selection}${witness("Public", value)}`);
+    ok(f.mprog("build", "-p", f.cfg));
+    detached(f, "out", witness("P.Public", value));
+  }
+});
+
+test("an author override cannot silently fall back to a shared inherited member", (t) => {
+  const f = fixture(t, yes, "");
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], {
+      types: ["edition", "common"],
+      typeRoots: ["./author", "./node_modules/@types"],
+    }),
+  );
+  f.write(
+    "node_modules/@types/common/index.d.ts",
+    "interface SharedFlag{readonly ambientFlag:boolean;} interface String extends SharedFlag{}",
+  );
+  f.write("src/app.ts", `${macro}${selection}${witness("Public", 1)}`);
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 2), ["edition", "common"]);
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+
+for (const [label, body] of [
+  ["tuple operands", 'export type Public=["foo"] extends [{ambientFlag:true}]?1:2;'],
+  [
+    "nested native type arguments",
+    'export type Public=Promise<"foo"> extends Promise<{ambientFlag:true}>?1:2;',
+  ],
+  ["a scalar default", 'export type Public<T="foo">=T extends {ambientFlag:true}?1:2;'],
+  [
+    "an open target",
+    'type Test<T>="foo" extends T?1:2;export type Public=Test<{ambientFlag:true}>;',
+  ],
+  [
+    "a deferred comparison against a nested shape",
+    'interface Box<T>{v:T}type Test<T>=T extends Box<{ambientFlag:true}>?1:2;export type Public=Test<Box<"foo">>;',
+  ],
+  [
+    "a concrete application",
+    'type Test<T>=T extends {ambientFlag:true}?1:2;export type Public=Test<"foo">;',
+  ],
+] as const) {
+  test(`a structural conditional cannot hide changed boxed suppliers inside ${label}`, (t) => {
+    const f = fixture(t, yes, no);
+    f.write("src/app.ts", macro + body + witness("Public", 1));
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", 2));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+  });
+}
+
+for (const [label, heritage] of [
+  ["instantiated", "interface SharedFlag<T>{ readonly ambientFlag:T }"],
+  ["mapped", 'type SharedFlag<T>={readonly [K in "ambientFlag"]:T};'],
+] as const) {
+  test(`a shared ${label} member still needs the native arguments of its actual heritage`, (t) => {
+    const f = fixture(t, "type AmbientFlag=true;", "type AmbientFlag=false;");
+    const types = ["edition", "common"];
+    f.write(
+      "tsconfig.json",
+      config(["src/app.ts"], { types, typeRoots: ["./author", "./node_modules/@types"] }),
+    );
+    f.write(
+      "node_modules/@types/common/index.d.ts",
+      `${heritage}interface String extends SharedFlag<AmbientFlag>{}`,
+    );
+    f.write("src/app.ts", `${macro}export type Public=7;`);
+    ok(f.mprog("build", "-p", f.cfg));
+    const before = tree(f.path("out"));
+    const receipt = tree(f.path(".mprog"));
+    f.write("src/app.ts", macro + selection + witness("Public", 1));
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", 2), types);
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+    assert.deepEqual(tree(f.path("out")), before);
+    assert.deepEqual(tree(f.path(".mprog")), receipt);
+
+    // The same generic or mapped selection is publishable when both native
+    // programs actually instantiate it from the shared argument.
+    f.write(
+      "tsconfig.json",
+      config(["src/app.ts"], { types, typeRoots: ["./node_modules/@types"] }),
+    );
+    f.write("src/app.ts", macro + selection + witness("Public", 2));
+    ok(f.mprog("build", "-p", f.cfg));
+    detached(f, "out", witness("P.Public", 2), types);
+  });
+}
