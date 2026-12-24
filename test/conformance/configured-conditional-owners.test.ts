@@ -189,3 +189,186 @@ for (const [label, heritage] of [
     detached(f, "out", witness("P.Public", 2), types);
   });
 }
+
+const templateDomain = (prefix: string, value: boolean) =>
+  `interface String{readonly [k:\`${prefix}:\${string}\`]:${value}}`;
+const family = templateDomain("tag", true);
+const otherFamily = templateDomain("other", true);
+for (const [label, author, ordinary, probe, from, to] of [
+  ["a named member disappears", yes, omitted, '"ambientFlag"', 1, 2],
+  ["a named member appears", omitted, yes, '"ambientFlag"', 2, 1],
+  [
+    "a native template index no longer includes the literal",
+    family,
+    otherFamily,
+    '"tag:example"',
+    1,
+    2,
+  ],
+  ["a finite union loses one native key", yes, omitted, '"length"|"ambientFlag"', 1, 2],
+] as const) {
+  test(`primitive keyof membership: ${label}`, (t) => {
+    const f = fixture(t, author, ordinary);
+    f.write("src/app.ts", `${macro}export type Public=7;`);
+    ok(f.mprog("build", "-p", f.cfg));
+    const before = tree(f.path("out"));
+    const receipt = tree(f.path(".mprog"));
+    f.write(
+      "src/app.ts",
+      `${macro}export type Public=(${probe}) extends keyof string?1:2;${witness("Public", from)}`,
+    );
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", to));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+    assert.deepEqual(tree(f.path("out")), before);
+    assert.deepEqual(tree(f.path(".mprog")), receipt);
+  });
+}
+test("finite native keyof probes do not demand a member value, unrelated key, or template index value", (t) => {
+  const f = fixture(
+    t,
+    `${yes}${family}`,
+    `${no}interface String{readonly extra:13}${templateDomain("tag", false)}`,
+  );
+  const source = `
+    type Base=string;
+    type Keys=keyof Base;
+    type Name="ambientFlag";
+    export type Known=Name extends Keys?1:2;
+    export type Indexed="tag:example" extends keyof string?1:2;
+    export type Missing="neverPresent" extends Keys?1:2;
+    export type Finite=("length"|"includes") extends Keys?1:2;
+    export type Numeric=0 extends keyof string?1:2;
+    export type NumericString="0" extends keyof string?1:2;
+  `;
+  const proof = (prefix: string) =>
+    `declare const result:readonly [${prefix}Known,${prefix}Indexed,${prefix}Missing,${prefix}Finite,${prefix}Numeric,${prefix}NumericString];const actual:readonly [1,1,2,1,1,2]=result;`;
+  f.write("src/app.ts", macro + source + proof(""));
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", proof("P."));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", proof("P."));
+});
+test("an unprojected primitive keyof operand must not hide a different key set", (t) => {
+  const f = fixture(t, yes, omitted);
+  const test = 'export type Public=Extract<keyof string,"ambientFlag"> extends never?2:1;';
+  f.write("src/app.ts", macro + test + witness("Public", 1));
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 2));
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+
+test("parentheses around the sole authored keyof witness do not change its membership proof", (t) => {
+  const f = fixture(t, yes, no);
+  f.write(
+    "src/app.ts",
+    macro +
+      'type Base=string;export type Public=("ambientFlag") extends keyof (((Base)))?1:2;' +
+      witness("Public", 1),
+  );
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 1));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", witness("P.Public", 1));
+});
+test("an unrelated native keyof witness cannot certify an ambient/computed receiver", (t) => {
+  const f = fixture(t, "type AmbientBase=string;", "type AmbientBase=number;");
+  f.write(
+    "src/app.ts",
+    macro +
+      'type Decoy=keyof number;type Receiver=AmbientBase;export type Public="length" extends keyof Receiver?1:2;' +
+      witness("Public", 1),
+  );
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 2));
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+
+const computedReceivers = [
+  "string & {}",
+  '"foo" & {}',
+  "Identity<string>",
+  "Uppercase<string>",
+  `\`prefix\${string}\``,
+] as const;
+for (const receiver of computedReceivers) {
+  test(`a computed native scalar cannot hide a removed public key: ${receiver}`, (t) => {
+    const f = fixture(t, yes, omitted);
+    f.write(
+      "src/app.ts",
+      `${macro}type Identity<T>=T;export type Public="ambientFlag" extends keyof (${receiver})?1:2;${witness("Public", 1)}`,
+    );
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", 2));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+  });
+}
+test("a whole computed native key set cannot hide the change under Extract", (t) => {
+  const f = fixture(t, yes, omitted);
+  f.write(
+    "src/app.ts",
+    macro +
+      'export type Public=Extract<keyof (string & {}),"ambientFlag"> extends never?2:1;' +
+      witness("Public", 1),
+  );
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 2));
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+test("computed native key sets with the same scalar provider ignore unrelated globals", (t) => {
+  const f = fixture(t, "declare var irrelevant:13;", "declare var elsewhere:false;");
+  const types = ["edition", "common"];
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], { types, typeRoots: ["./author", "./node_modules/@types"] }),
+  );
+  f.write("node_modules/@types/common/index.d.ts", yes);
+  const exposed = computedReceivers
+    .map((r, i) => `export type P${i}="ambientFlag" extends keyof (${r})?1:2;`)
+    .join("\n");
+  const proof = (ns: string) =>
+    computedReceivers
+      .map((_, i) => `declare const a${i}:${ns}P${i}; const e${i}:1=a${i};`)
+      .join("\n");
+  f.write("src/app.ts", `${macro}type Identity<T>=T;${exposed}${proof("")}`);
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", proof("P."), types);
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", proof("P."), types);
+});
+
+test("native literal or reduced scalar keyof witnesses retain an unchanged named key", (t) => {
+  const f = fixture(t, yes, no);
+  const body =
+    'type Literal=keyof "text";export type Public="ambientFlag" extends Literal?1:2;export type Reduced="ambientFlag" extends keyof (string|never)?1:2;';
+  const check = (ns: string) =>
+    `declare const a:${ns}Public,b:${ns}Reduced;const p:1=a;const r:1=b;`;
+  f.write("src/app.ts", macro + body + check(""));
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", check("P."));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", check("P."));
+});
+test("an unresolved generic keyof receiver cannot hide a concrete scalar instantiation", (t) => {
+  const f = fixture(t, yes, omitted);
+  f.write(
+    "src/app.ts",
+    macro +
+      'type Check<T>="ambientFlag" extends keyof T?1:2;export type Public=Check<"foo">;' +
+      witness("Public", 1),
+  );
+  ok(f.native("--outDir", f.path("stock")));
+  detached(f, "stock", witness("P.Public", 2));
+  rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+});
+
+for (const operand of ["E.Text", "E"]) {
+  test(`heterogeneous enum keyof keeps the actual boxed member suppliers of ${operand}`, (t) => {
+    const f = fixture(t, yes, omitted);
+    const api = `declare global{interface Number{readonly ambientFlag:true}}enum E{Text="foo",Count=7}export type Public="ambientFlag" extends keyof ${operand}?1:2;`;
+    f.write("src/app.ts", macro + api + witness("Public", 1));
+    ok(f.native("--outDir", f.path("stock")));
+    detached(f, "stock", witness("P.Public", 2));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+  });
+}

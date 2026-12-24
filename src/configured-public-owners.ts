@@ -11,6 +11,7 @@ import {
   TypeFlags,
 } from "typescript/sync";
 import { conditionalOwners, scalarEnvelope } from "./configured-conditional-owners.ts";
+import { keyMembership } from "./configured-keyof-membership.ts";
 import { requireSourceFile } from "./native-project.ts";
 
 /** Only inspect instantiated value surfaces. A reference keeps real inferable
@@ -136,6 +137,7 @@ function references(
   declaration: ts.Node,
   globalKeys: (s: NativeSymbol) => void,
   conditional: (test: ts.ConditionalTypeNode) => void,
+  keys: ReturnType<typeof keyMembership>,
   definitions: Map<NativeSymbol, ts.TypeAliasDeclaration>,
 ) {
   const hidden = ts.isSourceFile(declaration)
@@ -317,6 +319,20 @@ function references(
     if (ts.isConditionalTypeNode(n)) {
       const source = operand(n.checkType);
       const target = operand(n.extendsType);
+      if (
+        closedScalar(source) &&
+        ts.isTypeOperatorNode(target) &&
+        target.operator === ts.SyntaxKind.KeyOfKeyword
+      ) {
+        const scalar = operand(target.type);
+        if (closedScalar(scalar) && keys.selected(source, target, scalar)) {
+          visit(source);
+          visit(scalar);
+          visit(n.trueType);
+          visit(n.falseType);
+          return;
+        }
+      }
       const scalarTuple = (t: ts.TypeNode) =>
         ts.isTupleTypeNode(t) && t.elements.every(closedScalar);
       if (!(scalarTuple(source) && scalarTuple(target))) {
@@ -343,6 +359,7 @@ function references(
           return;
         }
       }
+      keys.retain(n.type);
     }
     if (ts.isIndexedAccessTypeNode(n)) {
       // Bracket lookups have no declaration symbol. Ask the checker for the
@@ -439,12 +456,20 @@ export function verifyPublicOwners(
   const definitions = new Map<NativeSymbol, ts.TypeAliasDeclaration>();
   const collect = (d: ts.Node) =>
     pending.push(
-      ...references(consumer, d, (s) => wholeGlobals(s, false), conditional, definitions),
+      ...references(
+        consumer,
+        d,
+        (s) => wholeGlobals(s, false),
+        conditional,
+        selectedKey,
+        definitions,
+      ),
     );
   const sourceOf = (sf: ts.SourceFile) =>
     consumer.program.isSourceFileDefaultLibrary(sf)
       ? author.program.getSourceFile(sf.fileName)
       : producers.get(sf.fileName);
+  const selectedKey = keyMembership(author, consumer, sourceOf, (s) => pending.push(s), fail);
   const origins = new Map<string, { path: string | undefined; library: boolean }>();
   // Compare the members *selected* in both checkers. A still-loaded shared
   // declaration is not evidence that the producer selected it.
