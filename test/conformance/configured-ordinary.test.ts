@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ts from "typescript/ast";
@@ -150,20 +150,48 @@ test("ordinary package execution stays independent of its mapper implementation 
 });
 
 test("an ordinary external type branch cannot inject ambient types into otherwise retained app code through its build-only dependencies", (t) => {
-  const { f, pkg } = setup(t);
+  const { f, pkg, entry, values } = setup(t);
   pkg(
     "dual",
     meta +
       'import type {} from "../../src/build-only.js"; export function make():Quote<number>{return quote{1};}',
   );
-  f.write("src/build-only.ts", "declare global {type BuildNumber=number;} export {};");
-  f.write("src/app.ts", `${app} const privateProof:BuildNumber=answer;`);
+  const augmentation = "declare global {interface BuildProof {value:number;}} export {};";
+  const declaration = f.write("src/build-only.d.ts", augmentation);
+  f.write("src/app.ts", `${app} const privateProof:BuildProof={value:answer};`);
   ok(f.native("--noEmit"));
   const err = rejected(f.mprog("check", "-p", f.cfg), /ambient|build-only.*application/u);
-  assert.match(err, /build-only\.ts/u);
-  f.write("tsconfig.json", config(["src/app.ts", "src/build-only.ts"], { declaration: false }));
+  assert.match(err, /build-only\.d\.ts/u);
+
+  // Retain the declaration that actually supplies BuildProof. A package may
+  // resolve through a long Windows directory while the config uses its 8.3
+  // spelling; tsconfig.files must not introduce a second native source.
+  const checked = inspect(f, (p) => {
+    const stmt = p.program.getSourceFile(entry)?.statements.at(-1);
+    assert.ok(stmt && ts.isVariableStatement(stmt));
+    const type = stmt.declarationList.declarations[0].type;
+    assert.ok(type && ts.isTypeReferenceNode(type));
+    const declarations = p.checker.getSymbolAtLocation(type.typeName)?.declarations;
+    assert.equal(declarations?.length, 1);
+    const owner = declarations?.[0].resolve()?.getSourceFile().fileName;
+    assert.ok(owner);
+    assert.equal(realpathSync.native(owner), realpathSync.native(declaration));
+    return owner;
+  });
+  f.write("tsconfig.json", config(["src/app.ts", checked], { declaration: false }));
+  ok(f.native("--noEmit"));
   ok(f.mprog("build", "-p", f.cfg));
-  assert.ok(existsSync(f.path("out/build-only.js")));
+  assert.deepEqual(values("out"), [18, -99]);
+  const published = tree(f.path("out"));
+  assert.deepEqual(Object.keys(published).sort(), [".mprog-owner", "app.js"]);
+
+  // Equal bytes and a legal interface merge are not evidence that the
+  // package's original contribution survived the cut.
+  const decoy = f.write("other/build-only.d.ts", augmentation);
+  f.write("tsconfig.json", config(["src/app.ts", decoy], { declaration: false }));
+  ok(f.native("--noEmit"));
+  rejected(f.mprog("build", "-p", f.cfg), /build-only\.d\.ts: build-only ambient/u);
+  assert.deepEqual(tree(f.path("out")), published);
 });
 
 test("an ordinary alias cannot expose private mapped host types, but a same-named user type remains ordinary", (t) => {
