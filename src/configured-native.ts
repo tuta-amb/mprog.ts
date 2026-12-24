@@ -172,7 +172,7 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
   function open(
     overlays: readonly (readonly [string, string])[],
     view: "authoring" | "application" = "authoring",
-    declarationMaps = false,
+    maps: boolean | "host" = false,
   ) {
     const rows: [string, string][] = [];
     for (const [file, text] of overlays) {
@@ -190,9 +190,9 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
       rows.push([sf.fileName, text]);
     }
     const cut = view === "application" && ordinaryRoots.length !== roots.length;
-    if (declarationMaps) {
-      // This sibling is for native ownership proof only. Reset inherited
-      // external map locations so the mapper can identify authored names.
+    if (maps) {
+      // Private native ownership witnesses only. Reset inherited map routes
+      // so both declaration and build-helper proofs locate authored files.
       const parsed = originalConfig();
       const own = parsed.compilerOptions;
       rows.push([
@@ -202,8 +202,15 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
           ...(cut ? { files: ordinaryRoots, include: [] } : {}),
           compilerOptions: {
             ...(own && typeof own === "object" ? own : {}),
-            declaration: true,
-            declarationMap: true,
+            ...(maps === "host"
+              ? { sourceMap: true, inlineSourceMap: false, inlineSources: false }
+              : {
+                  declaration: true,
+                  declarationMap: true,
+                  // Native declaration-map coordinates exclude the encoding BOM.
+                  // The public emit keeps the user's setting.
+                  emitBOM: false,
+                }),
             sourceRoot: null,
             mapRoot: null,
           },

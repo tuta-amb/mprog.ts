@@ -129,6 +129,9 @@ modules, with native live bindings, cycles and exceptions. Local TypeScript help
 run their checked JavaScript emit, including through directory symlinks. If Node
 would collapse two different TypeScript sources into one module, use one import
 path or enable `preserveSymlinks` in TypeScript and `--preserve-symlinks` in Node.
+Native `rewriteRelativeImportExtensions` works for local helper edges; one emitted
+specifier cannot identify two different checked modules. Rewriting external
+executable edges is not supported by this profile.
 For a package selected by custom conditions, start Node with the same conditions
 as the TypeScript project. CommonJS, default exports, top-level `await`, dynamic
 `import()` and `require()` in these helpers aren’t supported.

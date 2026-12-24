@@ -10,12 +10,19 @@ import {
   isBuiltin,
   type ModuleHooks,
   registerHooks,
+  SourceMap,
 } from "node:module";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import * as ts from "typescript/ast";
-import { type API, ModuleKind, type Project } from "typescript/sync";
+import {
+  type API,
+  type EmitOutputFile,
+  ModuleKind,
+  type Project,
+  type Snapshot,
+} from "typescript/sync";
 import { namedValues } from "./configured-ambient-profile.ts";
 import { verifyImportConditions } from "./configured-conditions.ts";
 import { type HostLinkSource, verifyHostLink } from "./configured-host-link.ts";
@@ -165,9 +172,16 @@ function unionNames(a: Selection | undefined, b: Selection) {
   }
   return a && b ? [...new Set([...a, ...b])].sort() : null;
 }
-function staticEdges(api: API, path: string, text: string, at: string) {
-  using parsed = api.createSourceFile(path, text);
-  const edges = new Map<string, Selection>();
+function staticEdges(
+  api: API,
+  path: string,
+  text: string,
+  at: string,
+  locate?: (spec: ts.StringLiteralLikeNode) => ts.StringLiteralLikeNode,
+) {
+  // Native map offsets exclude the optional UTF-8 BOM in emitted text.
+  using parsed = api.createSourceFile(path, text.replace(/^\uFEFF/u, ""));
+  const edges = new Map<string, { names: Selection; owners: Set<ts.StringLiteralLikeNode> }>();
   function visit(n: ts.Node, inFunction = false) {
     // Native require(ESM) has a different return value for the special
     // module.exports export. Do not accept that compatibility namespace.
@@ -205,7 +219,12 @@ function staticEdges(api: API, path: string, text: string, at: string) {
         reject(at, "unsupported ordinary ESM import attributes or module specifier");
       }
       const name = n.moduleSpecifier.text;
-      edges.set(name, unionNames(edges.get(name), namedValues(n) ?? null));
+      const prior = edges.get(name);
+      const owners = prior?.owners ?? new Set();
+      if (locate) {
+        owners.add(locate(n.moduleSpecifier));
+      }
+      edges.set(name, { names: unionNames(prior?.names, namedValues(n) ?? null), owners });
     }
     n.forEachChild((child) =>
       visit(child, inFunction || (ts.isFunctionLike(n) && !ts.isComputedPropertyName(child))),
@@ -213,6 +232,63 @@ function staticEdges(api: API, path: string, text: string, at: string) {
   }
   visit(parsed.sourceFile);
   return edges;
+}
+
+/** The native JS map must identify the exact two endpoints of the actual
+ * authored import/export literal, never merely a nearby mapping or a guessed
+ * filename extension. Keep the base checker's own module-specifier node. */
+function rewrittenImports(
+  source: ts.SourceFile,
+  path: string,
+  file: EmitOutputFile | undefined,
+  at: string,
+) {
+  if (!file?.sourceFileName || resolve(file.sourceFileName) !== resolve(source.fileName)) {
+    return reject(at, "missing native source-map owner for rewritten ordinary helper imports");
+  }
+  const map = new SourceMap(JSON.parse(file.text));
+  const { file: product, sources, sourceRoot } = map.payload;
+  const [label] = sources;
+  if (
+    product !== basename(path) ||
+    sources.length !== 1 ||
+    !label ||
+    sourceRoot ||
+    isAbsolute(label) ||
+    resolve(dirname(path), label) !== resolve(source.fileName)
+  ) {
+    return reject(at, "native rewrite map does not identify the checked ordinary helper");
+  }
+  const imports = new Map(
+    source.imports
+      .filter(
+        (n): n is ts.StringLiteralLikeNode =>
+          ts.isStringLiteralLikeNode(n) &&
+          (ts.isImportDeclaration(n.parent) || ts.isExportDeclaration(n.parent)),
+      )
+      .map((n) => [n.getStart(), n]),
+  );
+  function original(spec: ts.StringLiteralLikeNode, offset: number) {
+    const where = spec.getSourceFile().getLineAndCharacterOfPosition(offset);
+    const point = map.findEntry(where.line, where.character);
+    if (
+      "originalSource" in point &&
+      point.originalSource === label &&
+      point.generatedLine === where.line &&
+      point.generatedColumn === where.character
+    ) {
+      return source.getPositionOfLineAndCharacter(point.originalLine, point.originalColumn);
+    }
+  }
+  return function locate(spec: ts.StringLiteralLikeNode) {
+    const start = original(spec, spec.getStart());
+    const end = original(spec, spec.end);
+    const found = start === undefined ? undefined : imports.get(start);
+    if (!found || found.end !== end) {
+      return reject(at, `no exact native import owner for emitted edge ${spec.text}`);
+    }
+    return found;
+  };
 }
 
 /** No module is evaluated during plan/preflight. Exact checked local
@@ -226,6 +302,7 @@ export class ConfiguredHostLoader implements Disposable {
   readonly #api: API;
   readonly #project: Project;
   #hooks: ModuleHooks | undefined;
+  #mapProof: Snapshot | undefined;
   #bytes = 0;
   constructor(session: ConfiguredSession) {
     this.#session = session;
@@ -381,7 +458,13 @@ export class ConfiguredHostLoader implements Disposable {
     }
     return direct;
   }
-  #link(spec: ts.StringLiteralLikeNode, origin: string, at: string, names: Selection): Link {
+  #link(
+    spec: ts.StringLiteralLikeNode,
+    origin: string,
+    at: string,
+    names: Selection,
+    emitted = spec.text,
+  ): Link {
     const { program } = this.#project;
     if (isBuiltin(spec.text)) {
       const builtin = this.#resolve(spec.text, origin, at);
@@ -395,6 +478,9 @@ export class ConfiguredHostLoader implements Disposable {
         return reject(at, "ordinary local modules need an actual native relative ESM edge");
       }
       return this.#local(target, at);
+    }
+    if (emitted !== spec.text) {
+      return reject(at, "native extension rewriting of an external executable edge is unsupported");
     }
     const url = this.#resolve(spec.text, origin, at, names);
     if (!url.startsWith("file:")) {
@@ -433,7 +519,9 @@ export class ConfiguredHostLoader implements Disposable {
     }
     if (
       this.#observe(source.fileName) === null ||
-      this.#read(source.fileName) !== source.originalText
+      // Native source coordinates describe decoded text. Observations above
+      // retain the exact file bytes, including a possible UTF-8 encoding BOM.
+      this.#read(source.fileName).replace(/^\uFEFF/u, "") !== source.originalText
     ) {
       return reject(at, `native checked source revision changed: ${source.fileName}`);
     }
@@ -447,10 +535,16 @@ export class ConfiguredHostLoader implements Disposable {
     // This is private build-time JS, never an application product. A hosted
     // public map route need not make an otherwise valid helper unexecutable.
     const selected = [source.fileName];
-    using localMap = hostedMapDelimiter(this.#project, selected)
-      ? this.#session.open([], "authoring", true)
-      : undefined;
-    const emitter = localMap ? this.#session.select(localMap).program : program;
+    const rewrites = this.#project.parsedCommandLine.options.rewriteRelativeImportExtensions;
+    let emitter = program;
+    if (rewrites || hostedMapDelimiter(this.#project, selected)) {
+      this.#mapProof ??= this.#session.open([], "authoring", "host");
+      emitter = this.#session.select(this.#mapProof).program;
+    }
+    const owner = emitter.getSourceFile(source.fileName);
+    if (owner?.fileName !== source.fileName || owner.originalText !== source.originalText) {
+      return reject(at, "native selected emit changed its checked source owner");
+    }
     const emit = emitter.getJavaScriptEmit(selected);
     const js = [...emit.outputFiles].filter(
       ([path, f]) =>
@@ -460,21 +554,32 @@ export class ConfiguredHostLoader implements Disposable {
       return reject(at, `no exact native ESM output for ${source.fileName}`);
     }
     const [path, file] = js[0];
-    const checked = staticEdges(this.#api, path, file.text, at);
+    const locate = rewrites
+      ? rewrittenImports(
+          source,
+          path,
+          [...emit.outputFiles].find(([name]) => name === `${path}.map`)?.[1],
+          at,
+        )
+      : undefined;
+    const checked = staticEdges(this.#api, path, file.text, at, locate);
     const module = this.#remember(url, file.text, at, source);
     // Native output decides which imports remain. A supported emitted edge
     // must have an actual matching checked source import, never a guessed
     // sibling output or a TS path-only alias.
-    for (const [specifier, names] of checked) {
-      const candidates = source.imports.filter(
-        (n): n is ts.StringLiteralLikeNode => ts.isStringLiteralLikeNode(n) && n.text === specifier,
-      );
+    for (const [specifier, { names, owners }] of checked) {
+      const candidates = locate
+        ? [...owners]
+        : source.imports.filter(
+            (n): n is ts.StringLiteralLikeNode =>
+              ts.isStringLiteralLikeNode(n) && n.text === specifier,
+          );
       if (candidates.length === 0) {
         return reject(at, `native emit introduced or rewrote unsupported edge ${specifier}`);
       }
       let link: Link | undefined;
       for (const candidate of candidates) {
-        const current = this.#link(candidate, source.fileName, at, names);
+        const current = this.#link(candidate, source.fileName, at, names, specifier);
         if (link && (link.url !== current.url || link.local !== current.local)) {
           return reject(at, "ambiguous native ordinary edge");
         }
@@ -628,7 +733,12 @@ export class ConfiguredHostLoader implements Disposable {
     };
   }
   [Symbol.dispose]() {
-    this.#hooks?.deregister();
-    this.#hooks = undefined;
+    try {
+      this.#hooks?.deregister();
+    } finally {
+      this.#hooks = undefined;
+      this.#mapProof?.dispose();
+      this.#mapProof = undefined;
+    }
   }
 }
