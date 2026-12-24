@@ -126,6 +126,16 @@ function privateAliases(
   }
   return hidden;
 }
+// A closed scalar spelling cannot inspect a boxed primitive's ambient members.
+function closedScalar(n: ts.TypeNode): boolean {
+  return (
+    ts.isKeywordTypeNode(n) ||
+    ts.isLiteralTypeNode(n) ||
+    (ts.isParenthesizedTypeNode(n) && closedScalar(n.type)) ||
+    (ts.isUnionTypeNode(n) && n.types.every(closedScalar))
+  );
+}
+
 function references(
   p: Project,
   declaration: ts.Node,
@@ -138,6 +148,7 @@ function references(
   const names: ts.Node[] = [];
   const implicit: ts.Node[] = [];
   const exposed: ts.Node[] = [];
+  let keySites = 0;
   const symbols: (NativeSymbol | undefined)[] = [];
   function operand(node: ts.TypeNode, unwrapReadonly = false) {
     // Normalize transparent, native-bound spelling only at an existing
@@ -164,6 +175,94 @@ function references(
       break;
     }
     return n;
+  }
+  function passiveMappedKey(use: ts.TypeReferenceNode) {
+    let arg: ts.TypeNode = use;
+    while (ts.isParenthesizedTypeNode(arg.parent)) {
+      arg = arg.parent;
+    }
+    const parent = arg.parent;
+    let scope: ts.TypeReferenceNode | ts.ImportTypeNode | ts.MappedTypeNode;
+    if (
+      (ts.isTypeReferenceNode(parent) || ts.isImportTypeNode(parent)) &&
+      parent.typeArguments?.includes(arg)
+    ) {
+      scope = parent;
+    } else if (
+      ts.isTypeParameterDeclaration(parent) &&
+      parent.constraint === arg &&
+      ts.isMappedTypeNode(parent.parent)
+    ) {
+      scope = parent.parent;
+    } else {
+      return false;
+    }
+    const body = operand(use);
+    if (body === use || !closedScalar(body)) {
+      return false;
+    }
+    const [map, key] = p.checker.getTypeAtLocation([scope, use]);
+    if (!map.isMappedType() || map.getConstraintType() !== key || map.getNameType()) {
+      return false;
+    }
+    // Look through the native instantiation to its actual source. A reduced
+    // constraint/template alone cannot tell an ambient conditional from a
+    // literal. Admit only [P in K]: V, without interpreting a type program.
+    const declarations = map.getSymbol()?.declarations;
+    const origin = declarations?.length === 1 ? declarations[0].resolve() : undefined;
+    if (
+      !origin ||
+      !ts.isMappedTypeNode(origin) ||
+      origin.nameType ||
+      !origin.type ||
+      !origin.typeParameter.constraint
+    ) {
+      return false;
+    }
+    if (ts.isMappedTypeNode(scope)) {
+      return (
+        scope === origin &&
+        origin.typeParameter.constraint === arg &&
+        closedScalar(operand(origin.type))
+      );
+    }
+    const declaration = origin.parent;
+    const name = ts.isTypeReferenceNode(scope) ? scope.typeName : scope.qualifier;
+    const binding = name && p.checker.getSymbolAtLocation(name);
+    const target =
+      binding &&
+      (binding.flags & SymbolFlags.Alias ? p.checker.getAliasedSymbol(binding) : binding);
+    if (
+      !target ||
+      !ts.isTypeAliasDeclaration(declaration) ||
+      declaration.type !== origin ||
+      target !== p.checker.getSymbolAtLocation(declaration.name)
+    ) {
+      return false;
+    }
+    const actual = (node: ts.TypeNode) => {
+      if (!ts.isTypeReferenceNode(node) || node.typeArguments?.length) {
+        return;
+      }
+      const param = p.checker.getSymbolAtLocation(node.typeName)?.declarations[0]?.resolve();
+      if (param && ts.isTypeParameterDeclaration(param) && param.parent === declaration) {
+        const index = declaration.typeParameters?.indexOf(param) ?? -1;
+        return scope.typeArguments?.[index];
+      }
+    };
+    if (actual(origin.typeParameter.constraint) !== arg) {
+      return false;
+    }
+    const value = actual(origin.type);
+    return (
+      closedScalar(origin.type) ||
+      !!(
+        value &&
+        value !== arg &&
+        closedScalar(operand(value)) &&
+        p.checker.getTypeAtLocation(value) === map.getTemplateType()
+      )
+    );
   }
   function projectedOperands(node: ts.TypeNode, receiver: Type): readonly ts.Node[] | undefined {
     const n = operand(node, true);
@@ -251,6 +350,15 @@ function references(
       visit(n.indexType);
       return;
     }
+    if (
+      definitions.size &&
+      ts.isTypeReferenceNode(n) &&
+      !n.typeArguments?.length &&
+      passiveMappedKey(n)
+    ) {
+      keySites++;
+      return;
+    }
     if (ts.isQualifiedName(n)) {
       names.push(n.right);
       return;
@@ -298,7 +406,7 @@ function references(
       : type.getSymbol();
     symbols.push(type.getAliasSymbol(), owner);
   }
-  symbols.push(...boxedSuppliers(p, exposed, names.length + implicit.length));
+  symbols.push(...boxedSuppliers(p, exposed, names.length + implicit.length + keySites));
   return symbols;
 }
 
