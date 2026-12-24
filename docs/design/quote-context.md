@@ -1,16 +1,13 @@
-# Preserve a quote's native contextual type
+# Preserve a quote's native construction context
 
-**Open Stage C release hold.** These probes are not a shipped guarantee and are
-not an implementation proposal by themselves. The result ABI's already-checked
-public contract must not be confused with a contextual type used to construct a
-quote.
+**Open Stage C release hold.** This is a design proposal and a set of native
+TDD gates, not a shipped guarantee. The public macro result witness is necessary
+but cannot recover the context in which an earlier quote was constructed.
 
 ## Native evidence (TypeScript 7.1.2)
 
-A builder can first construct a rich typed quote and then return it as a narrower
-`Quote<T>`. The covariance is ordinary TypeScript. The existing result witness
-and final assertion use only the narrow return type. They can consequently
-recontextualize the literal's own method receiver and reject the valid body.
+A builder can first construct a rich quote and return it as a narrower
+`Quote<T>`. Ordinary TS accepts the covariance:
 
 ```ts
 export function row(): Quote<{ read(): number }> {
@@ -21,118 +18,216 @@ export function row(): Quote<{ read(): number }> {
 }
 ```
 
-Native authoring accepts it. Ordinary TypeScript with a pretyped local object
-accepts the corresponding function, executes `42`, and emits a declaration
-whose detached consumer cannot access `inner`. The actual C CLI rejects it
-with TS2339. The accompanying TDD fixtures also reproduce a private primitive
-type alias shadowed in the caller and an extra contextual callback omitted from
-the public type. User-authored `satisfies` with the correct application-side
-rich type is a positive control, not a blanket workaround for the compiler.
+Native authoring and a stock typed-local implementation accept it. Runtime is
+42, while a detached declaration consumer cannot access `inner`. The C CLI
+rejects with TS2339. Two more real failures cover a host primitive type alias
+shadowed at the call site and an extra contextual callback (TS7006).
 
-Neither the constrained result witness nor the concrete overload solves this:
-they correctly present the public type. Native erased alternatives
-`satisfies unknown`, `satisfies {}`, `satisfies object`, const assertions, a
-non-null assertion, a comma expression and a dead conditional arm do not
-preserve the original native method receiver. An extra contextual callback can
-also acquire implicit any. A plain assertion to a wider type is not an
-independent directional proof.
+The defect can also be silent:
 
-Copying the authored annotation can be incorrect even if it prints cleanly:
-`type Host = number` is an author-stage declaration. A caller's `Host` may
-denote `string`, and the compiler correctly rejects an explicitly authored
-stage-one `satisfies { inner: Host; ... }`. Do not bypass that check by inserting
-the same text automatically. A native inferred contextual object type can
-also differ from the authored target. A zero-error checker query at one point,
-or a type display observed after semantic checking, does not establish that
-all its inner expressions were checked in the wanted context.
+| Native control | Observed C CLI behavior |
+| --- | --- |
+| Construct under `Quote<{inner?:number;read():string}>`, infer a required `inner`, then return the required public type. The method calls a reflected residual macro on `this.inner`. | Author's native selected type argument is `number \| undefined`. The real emitted application instead reflects `number`, despite no diagnostics. |
+| Construct under `Quote<{read(x:string):string}>` with a captured overloaded `pick`, then return public `{read(x:"m"):string}`. | Author selects the native string overload (returns "B"); final native source selects the literal overload (returns "A"). Both programs check. |
+| Construct without a contextual type: `const q=quote{~{make}()}` for `make:<T>()=>T`; assert that opaque quote to `Quote<string>` in the builder. | Author's actual inferred payload is unknown, but actual CLI re-infers the call as string under the later public result and accepts. The build-time assertion did not prove that output. The ordinary generic Set factory likewise changes Set<unknown> to Set<string>, without a user-authored runtime cast. |
+| Construct a literal with a rich inferred payload, then splice it. The extra properties can be selected by later quoted syntax. | The real rich splice prints number:99 instead of union:99; a disjoint public {extra:number} also loses the union observation. C-only hides extra (TS2339), while direct satisfies C rejects the same extra (TS2353). Explicit authenticated C/I-shaped syntax is the native control. |
 
-## Required proof boundary
+Neither the old constrained result witness nor the concrete overload supplies
+the missing proof. `E satisfies unknown`, `satisfies {}`, `satisfies object`,
+const assertions, non-null, comma, a dead conditional arm and an untyped identity
+call do not reliably preserve native receiver context; an omitted contextual
+callback may acquire implicit any. A plain assertion cannot prove assignability.
+Blind context retries based on diagnostics cannot catch the silent cases.
 
-Preserve two separate things:
+## Three authentic types, not one
 
-1. The authentic construction context of an authored expression quote.
-2. The authentic public instantiated result type at the application site.
+For each *authored expression quote occurrence*, retain three distinct native
+facts where applicable:
 
-Investigate extending the existing quote/type-witness machinery rather than
-adding another type serializer or changing TypeScript's inference rules:
+- **C**, the construction target: the payload of the canonical contextual
+  `Quote<C>` on the driver-owned projected quote-helper call, obtained from
+  `checker.getContextualType`. The genuine absence of C is its own state, not
+  unknown, never, the inferred payload, or an empty object.
+- **I**, the inferred regular payload: the helper's actual native, resolved
+  type argument T (from its checked signature), not the annotated return type,
+  nor a type printed from a fresh object literal. I may have more fields,
+  narrower properties and different signatures than C. Check the real helper
+  and canonical Quote declaration; if these identities or the native context
+  cannot be established, fail closed.
+- **P**, the instantiated public result of the application-facing macro
+  call, already authenticated by the result ABI. P is not construction
+  metadata and can differ from C and I.
 
-- `projection.ts` and `definition.ts` already own the authored native quote
-  view and coordinate spans. Use the native host checker here.
-- `type-recipe.ts`, `type-proof.ts` and `reflection-frame.ts` already carry
-  native type occurrences and replay them against authentic instantiated
-  caller types. Extend the origin model only when a contextual type really
-  requires a new origin; do not merely carry a string.
-- `CaptureLedger` in `capture.ts`, `capture-evidence.ts`, `generated-owners.ts`
-  and `compiler-selection.ts` preserve native binding/receiver facts and
-  relevant signatures. Reuse their declaration/owner reasoning rather than
-  inventing a parallel notion of receiver identity.
-- `runtime.ts` owns the opaque trees, composition and reflection adoption.
-  `compiler-proof.ts` already checks the independent directional result.
-  Use the existing overlay loop for native caller rechecks.
+The native body is checked under the actual author's context and lexical
+binding. Capture its observed receiver, contextual parameters, relevant
+declarations and overloads (including instantiated type arguments) that
+could change when reconstructed. C alone is not a certificate for those:
+in a native probe a contextual target with only optional `inner` omitted
+the literal's extra method. The original quote inferred number for that
+method's `this.inner`, yet forcing `E as C` made it number or undefined.
+This is why the final native observations must be checked, even if both
+types and all diagnostics look plausible.
 
-* Identify the native projection's own quote-helper call and its body by
-  driver-owned ranges, not textual matching. Obtain the actual body context
-  and the resolved helper's instantiated payload from TypeScript; verify the
-  canonical Quote declaration. They need not be the same type.
-* For a proposed context witness, use native type-node construction and
-  binding. Establish type identity against the authentic original context or
-  an equally checked native replacement in a **single checker** at the same
-  lexical/inference site. Preserve the native receiver, contextual parameter
-  and overload/declaration observations in the real body. In particular,
-  validate a proposed `satisfies` context natively rather than assuming it
-  preserves the previous inferred type. Do not introduce an executable helper.
-* Reify names only with the existing binding provenance. For a genuinely
-  closed primitive alias, native reification may use its intrinsic type rather
-  than the alias name. For instantiated generic contexts use the existing
-  reflected argument recipes and host-call lifetime/substitution evidence.
-  A named/nominal type whose declaration cannot be represented in the caller
-  must fail rather than bind to a same-spelled or merely assignable type.
-  The TDD negative declares a host private-branded class as an implicit
-  contextual callback parameter; native authoring accepts the quote, but
-  the caller owns a distinct identically named class with a different brand.
-  The eventual failure should identify the inaccessible contextual type.
-  Implicit native library types (such as array/tuple forms) also need the
-  declaration proof, not just a scan for free identifier tokens. Avoid a
-  limited parallel grammar/checker.
-* Retain the proved context on the opaque **quote instance**, not a mutable
-  variable name or the enclosing builder's declared return type. Preserve the
-  type witness with existing runtime fragment cloning, splicing and
-  promotion across host calls. If a syntax fragment is discarded, do not force
-  or reify its hypothetical context. If a captured caller expression is used,
-  keep its existing capture/native contextual evidence rather than inventing
-  an author-stage context for it.
-* In the application proof view, bind and check the actual surviving fragment
-  with the authenticated construction context. Verify its uncast operand
-  independently against the authentic public result using the existing native
-  result obligation. Then emit the necessary ordinary erased context/type
-  boundary, recheck the actual source, preserve its native reference/flow
-  semantics and publish only the original public ABI. Never leave a
-  build-only import, type or runtime identity helper in the shipped program.
-* Use both the native editor projection and the build driver as witnesses.
-  A standalone editor should not have to know which narrower builder will
-  later return a quote in order to type-check its authored body.
+## Extend the existing proof machinery
 
-Whether the implementation needs an explicit context witness in every quote
-or only those whose native checked context differs must be decided by native
-probes. Do not retry arbitrary failed body syntax with a looser type, choose
-a context from the diagnostic wording, or add a special case for object
-literals with a property named `inner`.
+Do not design a second type serializer/checker:
 
-## Release gates beyond the red fixtures
+- `projection.ts` / `definition.ts` own the native authoring view. Identify
+  the actual helper/body using private driver ranges, not a lookalike name.
+- `type-recipe.ts`, `type-proof.ts`, `reflection-frame.ts` already transport
+  authenticated native type occurrences. Extend the origin model only for
+  necessary construction/inferred witnesses; do not ship display strings.
+- `CaptureLedger`, `capture-evidence.ts`, `generated-owners.ts`,
+  `compiler-selection.ts` supply declaration, owner, scope and selection
+  reasoning. Reuse their native evidence. Cross-checker Type.id equality
+  and matching type displays are not evidence. A captured formal callable's
+  selected overload belongs to its genuine native signature; establish its
+  corresponding selected caller signature and bound declaration, not an
+  overload number guessed from matching names.
+- `runtime.ts` owns immutable opaque quote instances, cloning, composition,
+  and reflection adoption. `compiler-proof.ts` owns the final independent
+  result obligation. Integrate into the existing overlay loop.
 
-Test closed and generic contextual object/function fragments, declaration
-aliases and shadowing, captured syntax, fresh actual object methods and
-function properties, nominal/private identity, nested/spliced/promoted
-expression fragments, discarded macros, native overload/receiver and
-contextual callback identity, wrong actual result, suppression boundaries,
-result widening and never flow. Use actual CLI + detached native declaration
-consumer + runtime execution. The existing owner/receiver and private binding
-negative cases must continue rejecting, and a caller's extra implementation
-properties must not leak through the public result.
+### Author-side witness
 
-This is a staging proof feature, not a reason to relax the ordinary result
-witness. The three negative public acceptance fixtures on the TDD branch
-remain release blockers until an independently reviewed implementation passes
-them. Explicit application-side `satisfies` is the verified current fallback
-when its type spelling is actually portable; it should not be required in
-ordinary use.
+Use native type-node construction (`NoTruncation`) in an appropriate neutral
+lexical scope to obtain candidates for C and I, and bind native peer witness
+nodes at the original lexical scope/statement-list context in a check-only
+author snapshot. Keep the authentic helper invocation unchanged. Reacquire
+its canonical contextual payload and inferred slot in that same checker.
+Certify candidates against those authentic types using the existing
+`retainsTypeIdentity` and genuine declaration anchors. Verify native
+diagnostics, not merely a recovered Type. Do not reconstruct unknown
+lexical positions or perturb initial helper inference to make a candidate pass.
+
+A finite candidate of neutral native syntax may expand a primitive alias
+`type Host = number` to number, so a caller's `Host = string` is irrelevant.
+Copying author annotation text would bypass staging: an explicitly authored
+stage-one use of build-only Host is correctly rejected. A named host-only
+alias may need a *native transparent-alias certificate* establishing that
+its expanded actual type is the same type and that no nominal owner is
+lost; do not relax `retainsTypeIdentity` globally or erase aliases by
+spelling. A host-local class's private brand cannot be recreated by a
+same-named or structurally similar caller declaration. Diagnose an
+unrepresentable nominal/inaccessible context.
+
+For an open contextual type, identify actual active builder type parameters
+by their native declaration and slot. Reuse the existing frame-slot
+reflection and host-call substitution recipes; no replacement of matching
+identifier text, new type evaluator, or arbitrary type-level interpolation.
+A signature-local generic T (including one shadowing the builder's T) is
+a local native binder, not a frame slot. Preserve its binding and scope.
+Implicit native library identities also need proof (e.g. arrays/tuples),
+not a free-name scan. If an open type depends on an inaccessible host helper,
+or the lexical/substitution evidence cannot be established, fail closed.
+
+### Quote instance and demand
+
+Store an immutable paired witness and native contextual observations on the
+opaque authored quote instance. Keep provenance per construction occurrence,
+not the enclosing variable, builder declaration or final rendered string.
+When an instance is nested/spliced/cloned, freshen its binders and keep the
+witness and its UTF-16 occurrence ranges attached to that exact fragment.
+Use existing lifetime/promotion/adoption machinery when a child exports a
+quote to its parent. A saved alias to an expired reflection frame must not
+gain another lifetime. A dormant, uninserted quote does not force or reify a hypothetical type
+witness. A visible syntax argument to a surviving macro still undergoes
+the existing native preflight, even if that macro later discards it. When
+that preflight needs contextual evidence to determine the real signature
+or reflected type arguments, check that evidence nonexecutingly; do not
+invoke a discarded child or emit a recipe only for dead application
+syntax.
+
+Captured caller syntax is different: keep its actual capture/context/native
+selection evidence. Do not attach an invented author context to it.
+
+### Caller overlay and emitted expression
+
+Check surviving instances in the receiving **private native overlay**, after
+the required child/residual expansions settle. Bind authenticated C and I
+at the actual output location and verify selected native facts on the real
+raw body, including receiver/owner, contextual callbacks, overload and type
+arguments and the surviving binding ledger. Preserve native staging order:
+a contextual residual call must see its correct native context before its
+builder is invoked.
+
+Use a finite set of candidates drawn solely from native authenticated
+types: ordinary bare expression; an erased C boundary with an outward I
+boundary; or an I context if the checker genuinely proves that it reproduces
+the original observations. Test native contextual facts, not whether a
+particular error disappears. A plausible representation when C is present
+is `((E as C) as I)`: the inner assertion can provide a contextual type
+without the fresh excess-property restriction of `satisfies C`, and the
+outer boundary restores the genuine richer inferred type for surrounding
+syntax. Neither assertion is evidence of compatibility. Another candidate
+may use an ordinary erased type expression when that faithfully preserves
+the native context. The exact eligible form is subject to native proof.
+
+Require independent directional checks of the actual **uncast** operand,
+then the native inferred type, then each boundary: raw E -> authentic regular
+I; I -> C (when C exists); I -> P (when this fragment is returned as the
+public macro result). Do not check the outer assertion against itself.
+Use the existing native structural-subtype/regular-type checks to avoid
+mistaking fresh-object excess checks for unsoundness; do not allow the
+inferred type used in the proof to change merely to satisfy the target.
+Use uncompromised native diagnostics, declaration identity, no error-recovery
+types, and recheck the actual final expression. For a nested fragment the
+outward I must already be available to its containing quote, not postponed
+until the public P seal. C and P may be different even when I is assignable to
+both; a direct C-to-P cast or a C-only splice can reject or hide valid
+members despite a sound underlying I.
+
+Absent C is not an excuse to infer from a new context. A later promised P
+must not turn an originally unknown return-only generic into string.
+Likewise, a genuine no-context fragment may remain bare only when the
+native observations and outward inferred result survive. Do not
+indiscriminately wrap a directly called never-returning expression, literal
+widening, method/callee reference, or captured expression: the existing
+native flow, receiver/value boundary and widening contracts still apply.
+No executable identity helper, build-only type import or synthetic brand
+may remain in the application.
+
+If no candidate both preserves all original contextual observations and
+satisfies the actual native proof, reject there with the contextual-witness
+location/provenance. Do not add a per-property context synthesizer,
+custom overload resolver, or special syntax based on which diagnostics
+were produced.
+
+## Initial implementation scope and release gates
+
+First independently certify closed C/I (including a native-proved primitive
+alias), actual contextual receivers/callbacks, the dual inferred/public
+boundaries including extra properties, and genuine no-context preservation
+or rejection. Extend to active export generic slots and nested/promoted
+fragments only through the existing native witnesses and reflection adoption.
+Preserve whole-quote ownership, signature-local binder shadowing, and native
+global/nominal declaration identity. An unsupported private named type, open
+helper-local context, or mixed excess-member context with no proved candidate
+stays an explicit HOLD/located failure, not a silently broadened feature.
+
+The actual TDD fixtures require editor/author acceptance, real CLI, native
+selected overload/type-argument evidence, a detached declaration consumer,
+and execution where appropriate. The explicit native C/I boundary controls
+must not leak hidden fields to the caller. Add positive generic T=string
+vs number contexts (including a signature-local T), child promotion,
+clone/splice with a disjoint public type, contextual callback and excess
+properties, and a dormant discarded quote; add wrong result/receiver,
+different overload with equal return, nominal shadow, changed generic
+slot, current suppression gates, and independent wrong-context cases.
+For generic scope, use a quote rendered under an active export's T whose
+contextual callback uses T even when P omits the callback. Invoke with both
+string and number. Add a separately declared `method<T>(x:T):T` inside that
+same contextual type and verify the local binder is not substituted from the
+active export's T. Repeat when a checked child builder creates the fragment
+and the parent later splices it; the child slot belongs to its actual
+instantiation, not the parent by name. Keep wrong explicit slot and expired
+saved-reflection negatives.
+Keep direct never flow, native literal widening, external callee/typeof
+reference semantics, and all capture/private-owner negatives. Run at least
+three independent review passes on design and eventual implementation.
+
+This is a quote-construction staging feature, not relaxation of the public
+result witness. The red acceptance fixtures remain release holds until a
+reviewed native implementation passes. Explicit portable application-stage
+context is the verified current workaround, not a requirement of the
+intended language.

@@ -5,6 +5,7 @@ import * as ast from "typescript/ast";
 import { API, ModuleKind, ModuleResolutionKind, type Program } from "typescript/sync";
 import { compileProject } from "../../src/api.ts";
 import { checkMacroDefinition } from "../../src/definition.ts";
+import { hostSources, openHostProject } from "../../src/host-project.ts";
 import { firstProject, requireSourceFile } from "../../src/native-project.ts";
 import { createProjectFileSystem } from "../../src/project-filesystem.ts";
 import { buildFixture } from "../support/build-fixture.ts";
@@ -2017,4 +2018,295 @@ test("an inaccessible host nominal context cannot adopt a same-spelled caller cl
   // Current TS2339/TS7006 are provisional false-context symptoms. A proper
   // transport remedy should diagnose the unavailable native contextual type
   // instead of silently binding to this unrelated class.
+});
+
+function withAuthorProject<T>(
+  files: Files,
+  inspect: (project: Pick<Project, "program" | "checker">, source: ast.SourceFile) => T,
+) {
+  const definitions = new Map(Object.entries(files).filter(([name]) => name.endsWith(".tmacro")));
+  using host = openHostProject(hostSources(definitions), "ops.tmacro");
+  assert.deepEqual(diagnostics(host.program), []);
+  return inspect(host, requireSourceFile(host.program, host.root.path));
+}
+function callsIn<T>(source: ast.SourceFile, select: (call: ast.CallExpression) => T | undefined) {
+  const matches: T[] = [];
+  function visit(n: ast.Node) {
+    const value = ast.isCallExpression(n) ? select(n) : undefined;
+    if (value !== undefined) {
+      matches.push(value);
+    }
+    n.forEachChild(visit);
+  }
+  visit(source);
+  return matches;
+}
+test("the captured overload inside a contextual quote must keep its original native selection", (t) => {
+  const signature = '{(x:"m"):"A";(x:string):"B"}';
+  const C = "{read(x:string):string}";
+  const I = '{read(x:string):"B"}';
+  const P = '{read(x:"m"):string}';
+  const E = "({read(x){return ~{pick}(x)}})";
+  const caller = `function pick(x:"m"):"A";function pick(x:string):"B";
+    function pick(x:string):"A"|"B"{return x==="m"?"A":"B"}
+    export const api=row(pick);console.log(api.read("m"));`;
+  function checkSelected(checker: Project["checker"], call: ast.CallExpression) {
+    const sig = checker.getResolvedSignature(call);
+    assert.equal(checker.isUnknownSignature(sig), false);
+    assert.equal(checker.getParameterType(sig, 0).id, checker.getStringType().id);
+    const result = checker.getReturnTypeOfSignature(sig);
+    assert.ok(result.isStringLiteralType());
+    assert.equal(result.value, "B");
+  }
+  for (const explicit of [true, false]) {
+    const q = explicit ? `quote{((${E} as ${C}) as ${I})}` : `quote{${E}} satisfies Quote<${C}>`;
+    const files = {
+      "main.ts": marked("row") + caller,
+      "ops.tmacro": `${meta}export function row(pick:Quote<${signature}>):Quote<${P}>{const q=${q};return q;}`,
+    };
+    withAuthorProject(files, ({ checker }, source) => {
+      const calls = callsIn(source, (n) => {
+        const sig = checker.getResolvedSignature(n);
+        const decl = sig.declaration?.resolve();
+        return decl && ast.isCallSignatureDeclaration(decl) ? n : undefined;
+      });
+      assert.equal(calls.length, 1);
+      checkSelected(checker, calls[0]);
+    });
+    const project = buildFixture(t, files);
+    const expanded = project.expand();
+    assert.equal(expanded.status, 0, expanded.stderr);
+    const emitted = declarations({ "main.ts": expanded.stdout }, ({ program, checker }) => {
+      checkSelected(checker, onlyCallTo(requireSourceFile(program, absolute("main.ts")), "pick"));
+    });
+    assert.deepEqual(
+      consume(emitted, 'import {api} from "./main.js";const s:string=api.read("m");'),
+      [],
+    );
+    assert.deepEqual(
+      consume(emitted, 'import {api} from "./main.js";api.read("q");').map((d) => d.code),
+      [2345],
+    );
+    const built = project.build();
+    assert.equal(built.status, 0, built.stderr);
+    const app = project.app();
+    assert.equal(app.status, 0, app.stderr);
+    assert.equal(app.stdout.trim(), "A");
+  }
+});
+
+const inspectQuote =
+  'import {getTypeArg,type Quote} from "mprog.ts/meta";export function inspect<T>(x:Quote<T>):Quote<string>{return quote{~{getTypeArg<T>().kind}}}';
+const inspectImport = 'import {inspect} from "./inspect.tmacro" with {type:"macro"};';
+const optionalContext = "{inner?:number;read():string}";
+const richInferred = "{inner:number;read():string;extra:number}";
+const richInspect = "({inner:42,read(){return inspect(this.inner)},extra:99})";
+function assertInspection(files: Files, optional: boolean) {
+  withAuthorProject(files, ({ checker }, source) => {
+    const selected = callsIn(source, (node) => {
+      const sig = checker.getResolvedSignature(node);
+      const decl = sig.declaration?.resolve();
+      return decl && ast.isFunctionDeclaration(decl) && decl.name?.text === "inspect"
+        ? sig
+        : undefined;
+    });
+    assert.equal(selected.length, 1);
+    const [arg] = checker.getTypeArgumentsForResolvedSignature(selected[0]);
+    assert.ok(arg);
+    if (!optional) {
+      assert.equal(arg.id, checker.getNumberType().id);
+      return;
+    }
+    assert.ok(arg.isUnionType());
+    assert.deepEqual(
+      arg
+        .getTypes()
+        .map((t) => t.id)
+        .sort(),
+      [checker.getNumberType().id, checker.getUndefinedType().id].sort(),
+    );
+  });
+}
+for (const [name, publicType, body, application, expected] of [
+  [
+    "required public method",
+    "{inner:number;read():string}",
+    "return q;",
+    "console.log(api.read(),api.inner);",
+    "union 42",
+  ],
+  [
+    "outward inferred extra property in a nested splice",
+    "string",
+    'return quote{~{q}.read()+":"+~{q}.extra};',
+    "console.log(api);",
+    "union:99",
+  ],
+  [
+    "disjoint public type",
+    "{extra:number}",
+    "return q;",
+    'const read=Reflect.get(api,"read");console.log(read.call(api),api.extra);',
+    "union 99",
+  ],
+] as const) {
+  test(`residual macro keeps the original optional context: ${name}`, (t) => {
+    for (const explicit of [true, false]) {
+      const construction = explicit
+        ? `quote{((${richInspect} as ${optionalContext}) as ${richInferred})}`
+        : `quote{${richInspect}} satisfies Quote<${optionalContext}>`;
+      const files = {
+        "inspect.tmacro": inspectQuote,
+        "ops.tmacro": `${meta}${inspectImport}export function row():Quote<${publicType}>{const q=${construction};${body}}`,
+        "main.ts": marked("row") + `export const api=row();${application}`,
+      };
+      assertInspection(files, true);
+      const run = buildFixture(t, files);
+      const built = run.build();
+      assert.equal(built.status, 0, built.stderr);
+      const app = run.app();
+      assert.equal(app.status, 0, app.stderr);
+      assert.equal(app.stdout.trim(), expected);
+      const expanded = run.expand();
+      assert.equal(expanded.status, 0, expanded.stderr);
+      const after = declarations({ "main.ts": expanded.stdout });
+      if (publicType === "{extra:number}") {
+        assert.deepEqual(
+          consume(after, 'import {api} from "./main.js";const n:number=api.extra;'),
+          [],
+        );
+        assert.deepEqual(
+          consume(after, 'import {api} from "./main.js";api.read();').map((d) => d.code),
+          [2339],
+        );
+      } else if (publicType === "{inner:number;read():string}") {
+        assert.deepEqual(
+          consume(
+            after,
+            'import {api} from "./main.js";const s:string=api.read();const n:number=api.inner;',
+          ),
+          [],
+        );
+        assert.deepEqual(
+          consume(after, 'import {api} from "./main.js";api.extra;').map((d) => d.code),
+          [2339],
+        );
+      } else {
+        assert.deepEqual(consume(after, 'import {api} from "./main.js";const s:string=api;'), []);
+      }
+    }
+  });
+}
+
+test("a C-only boundary loses the inferred extra property, and satisfies C rejects a legal fresh subtype", (t) => {
+  for (const [expression, diagnostic] of [
+    [`(${richInspect} as ${optionalContext})`, /TS2339.*extra/u],
+    [`(${richInspect} satisfies ${optionalContext})`, /TS2353.*extra/u],
+  ] as const) {
+    const run = buildFixture(t, {
+      "main.ts": marked("row") + "console.log(row());",
+      "inspect.tmacro": inspectQuote,
+      "ops.tmacro": `${meta}${inspectImport}export function row():Quote<string>{const q=quote{${expression}};return quote{~{q}.read()+":"+~{q}.extra};}`,
+    });
+    const built = run.build();
+    assert.equal(built.status, 1, built.stdout);
+    assert.match(built.stderr, diagnostic);
+  }
+});
+
+for (const [label, signature, publicType, factory] of [
+  ["unknown to string", "<T>()=>T", "string", "<T>():T=>42 as unknown as T"],
+  ["Set<unknown> to Set<string>", "<T>()=>Set<T>", "Set<string>", "<T>()=>new Set<T>()"],
+] as const) {
+  test(`a builder cast cannot retroactively supply a missing construction context: ${label}`, (t) => {
+    const files = {
+      "main.ts": marked("row") + `const factory=${factory};export const api=row(factory);`,
+      "ops.tmacro": `${meta}export function row(make:Quote<${signature}>):Quote<${publicType}>{const q=quote{~{make}()};return q as unknown as Quote<${publicType}>;}`,
+    };
+    withAuthorProject(files, ({ checker }, source) => {
+      const helperCalls = callsIn(source, (n) => {
+        const sig = checker.getResolvedSignature(n);
+        const decl = sig.declaration?.resolve();
+        return decl &&
+          ast.isFunctionDeclaration(decl) &&
+          decl.name?.text.startsWith("__tmacro_quote")
+          ? n
+          : undefined;
+      });
+      assert.equal(helperCalls.length, 1);
+      const quoteCall = helperCalls[0];
+      assert.equal(checker.getContextualType(quoteCall), undefined);
+      const [payload] = checker.getTypeArgumentsForResolvedSignature(
+        checker.getResolvedSignature(quoteCall),
+      );
+      assert.ok(payload);
+      const unknown = checker.getUnknownType();
+      if (publicType === "string") {
+        assert.equal(payload.id, unknown.id);
+      } else {
+        assert.ok(payload.isTypeReference());
+        assert.deepEqual(
+          checker.getTypeArguments(payload).map((t) => t.id),
+          [unknown.id],
+        );
+      }
+    });
+    const nativeBad = withNative(
+      {
+        "main.ts": `const factory=${factory};const captured=factory();const out:${publicType}=captured;`,
+      },
+      "main.ts",
+      ({ program }) => diagnostics(program),
+    );
+    assert.deepEqual(
+      nativeBad.map((d) => d.code),
+      [2322],
+    );
+    const run = buildFixture(t, files);
+    const built = run.build();
+    assert.equal(
+      built.status,
+      1,
+      "an unproved builder assertion must not let later public context change the constructed payload",
+    );
+  });
+}
+
+test("an excess method can have a different native receiver from its containing contextual target", (t) => {
+  const C = "{inner?:number}";
+  for (const explicit of [false, true]) {
+    const construction = explicit
+      ? `quote{((${richInspect} as ${C}) as ${richInferred})}`
+      : `quote{${richInspect}} satisfies Quote<${C}>`;
+    const files = {
+      "inspect.tmacro": inspectQuote,
+      "ops.tmacro": `${meta}${inspectImport}export function row():Quote<string>{const q=${construction};return quote{~{q}.read()};}`,
+      "main.ts": marked("row") + "console.log(row());",
+    };
+    // The original contextual helper and a forced C assertion are NOT
+    // interchangeable here, despite clean diagnostics and the same I shape.
+    assertInspection(files, explicit);
+    const run = buildFixture(t, files);
+    const built = run.build();
+    assert.equal(built.status, 0, built.stderr);
+    const app = run.app();
+    assert.equal(app.status, 0, app.stderr);
+    assert.equal(app.stdout.trim(), explicit ? "union" : "number");
+  }
+});
+
+test("a demanded no-context quote can keep unknown in a residual syntax argument without executing it", (t) => {
+  const files = {
+    "inspect.tmacro": inspectQuote,
+    "ops.tmacro": `${meta}${inspectImport}export function row(make:Quote<<T>()=>T>):Quote<string>{const q=quote{~{make}()};return quote{inspect(~{q})};}`,
+    "main.ts":
+      marked("row") +
+      'const factory=<T>():T=>{throw new Error("discarded syntax ran")};console.log(row(factory));',
+  };
+  const run = buildFixture(t, files);
+  const built = run.build();
+  assert.equal(built.status, 0, built.stderr);
+  const app = run.app();
+  assert.equal(app.status, 0, app.stderr);
+  assert.equal(app.stdout.trim(), "unknown");
 });
