@@ -40,17 +40,31 @@ interface Publication {
   readonly signal?: AbortSignal;
 }
 const declaration = (name: string) => /\.d\.[cm]?ts(?:\.map)?$/u.test(name);
+function productPath(path: string): string {
+  // Normalize directories only. A different product filename cannot inherit
+  // permission to replace an existing file, even on a folding volume.
+  return join(physicalPath(dirname(path), "output"), basename(path));
+}
 function prepare(
   state: ProjectOwnership,
   root: string,
   files: Publication["files"],
   mode: Publication["mode"],
 ) {
-  const previous = new Map(state.receipt?.files);
+  const previous = new Map<string, readonly [string, string]>();
+  for (const entry of state.receipt?.files ?? []) {
+    // The verified receipt can predate a directory's creation. Its original
+    // spelling may now resolve to a different spelling of that same directory.
+    const name = productName(below(root, productPath(join(root, entry[0]))));
+    if (previous.has(name)) {
+      throw new Error(`Duplicate owned output path: ${name}`);
+    }
+    previous.set(name, entry);
+  }
   const next = new Map<string, string>();
   const writes = new Map<string, string>();
   if (mode === "declarations") {
-    for (const [name, hash] of previous) {
+    for (const [name, [, hash]] of previous) {
       if (!declaration(name)) {
         next.set(name, hash);
       }
@@ -64,9 +78,7 @@ function prepare(
     ) {
       throw new Error(`Invalid native output path: ${absolute}`);
     }
-    // Normalize directories only. A different product filename cannot inherit
-    // permission to replace an existing file, even on a folding volume.
-    const target = join(physicalPath(dirname(absolute), "output"), basename(absolute));
+    const target = productPath(absolute);
     const name = productName(below(root, target));
     if (mode === "declarations" && !declaration(name)) {
       throw new Error(`Unexpected non-declaration output: ${name}`);
@@ -76,17 +88,23 @@ function prepare(
     }
     plainPath(root, target);
     const old = readRegular(target);
-    if (old !== undefined && previous.get(name) !== digest(old)) {
+    const priorHash = previous.get(name)?.[1];
+    if (old !== undefined && priorHash !== digest(old)) {
       throw new Error(`Output is unowned or modified: ${absolute}`);
     }
     const hash = digest(text);
     next.set(name, hash);
-    if (old === undefined || previous.get(name) !== hash) {
+    if (old === undefined || priorHash !== hash) {
       writes.set(name, text);
     }
   }
   const remove = [...previous.keys()].filter((name) => !next.has(name) && stat(join(root, name)));
-  return { writes, remove, receipt: nextReceipt(state, root, next) };
+  // Preserve the previous receipt's verified spelling for retained products;
+  // a no-op rebuild must not change its stamp just to normalize a directory.
+  const recorded = new Map(
+    [...next].map(([name, hash]) => [previous.get(name)?.[0] ?? name, hash]),
+  );
+  return { writes, remove, receipt: nextReceipt(state, root, recorded) };
 }
 interface Swap {
   target: string;

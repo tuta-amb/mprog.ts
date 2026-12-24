@@ -8,7 +8,7 @@ import {
   publishProjectOutputs,
   readProjectOwnership,
 } from "../../src/project-publication.ts";
-import { config, diskProject, ok, tree } from "../support/configured-project.ts";
+import { config, diskProject, ok, rejected, tree } from "../support/configured-project.ts";
 
 test("two native product spellings for a new directory remain publishable on the next build", (t) => {
   const f = diskProject(t);
@@ -116,8 +116,27 @@ if (process.platform === "win32") {
     );
     assert.throws(() => checkProjectOutputRoot(current, join(short, "other")), /relocation/iu);
     assert.deepEqual(tree(out), before);
-    await publish([[join(out, "main.js"), "updated"]]);
+    await publish([
+      [join(out, "main.js"), "updated"],
+      [join(out, "private.d.ts"), "declare type Yesterday=number;"],
+    ]);
     assert.equal(readFileSync(join(out, "main.js"), "utf8"), "updated");
     assert.equal(readFileSync(join(out, "private.js"), "utf8"), "mine");
+
+    // Both lexical spellings must hide the prior generation, not unrelated
+    // declarations, when native globs would otherwise admit stale ambient types.
+    f.write("vendor/out/private.d.ts", "declare type Today=number;");
+    f.write("src/main.ts", "const x:Yesterday=1; export const answer:Today=x;");
+    f.write("tsconfig.json", {
+      compilerOptions: { strict: true, types: [], noEmit: true },
+      include: ["src/*.ts", "build/out/*.d.ts", "vendor/out/*.d.ts"],
+    });
+    ok(f.native("--noEmit"));
+    const prior = tree(out);
+    for (const chosen of [selected, join(long, "tsconfig.json")]) {
+      const error = rejected(f.mprog("check", "-p", chosen), /2304[^\n]*Yesterday/u);
+      assert.doesNotMatch(error, /cannot find name ['"]Today/iu);
+      assert.deepEqual(tree(out), prior);
+    }
   });
 }
