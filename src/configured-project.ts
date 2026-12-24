@@ -27,6 +27,7 @@ import {
 import { type RuntimeEdge, type RuntimeProof, verifyRuntimeProof } from "./configured-runtime.ts";
 import { checkProjectOutputRoot, readProjectOwnership } from "./project-ownership.ts";
 
+import { guardHostedMapRoute } from "./source-map-address.ts";
 import { composeSourceMaps } from "./source-map-composition.ts";
 import { emitsSourceMaps, type MapProvenance } from "./source-map-provenance.ts";
 
@@ -410,6 +411,9 @@ export function planConfigured(
     const publishing = r.build && !noEmit;
     if (!conditionalSite && !publishing) {
       return;
+    }
+    if (candidate) {
+      guardHostedMapRoute(application);
     }
     const emitted = application.program.emitToString();
     diagnostics(emitted.diagnostics, application.program);

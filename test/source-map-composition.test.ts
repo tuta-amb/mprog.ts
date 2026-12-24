@@ -16,13 +16,13 @@ const donorText = "// 🦊 saved\r\nexport const n = 789;\r\n";
 const retained = "export const n = ";
 const expansion = `// generated\n${retained}789;\r\n`;
 
-function fixture(t: TestContext, options = {}) {
+function fixture(t: TestContext, options = {}, recipient = "a.ts") {
   const f = diskProject(t);
-  const aPath = f.write("src/a.ts", `\uFEFF${authored}`);
+  const aPath = f.write(`src/${recipient}`, `\uFEFF${authored}`);
   const bPath = f.write("src/deep/b.ts", donorText);
   f.write(
     "tsconfig.json",
-    config(["src/a.ts", "src/deep/b.ts"], {
+    config([`src/${recipient}`, "src/deep/b.ts"], {
       declarationDir: "out/types",
       declarationMap: true,
       sourceMap: true,
@@ -347,4 +347,20 @@ test("certificate validation decodes each potentially large original native text
   } finally {
     Reflect.deleteProperty(sf, "originalText");
   }
+});
+
+test("a local physical recipient with an escaped URL character may use an exact donor without a native map", (t) => {
+  const { rows, b, compose, product, products } = fixture(t, {}, "z@main.ts");
+  const absent = new Map([...products].filter(([, v]) => v.sourceFileName !== b));
+  const [path] = product("/z@main.js.map");
+  const data = JSON.parse(compose(rows, absent).get(path) ?? "");
+  const donor = data.sources.findIndex(
+    (label: string) => relative(fileURLToPath(new URL(label, pathToFileURL(path))), b) === "",
+  );
+  assert.notEqual(donor, -1);
+  assert.ok(
+    decode(data.mappings)
+      .flat()
+      .some((segment) => segment[1] === donor),
+  );
 });

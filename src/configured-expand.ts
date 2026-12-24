@@ -10,6 +10,7 @@ import {
   type RuntimeProof,
   verifyRuntimeImports,
 } from "./configured-runtime.ts";
+import { guardHostedMapRoute } from "./source-map-address.ts";
 import { emitsSourceMaps, type MapProvenance } from "./source-map-provenance.ts";
 import type { BuildSite } from "./worker-protocol.ts";
 
@@ -57,6 +58,7 @@ export async function evaluateConfigured(
           "Transporting a runtime dependency requires a verifiable JavaScript output plan.",
         );
       }
+      guardHostedMapRoute(p);
       const emit = p.program.emitToString();
       reportDiagnostics(emit.diagnostics, p.program);
       if (emit.emitSkipped) {

@@ -30,6 +30,8 @@ For an ordinary single-owner map, use the native owner and native source spellin
 
 Raw source names can contain spaces, percent signs, fragment characters and astral characters. Validate actual native source identity. For JavaScript maps use standard URL/path encoding of actual path segments when a literal percent or fragment would otherwise resolve incorrectly, never decode a guessed path into a different file. For locally navigable declaration maps preserve the native raw literal spelling when TypeScript resolves it correctly; applying JavaScript URL escaping can break native navigation. If the supported consumer cannot resolve the actual producer or its external trailer portably, diagnose that exact transformed mode. Do not claim successful debugger attribution or editor navigation on the strength of an internal coordinate lookup alone.
 
+Pinned TS 7.1.2 cannot join a source path containing a literal `#` (or `?` where legal) to an HTTP(S) `mapRoot`. A transformed publication that needs that native map gets a source-located diagnostic before native emit. Use a local map route or rename that source path. A delimiter above the configured source root, or in a non-emitting declaration input, is not part of the map route.
+
 ## Composition and limits
 
 Use a small pinned production mapping codec, e.g. `@jridgewell/sourcemap-codec@1.6.0`, after checking its package closure/license and API. It decodes and encodes standard segments; validate input shape, sorted generated coordinates, valid indices, integer ranges and canonical round-trip as appropriate instead of relying on permissive decoding. Keep generated line/column and native unmapped segments; never infer missing points by searching emitted text or generating characterwise maps.
