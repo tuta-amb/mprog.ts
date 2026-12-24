@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { symlinkSync, unlinkSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { config, diskProject, ok, tree } from "../support/configured-project.ts";
+import { config, diskProject, ok, rejected, tree } from "../support/configured-project.ts";
 
 test("configured CLI loads an ordinary compile-time package once under its import condition without putting it in application output", (t) => {
   const f = diskProject(t);
@@ -161,4 +161,50 @@ test("the configured CLI preserves separate native module instances when Node pr
     ).trim(),
     "1:1",
   );
+});
+
+test("empty and NUL-containing package export names survive native linking and planner replay", (t) => {
+  const f = diskProject(t);
+  const nul = JSON.stringify("n\0m");
+  const names = `"" as left, ${nul} as right`;
+  const pkg = "node_modules/numeric-pair";
+  f.write(`${pkg}/package.json`, {
+    name: "numeric-pair",
+    type: "module",
+    exports: { types: "./types.d.mts", import: "./pair.mjs" },
+  });
+  const bindings = `export {a as "", b as ${nul}};`;
+  f.write(`${pkg}/types.d.mts`, "declare const a: number, b: number;" + bindings);
+  const sentinel = 'console.log("pair initialized");';
+  const entry = f.write(`${pkg}/pair.mjs`, sentinel + "const a=19,b=23;" + bindings);
+  f.write(
+    "src/build.tmacro",
+    `import type {Quote} from "mprog.ts/meta";import {${names}} from "numeric-pair";` +
+      "export function read():Quote<number>{const n=left+right;return quote{~{n}}}",
+  );
+  f.write(
+    "src/app.mts",
+    'import {read} from "./build.tmacro" with {type:"macro"};export const n=read();',
+  );
+  f.write("tsconfig.json", config(["src/app.mts"]));
+  ok(f.native("--noEmit"));
+  const run = (script: string) => ok(f.node("--input-type=module", "-e", script)).trim();
+  assert.equal(
+    run(
+      `import {${names}} from ${JSON.stringify(pathToFileURL(entry).href)};console.log(left+right);`,
+    ),
+    "pair initialized\n42",
+  );
+  assert.equal(ok(f.mprog("build", "-p", f.cfg)).trim(), "pair initialized");
+  const url = pathToFileURL(f.path("out/app.mjs")).href;
+  assert.equal(run(`import {n} from ${JSON.stringify(url)};console.log(n);`), "42");
+
+  // The native namespace must actually provide each name. A stale declaration
+  // is not evidence, even for an unusual string; failure must precede effects.
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write(`${pkg}/pair.mjs`, sentinel + 'const a=19;export {a as ""};');
+  const missing = rejected(f.mprog("build", "-p", f.cfg), /no unambiguous named ESM export/u);
+  assert.ok(missing.includes(nul));
+  assert.doesNotMatch(missing, /pair initialized/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
 });

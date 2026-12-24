@@ -78,6 +78,9 @@ test("runtime observations in a configured terminal have a fixed native-proof sc
   const result = { v: 1, kind: "configured-result", revision, expanded: [[app, ""]], rounds: 1 };
   const withProof = (p: unknown) => ({ ...result, runtimeProofs: [p] });
   assert.equal(wire.isReply(withProof(proof)), true);
+  for (const name of ["", "n\0m"]) {
+    assert.equal(wire.isReply(withProof({ ...proof, exportName: name })), true);
+  }
   const conditional = { declaration: config, conditions: ["development"] };
   assert.equal(wire.isReply(withProof({ ...proof, local: false, conditional })), true);
   assert.equal(
@@ -85,7 +88,6 @@ test("runtime observations in a configured terminal have a fixed native-proof sc
     true,
   );
   for (const malformed of [
-    { ...proof, exportName: "" },
     { ...proof, exportName: 17 },
     { ...proof, conditional },
     { ...proof, local: false },

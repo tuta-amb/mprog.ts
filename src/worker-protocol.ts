@@ -238,7 +238,9 @@ function observation(v: unknown): v is RuntimeProof["observations"][number] {
 }
 
 function exportName(v: unknown): v is string {
-  return typeof v === "string" && v.length > 0 && !v.includes("\0");
+  // A ModuleExportName is a string key, not a path. Native linking checks
+  // membership; even the empty string and an embedded NUL can name a binding.
+  return typeof v === "string";
 }
 
 function runtimeProof(v: unknown): v is RuntimeProof {
