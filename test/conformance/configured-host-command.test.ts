@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { symlinkSync, unlinkSync } from "node:fs";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { config, diskProject, ok, tree } from "../support/configured-project.ts";
@@ -50,4 +51,46 @@ test("configured CLI loads an ordinary compile-time package once under its impor
     ),
     [41, 42, -99],
   );
+});
+
+test("a typed package junction must belong to the same physical helper before evaluation", (t) => {
+  const f = diskProject(t);
+  const pkg = "node_modules/compile-scope";
+  for (const dir of [pkg, "node_modules/other"]) {
+    f.write(`${dir}/package.json`, {
+      name: "compile-scope",
+      type: "module",
+      version: "1.0.0",
+      exports: { types: "./types.d.ts", import: "./index.mjs" },
+    });
+    f.write(`${dir}/types.d.ts`, "export declare const value:number;");
+    f.write(`${dir}/index.mjs`, 'console.log("scope initializer");export const value=42;');
+  }
+  f.write(
+    "src/build.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {value} from "compile-scope";export function read():Quote<number>{return quote{~{value}}}',
+  );
+  f.write(
+    "src/app.ts",
+    'import {read} from "./build.tmacro" with {type:"macro"};export const value=read();',
+  );
+  const link = f.path("node_modules/typed");
+  symlinkSync(f.path(pkg), link, "junction");
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], {
+      paths: { "compile-scope": ["./node_modules/typed/types.d.ts"] },
+    }),
+  );
+  ok(f.native("--noEmit"));
+  assert.equal(ok(f.mprog("build", "-p", f.cfg)).trim(), "scope initializer");
+  const previous = tree(f.path("out"));
+  unlinkSync(link);
+  symlinkSync(f.path("node_modules/other"), link, "junction");
+  ok(f.native("--noEmit"));
+  const result = f.mprog("build", "-p", f.cfg);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /different physical package scopes/u);
+  assert.doesNotMatch(result.stdout + result.stderr, /scope initializer/u);
+  assert.deepEqual(tree(f.path("out")), previous);
 });

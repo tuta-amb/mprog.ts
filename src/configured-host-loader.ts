@@ -237,7 +237,9 @@ export class ConfiguredHostLoader implements Disposable {
       }
       const manifest = resolve(dir, "package.json");
       if (this.#observe(manifest) !== null) {
-        if (!native || !sameFile(realpathSync(native), realpathSync(manifest))) {
+        // Compare the OS paths of existing scopes only. Keep observations
+        // on the original lookup paths, including absent nearer manifests.
+        if (!native || realpathSync.native(native) !== realpathSync.native(manifest)) {
           throw new Error(
             `${path}: native package scope changed while validating ordinary helper (Node selected ${native ?? "(none)"}, observed ${manifest})`,
           );
@@ -364,7 +366,7 @@ export class ConfiguredHostLoader implements Disposable {
     if (
       !metadata?.packageJsonDirectory ||
       !scope ||
-      !sameFile(realpathSync(metadata.packageJsonDirectory), realpathSync(scope.dir))
+      realpathSync.native(metadata.packageJsonDirectory) !== realpathSync.native(scope.dir)
     ) {
       return reject(
         at,
