@@ -87,6 +87,7 @@ export interface CheckedCallee extends Range {
   /** The ordinary host projection uses residual calls at stage 1+. The
    * editor's dual-view projection can also certify the exact build stage. */
   readonly stage?: number;
+  readonly leadingTerminator?: boolean;
   readonly kind?: "expression" | "typeQuery" | "shorthand";
   readonly nameStart?: number;
   readonly hoverMember?: string;
@@ -122,7 +123,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
         text += `${source.slice(call.start, call.end)}:`;
       }
       if (call.kind !== "typeQuery") {
-        text += "(";
+        text += call.leadingTerminator ? ";(" : "(";
       }
       const generatedCopy = text.length;
       verbatim(nameStart, call.end, stage);

@@ -9,6 +9,7 @@ import * as ast from "typescript/ast";
 import { createFileSystem } from "typescript/fs";
 import { API } from "typescript/sync";
 import { firstProject, requireSourceFile } from "./native-project.ts";
+import { statementList } from "./statement-list.ts";
 
 export type Slot = "expr" | "stmt" | "type" | "ident";
 export interface Range {
@@ -111,21 +112,6 @@ interface Observed {
   slash: Map<number, boolean>;
   ordinary: Set<number>;
 }
-/** The parser, not a newline or preceding token, decides whether a hole is
- * an independent statement-list element. Single-statement bodies aren't lists. */
-function statementList(stmt: ast.Statement) {
-  const p = stmt.parent;
-  if (
-    ast.isBlock(p) ||
-    ast.isModuleBlock(p) ||
-    ast.isSourceFile(p) ||
-    ast.isCaseClause(p) ||
-    ast.isDefaultClause(p)
-  ) {
-    return p.statements;
-  }
-}
-
 function slotFor(n: ast.Identifier): Slot | undefined {
   const p = n.parent;
   if (ast.isTypeReferenceNode(p) && p.typeName === n && !p.typeArguments?.length) {
