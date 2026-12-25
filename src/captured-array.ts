@@ -69,7 +69,7 @@ export function checkArrays(
         const candidate = checker.typeToTypeNode(
           checker.getTypeAtLocation(check.node),
           check.node,
-          NodeBuilderFlags.NoTruncation,
+          NodeBuilderFlags.NoTruncation | NodeBuilderFlags.UseAliasDefinedOutsideCurrentScope,
         );
         spelling = candidate && portableTypeRecipe(candidate) ? print(candidate).trim() : undefined;
       }
@@ -205,7 +205,7 @@ export function checkArrays(
         // An inferred [] may contain TypeScript's internal never. Only
         // bridge that variant inside the verified native construction.
         raw.getAliasSymbol() ||
-        !retainsConstructionIdentity(c, raw, rebound, actual, "inference")
+        !retainsConstructionIdentity(c, raw, rebound, call, "inference")
       ) {
         continue;
       }

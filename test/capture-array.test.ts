@@ -3,7 +3,7 @@ import { test } from "node:test";
 import * as ts from "typescript/ast";
 import { API, ModuleKind } from "typescript/sync";
 import { type CapturedExpression, CaptureLedger } from "../src/capture.ts";
-import { assignmentPattern } from "../src/capture-evidence.ts";
+import { arrayFacts, assignmentPattern } from "../src/capture-evidence.ts";
 import { firstProject, requireSourceFile } from "../src/native-project.ts";
 import { createProjectFileSystem } from "../src/project-filesystem.ts";
 
@@ -203,4 +203,41 @@ test("one batch certifies independent arrays around a dormant inaccessible local
   assert.deepEqual(revised.program.getSemanticDiagnostics(), []);
   ledger.verify(name, requireSourceFile(revised.program, name), revised.checker, read);
   assert.equal(batches, 2);
+});
+
+test("closed anonymous member evidence authenticates actual generic binder owners", () => {
+  using api = new API();
+  const { open } = fixture(api);
+  const text = `export {};
+function first<T>(v:T){ [{inner:{v}}]; [{inner:{v}}]; }
+function second<T>(v:T){ [{inner:{v}}]; }
+class Packet {private id=1};declare const packet:Packet;
+[{v:packet}];[{}];[()=>1];`;
+  using snap = open(text);
+  const { checker, program } = firstProject(snap);
+  const file = requireSourceFile(program, name);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const arrays: ts.ArrayLiteralExpression[] = [];
+  function walk(n: ts.Node) {
+    if (ts.isArrayLiteralExpression(n)) {
+      arrays.push(n);
+    }
+    n.forEachChild(walk);
+  }
+  walk(file);
+  // Normalize own copied record declarations; generic declarations are not
+  // interchangeable just because their member path/display is the same.
+  const facts = arrays.map((n) =>
+    arrayFacts(n, checker, (d) =>
+      ts.isObjectLiteralExpression(d) ? "copied record" : `${d.kind}/${d.getStart()}`,
+    ),
+  );
+  assert.equal(facts.length, 6);
+  assert.equal(facts[0].opaque, undefined);
+  assert.deepEqual(facts[0], facts[1]);
+  assert.notDeepEqual(facts[0].atoms, facts[2].atoms);
+  assert.equal(facts[2].opaque, undefined);
+  assert.equal(facts[3].opaque, true);
+  assert.equal(facts[4].opaque, undefined);
+  assert.equal(facts[5].opaque, true);
 });

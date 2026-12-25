@@ -73,6 +73,7 @@ interface Site {
   readonly callable?: true;
   readonly typeHole?: string;
   readonly array?: ArrayProof;
+  readonly opaque?: true;
   readonly query?: boolean;
   readonly start: number;
   readonly end: number;
@@ -596,6 +597,8 @@ export class CaptureLedger {
         if (
           !facts ||
           unavailable ||
+          site.opaque ||
+          facts.opaque ||
           facts.unavailable ||
           site.unavailable ||
           facts.atoms.length !== site.atoms.length ||
@@ -662,6 +665,8 @@ export class CaptureLedger {
       if (site.array && node && ts.isArrayLiteralExpression(node) && !assignmentPattern(node)) {
         const facts = arrayFacts(node, checker, (d) => this.declarationId(d));
         if (
+          !site.opaque &&
+          !facts.opaque &&
           !site.unavailable &&
           !facts.unavailable &&
           facts.atoms.length === site.atoms.length &&
