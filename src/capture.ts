@@ -3,7 +3,7 @@
  * No native AST/checker object survives the snapshot that produced evidence. */
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
-import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
+import { type Atom, type CaptureFacts, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import {
   type CapturedExpression,
   type CaptureOccurrence,
@@ -35,7 +35,11 @@ interface Span {
   readonly receiverOrigin?: string;
 }
 
-function callableFacts(node: ts.Node, checker: Checker, anchor: (node: ts.Node) => Atom) {
+function callableFacts(
+  node: ts.Node,
+  checker: Checker,
+  anchor: (node: ts.Node) => Atom,
+): CaptureFacts | undefined {
   const sig = concreteSignature(checker, checker.getTypeAtLocation(node));
   const declaration = sig?.declaration?.resolve();
   return sig && declaration
@@ -50,6 +54,7 @@ function callableFacts(node: ts.Node, checker: Checker, anchor: (node: ts.Node) 
 }
 
 interface Site {
+  readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
   readonly query?: boolean;
@@ -210,6 +215,7 @@ export class CaptureLedger {
     liveContexts: readonly RetainedQuoteContext[] = [],
     inlineCallable?: InlineCallableWitness,
   ): CapturedExpression {
+    let directInline: ts.Node | undefined;
     if (inlineCallable) {
       let value = expression;
       while (ts.isParenthesizedExpression(value)) {
@@ -218,6 +224,7 @@ export class CaptureLedger {
       if (query || !(ts.isArrowFunction(value) || ts.isFunctionExpression(value))) {
         throw new Error("A native inline callable witness needs an actual function literal");
       }
+      directInline = value;
     }
     const start = expression.getStart();
     const retainedContexts = liveContexts
@@ -240,7 +247,13 @@ export class CaptureLedger {
       return this.declarationId(node);
     };
     function walk(node: ts.Node): void {
-      const facts = inspectCapture(node, checker, anchor, query);
+      // The direct literal's own retained receipt already certifies its
+      // outward type. Nested functions have no such erased value boundary.
+      const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
+      const deferred = ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+      if (deferred) {
+        node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
+      }
       if (facts) {
         sites.push({
           start: node.getStart() - start,
@@ -253,7 +266,9 @@ export class CaptureLedger {
           ...facts,
         });
       }
-      node.forEachChild(walk);
+      if (!deferred) {
+        node.forEachChild(walk);
+      }
     }
     walk(expression);
     this.#caps.set(token, { sites, spans: slice(this.#file(file).spans, start, expression.end) });
@@ -394,6 +409,7 @@ export class CaptureLedger {
     function walk(n: ts.Node, insideQuery = false) {
       const query = insideQuery || ts.isTypeQueryNode(n);
       const facts = inspectCapture(n, checker, anchor, query);
+      unavailable ||= !!facts?.unavailable;
       if (facts) {
         sites.push({
           start: n.getStart() - start,
@@ -474,7 +490,9 @@ export class CaptureLedger {
           : inspectCapture(node, checker, anchor, site.query));
       if (
         unavailable ||
+        site.unavailable ||
         !observed ||
+        observed.unavailable ||
         observed.atoms.length !== site.atoms.length ||
         observed.atoms.some((a, i) => {
           const b = site.atoms[i];
@@ -521,12 +539,19 @@ export class CaptureLedger {
       const observed =
         node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
       if (
+        site.unavailable ||
         !observed ||
+        observed.unavailable ||
         observed.atoms.length !== site.atoms.length ||
         observed.atoms.some((a, i) => a !== site.atoms[i])
       ) {
         const loc = this.origin(file, site.start);
         const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
+        if (site.unavailable || observed?.unavailable) {
+          throw new Error(
+            `${loc.file}:${loc.line}:${loc.column}: ${hole}Cannot certify captured ${site.label} at this insertion.`,
+          );
+        }
         throw new Error(
           `${loc.file}:${loc.line}:${loc.column}: ${hole}Captured ${site.label} changed when moved; bind it explicitly or keep the original lexical context.`,
         );

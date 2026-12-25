@@ -806,7 +806,20 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     };
     withPublication((read) => {
       for (const plan of plans) {
-        observations.record(plan.file, plan.calls.keys(), checker, proof?.operand, read, program);
+        observations.record(
+          plan.file,
+          plan.calls.keys(),
+          checker,
+          proof?.operand,
+          read,
+          program,
+          (call, index) => {
+            const imp = plan.calls.get(call)?.imp;
+            return (
+              !!imp && modules.get(imp.module)?.parameters[imp.name]?.[index]?.mode === "syntax"
+            );
+          },
+        );
       }
     });
     if (p || plans.some((plan) => plan.typeQueries.length)) {
