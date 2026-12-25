@@ -7,6 +7,7 @@ import {
   SignatureKind,
   SymbolFlags,
   type Type,
+  TypeFlags,
 } from "typescript/sync";
 
 /**
@@ -18,7 +19,7 @@ import {
  * unbounded reconstructions must use a nameable type, never a guessed clone.
  */
 export function retainsTypeIdentity(checker: Checker, wanted: Type, printed: Type, site: ast.Node) {
-  return checkTypeBindings(checker, wanted, printed, site, false);
+  return checkTypeBindings(checker, wanted, printed, site);
 }
 
 /** The origin is a known marked function declaration; its ambient copy has a
@@ -30,8 +31,10 @@ export function retainsCallableIdentity(
   printed: Type,
   site: ast.Node,
 ) {
-  return checkTypeBindings(checker, wanted, printed, site, true);
+  return checkTypeBindings(checker, wanted, printed, site, { callableRoot: true });
 }
+
+export type ConstructionRole = "payload" | "inference" | "callee";
 
 /** Only an actual, closed type-alias RHS whose native Type is the named
  * anonymous record/callable/compound type may lose its root alias at quote construction. This is
@@ -41,7 +44,7 @@ export function retainsConstructionIdentity(
   wanted: Type,
   printed: Type,
   site: ast.Node,
-  callableRoot = false,
+  role: ConstructionRole = "payload",
 ) {
   const alias = wanted.getAliasSymbol();
   const handle = alias?.declarations.length === 1 ? alias.declarations[0] : undefined;
@@ -57,7 +60,11 @@ export function retainsConstructionIdentity(
     checker.getTypeFromTypeNode(declaration.type).id === wanted.id &&
     !printed.getAliasSymbol()
   );
-  return checkTypeBindings(checker, wanted, printed, site, callableRoot, transparent);
+  return checkTypeBindings(checker, wanted, printed, site, {
+    callableRoot: role === "callee",
+    transparentRoot: transparent,
+    construction: role,
+  });
 }
 
 function checkTypeBindings(
@@ -65,8 +72,15 @@ function checkTypeBindings(
   wanted: Type,
   printed: Type,
   site: ast.Node,
-  callableRoot: boolean,
-  transparentRoot = false,
+  {
+    callableRoot,
+    transparentRoot,
+    construction,
+  }: {
+    callableRoot?: boolean;
+    transparentRoot?: boolean;
+    construction?: ConstructionRole;
+  } = {},
 ) {
   let remaining = 256;
   const binders = new Map<number, number>();
@@ -240,6 +254,29 @@ function checkTypeBindings(
     }
     const leftAlias = a.getAliasSymbol();
     const rightAlias = b.getAliasSymbol();
+    // TS infers a distinct intrinsic never for [] and spells its element
+    // as ordinary never in a type annotation. Only a checked construction
+    // witness may bridge the two: either below a still-verified enclosing
+    // type, or for a parameter/type argument of an observed native inference.
+    // The direct payload, public result and never-call flow are not such an observation.
+    if (
+      construction &&
+      (construction === "inference" || (a.id !== wanted.id && b.id !== printed.id)) &&
+      a.flags === TypeFlags.Never &&
+      !leftAlias &&
+      !rightAlias &&
+      !a.getSymbol() &&
+      !b.getSymbol()
+    ) {
+      const bottom = checker.getNeverType();
+      // The annotation must actually bind canonical never: two different
+      // internal bottom variants are not evidence for each other.
+      return (
+        b.id === bottom.id &&
+        checker.isTypeAssignableTo(a, bottom) &&
+        checker.isTypeAssignableTo(bottom, a)
+      );
+    }
     if ((leftAlias || rightAlias) && !(transparentRoot && a === wanted && b === printed)) {
       return (
         !!leftAlias &&

@@ -17,8 +17,13 @@ import {
 } from "typescript/sync";
 import { insertionPlan } from "./author-peer-transport.ts";
 import type { CaptureOccurrence } from "./capture-types.ts";
-import { portableTypeRecipe, retainsConstructionIdentity } from "./compiler-result.ts";
+import {
+  type ConstructionRole,
+  portableTypeRecipe,
+  retainsConstructionIdentity,
+} from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
+import { contextTypeHoles } from "./context-type-holes.ts";
 import type { HostAuthorPeer, HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
 import { receiverOwner } from "./lexical-owner.ts";
@@ -26,6 +31,7 @@ import { requireSourceFile } from "./native-project.ts";
 import { SourceMap } from "./staging.ts";
 import type { TypeOccurrence, TypeRecipe } from "./type-recipe.ts";
 
+type ContextSlot = string | number;
 export interface ContextBinding {
   readonly start: number;
   readonly end: number;
@@ -36,7 +42,7 @@ export interface ContextBinding {
 export interface ContextRecipe {
   readonly text: string;
   readonly bindings: readonly ContextBinding[];
-  readonly slots: readonly { start: number; end: number; name: string }[];
+  readonly slots: readonly { start: number; end: number; name: ContextSlot }[];
   readonly locals?: readonly { start: number; end: number; owner: number }[];
 }
 export interface ContextObservation {
@@ -46,7 +52,7 @@ export interface ContextObservation {
   readonly owner?: number;
   readonly residualProperty?: { receiverOwner: number; memberOwner: number };
   readonly classConstruction?: true;
-  readonly classReceiver?: { memberIndex: number; static: boolean };
+  readonly classReceiver?: { memberIndex: number; parameterIndex?: number; static: boolean };
   readonly type?: ContextRecipe;
   readonly parameters?: readonly ContextRecipe[];
   readonly typeArguments?: readonly ContextRecipe[];
@@ -61,13 +67,22 @@ export interface QuoteContext {
   readonly at: string;
   readonly C?: ContextRecipe;
   readonly I?: ContextRecipe;
-  readonly contextTarget?: "quote" | "absent" | "unknown" | "any" | "data" | "capture";
+  readonly contextTarget?:
+    | "quote"
+    | "statement"
+    | "absent"
+    | "unknown"
+    | "any"
+    | "data"
+    | "capture";
   readonly dataFresh?: boolean;
   readonly observations: readonly ContextObservation[];
   readonly slots: readonly string[];
+  /** Only these type holes also occur in a native construction witness. */
+  readonly typeSlots?: readonly number[];
   readonly unavailable?: string;
-  /** A genuinely unnameable generated class may only use its exact C=P at root. */
-  readonly rootOnly?: "class";
+  /** An unnameable generated class or its direct instance may only use exact C=P at root. */
+  readonly rootOnly?: "class" | "instance";
 }
 export type QuoteContextMeta = QuoteContext;
 
@@ -82,8 +97,26 @@ function callAt(file: ast.SourceFile, at: number) {
     }
   }
 }
+function directCallArgument(call: ast.CallExpression) {
+  let operand: ast.Expression = call;
+  while (ast.isParenthesizedExpression(operand.parent)) {
+    operand = operand.parent;
+  }
+  const parent = operand.parent;
+  return ast.isCallExpression(parent) &&
+    parent.arguments.length === 1 &&
+    parent.arguments[0] === operand
+    ? parent
+    : undefined;
+}
+
 type AuthorView = Pick<HostAuthorPeer, "checker" | "meta" | "program">;
-function quoteTypes(project: AuthorView, call: ast.CallExpression, implementationEnd: number) {
+function quoteTypes(
+  project: AuthorView,
+  call: ast.CallExpression,
+  implementationEnd: number,
+  statementSite?: number,
+) {
   const c = project.checker;
   const resolved = c.getResolvedSignature(call);
   const helper = resolved.declaration?.resolve();
@@ -109,7 +142,7 @@ function quoteTypes(project: AuthorView, call: ast.CallExpression, implementatio
   const inferred = c.getTypeArgumentsForResolvedSignature(resolved);
   const output = payload(c.getReturnTypeOfSignature(resolved));
   const target = c.getContextualType(call);
-  const C = payload(target);
+  let C = payload(target);
   let contextTarget: NonNullable<QuoteContext["contextTarget"]> = "absent";
   if (C) {
     contextTarget = "quote";
@@ -117,6 +150,36 @@ function quoteTypes(project: AuthorView, call: ast.CallExpression, implementatio
     contextTarget = "unknown";
   } else if (target?.id === c.getAnyType().id) {
     contextTarget = "any";
+  } else if (target?.isUnionType() && statementSite !== undefined) {
+    // Only a genuine projected statement splice can supply this union.
+    // The native statement helper accepts a Quote<unknown> alongside
+    // Statements; its other arms do not contextually type the quote body.
+    const parent = directCallArgument(call);
+    if (!parent || parent.getStart() !== statementSite) {
+      return;
+    }
+    const signature = c.getResolvedSignature(parent);
+    const declaration = signature.declaration?.resolve();
+    if (
+      c.isUnknownSignature(signature) ||
+      !declaration ||
+      !ast.isFunctionDeclaration(declaration) ||
+      declaration.getSourceFile() !== call.getSourceFile() ||
+      declaration.getStart() < implementationEnd ||
+      signature.getParameters().length !== 1 ||
+      c.getParameterType(signature, 0).id !== target.id
+    ) {
+      return;
+    }
+    const arms = target.getTypes().flatMap((arm) => {
+      const value = payload(arm);
+      return value ? [value] : [];
+    });
+    if (arms.length !== 1 || arms[0].id !== c.getUnknownType().id) {
+      return;
+    }
+    C = arms[0];
+    contextTarget = "statement";
   } else if (target) {
     return;
   }
@@ -188,29 +251,68 @@ function dataTypes(project: AuthorView, call: ast.CallExpression, implementation
     dataFresh: I.isLiteralType() && I.getRegularType()?.id !== I.id,
   };
 }
-/** TS has no portable type node for a fresh anonymous class constructor.
- * This is *not* authority to flatten its instance identity to an interface.
- * Only a directly emitted root class can later prove the exact C=P boundary. */
-function rootClass(project: AuthorView, call: ast.CallExpression, types: { C?: Type; I: Type }) {
-  const body = call.arguments[0];
-  if (!types.C || !body || !ast.isArrowFunction(body) || ast.isBlock(body.body)) {
-    return false;
-  }
-  let expression = body.body;
+/** No nominal type is serialized. Re-establish the exact class expression or
+ * its own native construction in each checker; nested consumers still need I. */
+export function nativeRootClass(
+  checker: Checker,
+  body: ast.Expression,
+  inferred: Type,
+): QuoteContext["rootOnly"] {
+  let expression = body;
   while (ast.isParenthesizedExpression(expression)) {
     expression = expression.expression;
   }
-  if (!ast.isClassExpression(expression)) {
-    return false;
+  if (checker.getTypeAtLocation(expression).id !== inferred.id) {
+    return;
   }
-  const c = project.checker;
-  const owner = types.I.getSymbol()?.declarations;
-  return (
-    owner?.length === 1 &&
-    owner[0].resolve() === expression &&
-    c.getTypeAtLocation(expression).id === types.I.id &&
-    c.isTypeAssignableTo(types.I, types.C)
+  if (ast.isClassExpression(expression)) {
+    const owner = inferred.getSymbol()?.declarations;
+    return owner?.length === 1 && owner[0].resolve() === expression ? "class" : undefined;
+  }
+  if (!ast.isNewExpression(expression)) {
+    return;
+  }
+  const selected = checker.getResolvedSignature(expression);
+  if (
+    checker.isUnknownSignature(selected) ||
+    checker.getReturnTypeOfSignature(selected).id !== inferred.id
+  ) {
+    return;
+  }
+  const cls = nativeClassConstruction(
+    checker,
+    expression,
+    checker.getTypeAtLocation(expression.expression),
+    inferred,
   );
+  if (!cls) {
+    return;
+  }
+  if (selected.declaration) {
+    const ctor = selected.declaration.resolve();
+    if (!ctor || !ast.isConstructorDeclaration(ctor) || ctor.parent !== cls) {
+      return;
+    }
+  } else if (
+    cls.heritageClauses?.some((clause) => clause.token === ast.SyntaxKind.ExtendsKeyword) ||
+    cls.members.some(ast.isConstructorDeclaration)
+  ) {
+    return;
+  }
+  return "instance";
+}
+function rootClass(project: AuthorView, call: ast.CallExpression, types: { C?: Type; I: Type }) {
+  const body = call.arguments[0];
+  const c = project.checker;
+  if (
+    types.C &&
+    body &&
+    ast.isArrowFunction(body) &&
+    !ast.isBlock(body.body) &&
+    c.isTypeAssignableTo(types.I, types.C)
+  ) {
+    return nativeRootClass(c, body.body, types.I);
+  }
 }
 /** Native Identifier.text is decoded even for Unicode escapes. Reserve
  * names at every authored native occurrence, including unresolved references,
@@ -321,6 +423,7 @@ function certifyRecipe(
   site: ast.CallExpression,
   localOwner?: (declaration: ast.Node) => number | undefined,
   inaccessible?: (declaration: ast.Node) => void,
+  typeHole?: (reference: ast.TypeReferenceNode) => number | undefined,
 ): ContextRecipe | undefined {
   const c = project.checker;
   const start = node.getStart();
@@ -332,6 +435,13 @@ function certifyRecipe(
   function visit(n: ast.Node) {
     if (invalid) {
       return;
+    }
+    if (ast.isTypeReferenceNode(n)) {
+      const hole = typeHole?.(n);
+      if (hole !== undefined) {
+        slots.push({ start: n.getStart() - start, end: n.end - start, name: hole });
+        return; // Replace the complete authenticated extractor, not its name.
+      }
     }
     if (
       ast.isImportTypeNode(n) ||
@@ -507,6 +617,27 @@ function residualReceiver(
   }
   return data;
 }
+// Only genuine native parameter and type-argument observations may compare
+// two intrinsic forms of never at the root. A quote payload, receiver, or
+// selected return value does not acquire that permission.
+function observationRole(
+  kind: ContextObservation["kind"],
+  data: Pick<ContextObservation, "parameterCount" | "typeArgumentCount" | "classConstruction">,
+  index: number,
+  count: number,
+): ConstructionRole {
+  if (kind === "parameter") {
+    return "inference";
+  }
+  if (kind !== "call" && kind !== "new") {
+    return "payload";
+  }
+  if (index < (data.parameterCount ?? 0) + (data.typeArgumentCount ?? 0)) {
+    return "inference";
+  }
+  return !data.classConstruction && index === count - 1 ? "callee" : "payload";
+}
+
 interface Candidate {
   readonly text: string;
   readonly actual: (
@@ -514,7 +645,7 @@ interface Candidate {
     call: ast.CallExpression,
     move: (n: number) => number,
   ) => Type | undefined;
-  readonly callable?: boolean;
+  readonly role: ConstructionRole;
   readonly at?: number;
   alias: string;
 }
@@ -526,6 +657,14 @@ function overflowLiteral(node: ast.Node): ast.Node {
   return ast.isNumericLiteral(node) && node.text === "Infinity"
     ? createNumericLiteral("1e309", ast.TokenFlags.None)
     : visitEachChild(node, overflowLiteral);
+}
+// At a real call, the native printer can expand a hidden reflected literal
+// union. For records the same site may preserve a private field alias that
+// detached printing expands. Both spellings still need the full peer proof.
+function payloadSite(t: Type, call: ast.CallExpression) {
+  return t.isUnionType() && t.getTypes().every((member) => member.isLiteralType())
+    ? call
+    : undefined;
 }
 function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node) {
   let node = checker.typeToTypeNode(
@@ -556,12 +695,13 @@ interface Plan {
   readonly quoteStart: number;
   readonly dataStart?: number;
   readonly dataFresh?: boolean;
+  readonly statementSite?: number;
   readonly callStart: number;
   readonly at: number;
   readonly location: string;
   readonly C?: Candidate;
   readonly I?: Candidate;
-  readonly rootOnly?: "class";
+  readonly rootOnly?: QuoteContext["rootOnly"];
   readonly contextTarget: NonNullable<QuoteContext["contextTarget"]>;
   readonly observations: readonly {
     position?: number;
@@ -604,7 +744,7 @@ export function authorQuoteContexts(
   const candidate = (
     t: Type,
     actual: Candidate["actual"],
-    callable = false,
+    role: ConstructionRole = "payload",
     site?: ast.Node,
   ): Candidate | undefined => {
     const text = printCandidate(api, project.checker, t, site);
@@ -619,7 +759,7 @@ export function authorQuoteContexts(
     do {
       alias = `$mprog$context${++serial}`;
     } while (file.text.includes(alias) || reservedNames.has(alias));
-    return { text, actual, alias, callable, at };
+    return { text, actual, alias, role, at };
   };
   for (const quote of unit.projection.quotes) {
     for (const hole of quote.holes) {
@@ -636,7 +776,12 @@ export function authorQuoteContexts(
       const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
       dataContexts.set(hole.start, { ...unavailable(location), contextTarget: "data" });
       const at = contextPeerInsertion(call);
-      const I = candidate(types.I, (p, n) => dataTypes(p, n, 0)?.I);
+      const I = candidate(
+        types.I,
+        (p, n) => dataTypes(p, n, 0)?.I,
+        undefined,
+        payloadSite(types.I, call),
+      );
       if (at === undefined || !I) {
         continue;
       }
@@ -683,13 +828,45 @@ export function authorQuoteContexts(
       continue;
     }
     const at = contextPeerInsertion(call);
-    const types = quoteTypes(project, call, unit.projection.implementationEnd);
+    const parent = directCallArgument(call);
+    const statementHole =
+      parent &&
+      unit.projection.quotes
+        .flatMap((owner) => owner.holes)
+        .find(
+          (h) =>
+            h.category === "stmt" &&
+            h.bodyStart <= q.start &&
+            q.end <= h.bodyEnd &&
+            unit.projection.holeSites.get(h.start) === parent.getStart(),
+        );
+    const statementSite = statementHole && unit.projection.holeSites.get(statementHole.start);
+    const types = quoteTypes(project, call, unit.projection.implementationEnd, statementSite);
     if (at === undefined || !types) {
       continue;
     }
-    const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I);
-    const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C);
-    const rootOnly = !I && rootClass(project, call, types) ? "class" : undefined;
+    const read = (p: AuthorView, n: ast.CallExpression, move: (offset: number) => number) =>
+      quoteTypes(
+        p,
+        n,
+        move(unit.projection.implementationEnd),
+        statementSite === undefined ? undefined : move(statementSite),
+      );
+    const I = candidate(
+      types.I,
+      (p, n, move) => read(p, n, move)?.I,
+      undefined,
+      payloadSite(types.I, call),
+    );
+    const C =
+      types.C &&
+      candidate(
+        types.C,
+        (p, n, move) => read(p, n, move)?.C,
+        undefined,
+        payloadSite(types.C, call),
+      );
+    const rootOnly = I ? undefined : rootClass(project, call, types);
     if ((!I && !rootOnly) || (types.C && !C)) {
       continue;
     }
@@ -770,17 +947,14 @@ export function authorQuoteContexts(
                   data.selected !== actual.selected ||
                   data.declaration !== actual.declaration ||
                   data.classConstruction !== actual.classConstruction ||
-                  data.classReceiver?.memberIndex !== actual.classReceiver?.memberIndex ||
-                  data.classReceiver?.static !== actual.classReceiver?.static ||
+                  !sameClassReceiver(data.classReceiver, actual.classReceiver) ||
                   data.types.length !== actual.types.length
                 ) {
                   return;
                 }
                 return data.types[i];
               },
-              (kind === "call" || kind === "new") &&
-                !actual.classConstruction &&
-                i === actual.types.length - 1,
+              observationRole(kind, actual, i, actual.types.length),
               actual.node,
             ),
           );
@@ -820,6 +994,7 @@ export function authorQuoteContexts(
       C,
       rootOnly,
       contextTarget: types.contextTarget,
+      statementSite,
       observations,
     });
   }
@@ -909,6 +1084,11 @@ export function authorQuoteContexts(
           result.set(p.quoteStart, unavailable(p.location, reason));
         }
       };
+      const quote = unit.projection.quotes.find((q) => q.start === p.quoteStart);
+      const typeHole =
+        p.dataStart === undefined && quote
+          ? contextTypeHoles(peer.checker, f, unit.projection, quote, move)
+          : undefined;
       const verify = (w: Candidate, localOwner?: (d: ast.Node) => number | undefined) => {
         const alias = insertedDeclaration(w);
         if (
@@ -919,13 +1099,10 @@ export function authorQuoteContexts(
         }
         const actual = w.actual(peer, call, move);
         const rebound = peer.checker.getTypeFromTypeNode(alias.type);
-        if (
-          !actual ||
-          !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.callable)
-        ) {
+        if (!actual || !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.role)) {
           return;
         }
-        return certifyRecipe(peer, alias.type, call, localOwner, inaccessible);
+        return certifyRecipe(peer, alias.type, call, localOwner, inaccessible, typeHole);
       };
       const C = p.C && verify(p.C);
       const I = p.I && verify(p.I);
@@ -937,24 +1114,32 @@ export function authorQuoteContexts(
             I,
             contextTarget: "data",
             dataFresh: p.dataFresh,
-            slots: [...new Set(I.slots.map((slot) => slot.name))],
+            slots: [
+              ...new Set(I.slots.map((slot) => slot.name).filter((s) => typeof s === "string")),
+            ],
             observations: [],
           });
         }
         continue;
       }
-      const actual = quoteTypes(peer, call, 0);
+      const actual = quoteTypes(
+        peer,
+        call,
+        move(unit.projection.implementationEnd),
+        p.statementSite === undefined ? undefined : move(p.statementSite),
+      );
       if (actual?.contextTarget !== p.contextTarget) {
         continue;
       }
       const rootOnly =
-        p.rootOnly && actual && rootClass(peer, call, actual) ? p.rootOnly : undefined;
+        p.rootOnly && actual && rootClass(peer, call, actual) === p.rootOnly
+          ? p.rootOnly
+          : undefined;
       if ((!I && !rootOnly) || (p.C && !C)) {
         continue;
       }
       const observations: ContextObservation[] = [];
       const owners = new Map<string, number>();
-      const quote = unit.projection.quotes.find((q) => q.start === p.quoteStart);
       if (!quote) {
         continue;
       }
@@ -1031,8 +1216,7 @@ export function authorQuoteContexts(
             observed.declaration !== o.meta.declaration ||
             observed.selected !== o.meta.selected ||
             observed.classConstruction !== o.meta.classConstruction ||
-            observed.classReceiver?.memberIndex !== o.meta.classReceiver?.memberIndex ||
-            observed.classReceiver?.static !== o.meta.classReceiver?.static ||
+            !sameClassReceiver(observed.classReceiver, o.meta.classReceiver) ||
             observed.parameterCount !== o.meta.parameterCount ||
             observed.typeArgumentCount !== o.meta.typeArgumentCount ||
             observed.types.length !== o.candidates.length
@@ -1056,13 +1240,16 @@ export function authorQuoteContexts(
         ...(I?.slots ?? []),
         ...observations.flatMap((o) => o.recipes?.flatMap((r) => r.slots) ?? []),
       ];
+      const names = [...new Set(witnesses.map((s) => s.name))];
+      const typeSlots = names.filter((s) => typeof s === "number");
       result.set(p.quoteStart, {
         at: p.location,
         C,
         I,
         rootOnly,
         contextTarget: p.contextTarget,
-        slots: [...new Set(witnesses.map((s) => s.name))],
+        slots: names.filter((s) => typeof s === "string"),
+        ...(typeSlots.length ? { typeSlots } : {}),
         observations,
       });
     }
@@ -1078,7 +1265,7 @@ export interface RenderedContextRecipe {
 }
 export function renderContextRecipe(
   recipe: ContextRecipe,
-  slots: readonly { name: string; recipe: TypeRecipe }[],
+  slots: readonly { name: ContextSlot; recipe: TypeRecipe }[],
   owners: ReadonlyMap<number, string> = new Map(),
 ): RenderedContextRecipe {
   let text = "";
@@ -1175,9 +1362,17 @@ export function verifyContextBindings(
   });
 }
 
+type ClassReceiver = ContextObservation["classReceiver"];
+function sameClassReceiver(a: ClassReceiver, b: ClassReceiver) {
+  return (
+    a?.memberIndex === b?.memberIndex &&
+    a?.parameterIndex === b?.parameterIndex &&
+    a?.static === b?.static
+  );
+}
 /** For a generated class the native lexical/class declaration, not a
- * rebuilt object shape, is the identity of polymorphic this. Observe only a
- * direct own public data-member read here; arbitrary this remains strict. */
+ * rebuilt object shape, is the identity of polymorphic this. Observe only
+ * a direct own data-member access here; arbitrary this remains strict. */
 function nativeClassReceiver(checker: Checker, node: ast.Node) {
   if (node.kind !== ast.SyntaxKind.ThisKeyword) {
     return;
@@ -1212,17 +1407,36 @@ function nativeClassReceiver(checker: Checker, node: ast.Node) {
   }
   const member = checker.getSymbolAtLocation(access.name);
   const d = member?.declarations.length === 1 && member.declarations[0].resolve();
-  if (!d || !ast.isPropertyDeclaration(d) || d.parent !== cls || !ast.isIdentifier(d.name)) {
+  if (!member || !d) {
     return;
   }
-  const memberIndex = cls.members.indexOf(d);
+  let element: ast.ClassElement;
+  let parameterIndex: number | undefined;
+  if (ast.isPropertyDeclaration(d) && d.parent === cls && ast.isIdentifier(d.name)) {
+    element = d;
+  } else if (
+    ast.isParameterDeclaration(d) &&
+    ast.isConstructorDeclaration(d.parent) &&
+    d.parent.parent === cls &&
+    ast.isParameterPropertyDeclaration(d, d.parent) &&
+    ast.isIdentifier(d.name) &&
+    checker.getSymbolsOfParameterPropertyDeclaration(d).property.id === member.id
+  ) {
+    element = d.parent;
+    parameterIndex = d.parent.parameters.indexOf(d);
+    if (parameterIndex < 0 || receiver.id === classValue.id) {
+      return;
+    }
+  } else {
+    return;
+  }
+  const memberIndex = cls.members.indexOf(element);
   if (memberIndex < 0) {
     return;
   }
   return {
     owner: cls,
-    memberIndex,
-    static: receiver.id === classValue.id,
+    member: { memberIndex, parameterIndex, static: receiver.id === classValue.id },
     type: checker.getTypeAtLocation(access),
   };
 }
@@ -1325,7 +1539,7 @@ export function observeContext(
         ? {
             node: n,
             classOwner: cls.owner,
-            classReceiver: { memberIndex: cls.memberIndex, static: cls.static },
+            classReceiver: cls.member,
             types: [cls.type],
           }
         : { node: n, types: [checker.getTypeAtLocation(n)] };
@@ -1431,8 +1645,7 @@ export function verifyContextObservation(
     data.parameterCount !== observation.parameterCount ||
     data.typeArgumentCount !== observation.typeArgumentCount ||
     data.classConstruction !== observation.classConstruction ||
-    data.classReceiver?.memberIndex !== observation.classReceiver?.memberIndex ||
-    data.classReceiver?.static !== observation.classReceiver?.static ||
+    !sameClassReceiver(data.classReceiver, observation.classReceiver) ||
     data.types.length !== peers.length
   ) {
     return false;
@@ -1441,10 +1654,7 @@ export function verifyContextObservation(
     const expected = checker.getTypeFromTypeNode(peers[i]);
     // The actual function declaration can be a captured caller overload;
     // verify its native callable ABI including ordered generic binders.
-    const callable =
-      (observation.kind === "call" || observation.kind === "new") &&
-      !observation.classConstruction &&
-      i === peers.length - 1;
-    return retainsConstructionIdentity(checker, t, expected, data.node, callable);
+    const role = observationRole(observation.kind, data, i, peers.length);
+    return retainsConstructionIdentity(checker, t, expected, data.node, role);
   });
 }

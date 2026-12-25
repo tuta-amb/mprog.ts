@@ -8,6 +8,7 @@ import { createConfiguredMacroRegistry } from "../../src/configured-host.ts";
 import { openConfiguredProject } from "../../src/configured-native.ts";
 import { discoverApplication, observeConfiguredProject } from "../../src/configured-project.ts";
 import { requireSourceFile } from "../../src/native-project.ts";
+import type { QuoteContext } from "../../src/quote-context.ts";
 import { config, diskProject, ok, tree } from "../support/configured-project.ts";
 
 const meta = 'import type {Quote} from "mprog.ts/meta";';
@@ -181,4 +182,63 @@ test("directive edits and diagnostic offsets require exact and unique native ori
   assert.throws(offset(duplicate), /ambiguous/u);
   const ambiguous = { text: "@@", originalText: "🦊@", spanMap: new ts.SpanMap(duplicate) };
   assert.throws(() => verbatimAuthorOffset(ambiguous, 2, "original"), /ambiguous/u);
+});
+
+test("one configured supplement certifies statement, instance, empty, lexical and type-hole witnesses together", (t) => {
+  const f = diskProject(t);
+  const source = [
+    'import {getTypeArg,type Quote} from "mprog.ts/meta";',
+    "export function stmt():Quote<number>{return quote{(()=>{let n=0;~{quote{++n}};return n;})()}}",
+    "export function make():Quote<object>{return quote{new (class{constructor(public left:number,private right:number){} read(){return this.left+this.right}})(20,22)}}",
+    "export function empty():Quote<number[]>{const q=quote{[]};return quote{~{q}.map(x=>x)};}",
+    'export function holes<T>():Quote<string>{const a=getTypeArg<T>(), b=getTypeArg<T>();return quote{((_x:~{a}|null,_y:~{b}|null)=>"ok")(null,null)}}',
+    'export function kind<T>():Quote<string>{return quote{~{getTypeArg<T>().fields.find(f=>f.name==="x")?.kind ?? "missing"}};}',
+  ].join("\n");
+  const key = f.write("src/ops.tmacro", source);
+  f.write(
+    "src/app.ts",
+    'import {empty} from "./ops.tmacro" with {type:"macro"};export const result=empty();',
+  );
+  f.write(
+    "tsconfig.json",
+    config(["src/app.ts"], { noUnusedLocals: true, allowUnreachableCode: false }),
+  );
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
+  const receipt = observeConfiguredProject(session.base);
+  const { definitions } = discoverApplication(session);
+  const rows = new Map<number, QuoteContext>();
+  using registry = createConfiguredMacroRegistry(
+    {
+      ...session,
+      withAuthorPeer(file, edits, inspect) {
+        const result = session.withAuthorPeer(file, edits, inspect);
+        assert.ok(result instanceof Map);
+        for (const [at, row] of result) {
+          rows.set(at, row);
+        }
+        return result;
+      },
+    },
+    definitions,
+  );
+  registry.prepare(key);
+  assert.equal(rows.size, 7);
+  for (const row of rows.values()) {
+    assert.equal(row.unavailable, undefined, row.at);
+  }
+  const at = (prefix: string) => {
+    const row = rows.get(source.indexOf(prefix));
+    assert.ok(row, prefix);
+    return row;
+  };
+  assert.equal(at("quote{++n}").contextTarget, "statement");
+  assert.equal(at("quote{new").rootOnly, "instance");
+  assert.equal(at("quote{[]}").I?.text, "never[]");
+  assert.equal(
+    at("quote{~{q}").observations.find((o) => o.kind === "parameter")?.recipes?.[0].text,
+    "never",
+  );
+  assert.deepEqual(at("quote{((_x").typeSlots, [0, 1]);
+  assert.match(at("quote{~{getTypeArg").I?.text ?? "", /"missing"/u);
+  assert.deepEqual(observeConfiguredProject(session.base), receipt);
 });

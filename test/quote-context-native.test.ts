@@ -230,6 +230,34 @@ test("an unnameable native anonymous class result can carry a root-only construc
   assert.equal(row.I, undefined);
   assert.match(row.C?.text ?? "", /new\s*\(\)/u);
 });
+test("an own generated instance witnesses the selected parameter property, not its equal-typed sibling", () => {
+  const source = `${meta}export function make():Quote<object>{return quote{
+    new (class{constructor(public left:number,private right:number){}
+      read(){return this.left+this.right}})(20,22)
+  }}`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  assert.deepEqual(host.program.getSemanticDiagnostics(), []);
+  const [row] = authorQuoteContexts(host, host.root).values();
+  assert.equal(row.rootOnly, "instance");
+  assert.equal(row.I, undefined);
+  const left = row.observations.find((o) => o.classReceiver?.parameterIndex === 0);
+  assert.ok(left);
+  const file = host.program.getSourceFile(host.root.path);
+  assert.ok(file);
+  const peer = ast.getTokenAtPosition(file, file.text.indexOf("left:number") + "left:".length);
+  assert.ok(ast.isTypeNode(peer) && peer.kind === ast.SyntaxKind.NumberKeyword);
+  for (const [access, matches] of [
+    ["this.left", true],
+    ["this.right", false],
+  ] as const) {
+    assert.equal(
+      verifyContextObservation(host.checker, host.program, file, file.text.indexOf(access), left, [
+        peer,
+      ]),
+      matches,
+    );
+  }
+});
 test("an inert outer unknown target differs from both absent and canonical Quote<unknown> contexts", () => {
   const [a, b, c] = witness(
     "export function row():Quote<number>{const q:unknown=quote{42};const other=quote{42};const last:Quote<unknown>=quote{42};return q as Quote<number>;}",
@@ -575,4 +603,78 @@ test("demanded quote recovery reports its actual native unsuppressed diagnostic 
     host.program.getSemanticDiagnostics().map((d) => d.code),
     [],
   );
+});
+
+test("only a genuine native statement splice admits its contextual Quote constituent", () => {
+  const [outer, inner] = witness(
+    "export function row():Quote<number>{return quote{(()=>{let n=0;~{quote{++n}};return n;})()}}",
+  );
+  assert.equal(outer.unavailable, undefined);
+  assert.equal(inner.unavailable, undefined);
+  assert.equal(inner.contextTarget, "statement");
+  assert.equal(inner.C?.text, "unknown");
+  assert.equal(inner.I?.text, "number");
+
+  const [notAStatement, returned] = witness(
+    'import type {Statements} from "mprog.ts/meta"; function ordinary(value:Quote<unknown>|Statements|readonly Statements[]) {return value;} export function row():Quote<number>{ordinary(quote{42});return quote{1}}',
+  );
+  assert.ok(notAStatement.unavailable);
+  assert.equal(returned.unavailable, undefined);
+});
+
+test("selected TypeScript callable recipes bind equal carrier types to their own authored type holes", () => {
+  const source = `${meta}import {getTypeArg} from "mprog.ts/meta";export function row<T>():Quote<string>{const a=getTypeArg<T>(), b=getTypeArg<T>();return quote{((_x:~{a}|null,_y:~{b}|null)=>"ok")(null,null)}}`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  const [row] = authorQuoteContexts(host, host.root).values();
+  assert.equal(row.unavailable, undefined);
+  assert.deepEqual(row.typeSlots, [0, 1]);
+  const selected = row.observations.find((o) => o.kind === "call")?.recipes?.at(-1);
+  assert.ok(selected);
+  assert.deepEqual(
+    selected.slots.map((s) => s.name),
+    [0, 1],
+  );
+  const rendered = renderContextRecipe(selected, [
+    { name: 0, recipe: { text: "number", origin: { scalar: "number" } } },
+    { name: 1, recipe: { text: "string", origin: { scalar: "string" } } },
+  ]);
+  assert.match(rendered.text, /_x:\s*\(number\)\s*\|\s*null/u);
+  assert.match(rendered.text, /_y:\s*\(string\)\s*\|\s*null/u);
+  assert.doesNotMatch(rendered.text, /__tmacro/u);
+
+  // Equal static carriers must not let a different authored ordinal supply a token.
+  const typeHoles = new Map(host.root.projection.typeHoles);
+  const [first, second] = typeHoles.keys();
+  const wrong = typeHoles.get(second);
+  assert.ok(wrong);
+  typeHoles.set(first, wrong);
+  const [damaged] = authorQuoteContexts(host, {
+    ...host.root,
+    projection: { ...host.root.projection, typeHoles },
+  }).values();
+  assert.ok(damaged.unavailable);
+});
+
+test("root and scalar peers print private reflected literal unions at the authentic lexical site", () => {
+  const source = `${meta}import {getTypeArg} from "mprog.ts/meta";
+    type Kind = "wrong local owner";
+    export function read<T>():Quote<string> {
+      return quote{~{getTypeArg<T>().fields.find(f=>f.name==="x")?.kind ?? "missing"}};
+    }`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  assert.deepEqual(host.program.getSemanticDiagnostics(), []);
+  const data = new Map<number, import("../src/quote-context.ts").QuoteContext>();
+  const [root] = authorQuoteContexts(host, host.root, data).values();
+  assert.equal(root.unavailable, undefined);
+  const [operand] = data.values();
+  assert.equal(operand.unavailable, undefined);
+  assert.equal(root.C?.text, "string");
+  for (const value of [root, operand]) {
+    assert.ok(value.I);
+    assert.match(value.I.text, /"missing"/u);
+    assert.match(value.I.text, /"intersection"/u);
+    assert.match(value.I.text, /"unknown"/u);
+    assert.doesNotMatch(value.I.text, /Kind|wrong local owner/u);
+    assert.deepEqual(value.I.bindings, []);
+  }
 });
