@@ -263,7 +263,7 @@ export function openConfiguredProject(
     config,
     base,
     ordinaryRoots,
-    withAuthorPeer: authorPeers(base, key, (file, text) => open([[file, text]]), select),
+    ...authorPeers(base, key, (file, text) => open([[file, text]]), select),
     verifyImportProfile,
     open,
     select,

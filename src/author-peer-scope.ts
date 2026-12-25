@@ -28,6 +28,17 @@ function anchor(file: ts.SourceFile, at: number) {
     return before;
   }
   const after = atStatement(file, at);
+  // The first native statement can have leading trivia. The only earlier
+  // boundary in its list is immediately inside the opening brace.
+  if (
+    after &&
+    !ts.isSourceFile(after.scope) &&
+    after.scope.statements[0] === after.statement &&
+    after.statement.pos === at &&
+    after.scope.getStart() + 1 === at
+  ) {
+    return after;
+  }
   if (after?.statement.getStart() === at) {
     return after;
   }
@@ -66,7 +77,16 @@ function scanOriginal(file: ts.SourceFile) {
             token.getStart() - token.pos,
           );
           scanner.scan();
-          if (!scanner.getCommentDirectives()?.some((d) => d.range.pos <= i && i < d.range.end)) {
+          // The scanner reports the whole comment line, which can mention
+          // another marker as explanatory text after the actual directive.
+          if (
+            !scanner
+              .getCommentDirectives()
+              ?.some(
+                ({ range }) =>
+                  range.pos <= i && i < range.end && file.text.indexOf("@", range.pos) === i,
+              )
+          ) {
             continue;
           }
         }
@@ -83,6 +103,15 @@ function originalEvidence(file: ts.SourceFile) {
     originalFacts.set(file, facts);
   }
   return facts;
+}
+/** Only native directive trivia is eligible for diagnostic recovery. */
+export function authorDirectiveOffsets(file: ts.SourceFile) {
+  return originalEvidence(file).directives.map(({ at, filewide, token }) => {
+    if (filewide || !(token.pos <= at && at < token.getStart())) {
+      throw new Error("Cannot isolate the original author suppression");
+    }
+    return at;
+  });
 }
 function preserveDirectives(
   facts: ReturnType<typeof scanOriginal>,

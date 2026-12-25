@@ -6,6 +6,8 @@ import * as ts from "typescript/ast";
 import {
   API,
   type Checker,
+  type Diagnostic,
+  flattenDiagnosticMessage,
   ModuleKind,
   ModuleResolutionKind,
   type Symbol as NativeSymbol,
@@ -13,15 +15,16 @@ import {
   type Signature,
 } from "typescript/sync";
 import { loadMetaDeclarations } from "./ambient.ts";
+import { insertionPlan, type PeerInsertion } from "./author-peer-transport.ts";
 import type { ResidualCallee } from "./capture-types.ts";
+import { unsuppressedText } from "./compiler-proof.ts";
 import type { OrdinaryDependency } from "./configured-host-loader.ts";
 import { planResidualViews } from "./host-residual.ts";
-
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { type Projection, projectMacro } from "./projection.ts";
 import type { RuntimeBinding } from "./runtime.ts";
-import type { SourceMap } from "./staging.ts";
+import { SourceMap } from "./staging.ts";
 
 const ROOT = "/__macro/source";
 const PKG = "/__macro/node_modules/mprog.ts";
@@ -73,7 +76,22 @@ export interface ConfiguredHostEvidence {
     stage: "build" | "caller",
   ): boolean;
 }
+/** A synchronous borrow. Only certified source data may leave the callback. */
+export interface HostAuthorPeer {
+  readonly checker: Checker;
+  readonly meta: Pick<ts.SourceFile, "fileName">;
+  readonly program: Pick<Program, "getSourceFile" | "isSourceFileDefaultLibrary">;
+  diagnostics(): readonly Diagnostic[];
+}
 export interface HostProject extends Disposable {
+  withAuthorPeer<T>(
+    file: ts.SourceFile,
+    edits: readonly PeerInsertion[],
+    inspect: (peer: HostAuthorPeer) => T,
+  ): T;
+  recoverAuthorDiagnostics(
+    file: ts.SourceFile,
+  ): readonly { pos: number; code: number; message: string }[];
   readonly root: HostSource;
   readonly program: Program;
   readonly checker: Checker;
@@ -89,6 +107,7 @@ function openGraph(
   sources: ReadonlyMap<string, HostSource>,
   entry: string,
   shims: ReadonlyMap<string, string> = new Map(),
+  overlay?: { path: string; text: string },
 ): HostProject {
   const root = sources.get(entry);
   if (!root) {
@@ -109,7 +128,7 @@ function openGraph(
   entries.push(...shims);
   for (const u of sources.values()) {
     entries.push(
-      [u.path, u.projection.text],
+      [u.path, overlay?.path === u.path ? overlay.text : u.projection.text],
       [u.bridge, `export * from ${JSON.stringify(`./${posix.basename(u.path)}`)};`],
     );
   }
@@ -160,6 +179,37 @@ function openGraph(
     metaSource,
     reachable,
     sourceOf: (file: ts.SourceFile) => native.get(file.fileName),
+    withAuthorPeer(file, edits, inspect) {
+      const { text } = insertionPlan(file.text, edits);
+      using peer = openGraph(sources, entry, shims, { path: file.fileName, text });
+      return inspect({
+        checker: peer.checker,
+        meta: { fileName: meta.fileName },
+        program: {
+          getSourceFile: peer.program.getSourceFile,
+          isSourceFileDefaultLibrary: peer.program.isSourceFileDefaultLibrary,
+        },
+        diagnostics: () => [
+          ...peer.program.getSyntacticDiagnostics([file.fileName]),
+          ...peer.program.getSemanticDiagnostics([file.fileName]),
+        ],
+      });
+    },
+    recoverAuthorDiagnostics(file) {
+      const text = unsuppressedText(file);
+      const unit = native.get(file.fileName);
+      if (text === undefined || !unit) {
+        return [];
+      }
+      using peer = openGraph(sources, entry, shims, { path: file.fileName, text });
+      const map = new SourceMap(unit.projection.spans);
+      return peer.program.getSemanticDiagnostics([file.fileName]).flatMap((d) => {
+        const at = d.fileName === file.fileName && map.fromGenerated(d.pos);
+        return at
+          ? [{ pos: at.start, code: d.code, message: flattenDiagnosticMessage(d, "\n") }]
+          : [];
+      });
+    },
     imported: (specifier: ts.StringLiteral) => {
       const file = checker
         .getSymbolAtLocation(specifier)
