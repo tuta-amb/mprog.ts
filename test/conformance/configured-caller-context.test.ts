@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SourceMap, type SourceMapPayload } from "node:module";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   config,
   type DiskProject,
@@ -135,5 +135,60 @@ export function row():Quote<{extra:string}>{const q:Quote<{extra:number;read():n
     /not assignable|construction context/u,
   );
   assert.doesNotMatch(diagnostic, /RESIDUAL EXECUTED/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+});
+
+test("configured native class construction preserves parameter-property owners only for the direct public result", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.mts"]));
+  f.write(
+    "src/main.mts",
+    'import {make} from "./ops.tmacro" with {type:"macro"};export const instance=make();export const result=Reflect.get(instance,"total");',
+  );
+  f.write(
+    "src/ops.tmacro",
+    `${meta}export function make():Quote<object>{
+    return quote{new (class{total:number;constructor(public x:number,private bonus=x+2){this.total=this.x+this.bonus}})(20)};
+  }`,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.equal(evaluate(f, "out/main.mjs"), 42);
+  const consumer = f.write(
+    "client/use.mts",
+    [
+      'import {instance} from "../out/main.mjs";',
+      "export const value: object = instance;",
+      "// @ts-expect-error The generated class surface is not the public ABI.",
+      "instance.total;",
+    ].join("\n"),
+  );
+  ok(
+    f.node(
+      fileURLToPath(new URL("./bin/tsc", import.meta.resolve("typescript/package.json"))),
+      "--ignoreConfig",
+      "--noEmit",
+      "--strict",
+      "--module",
+      "nodenext",
+      consumer,
+    ),
+  );
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write(
+    "src/trip.tmacro",
+    `${meta}export function trip():Quote<number>{throw Error("RESIDUAL EXECUTED")}`,
+  );
+  f.write(
+    "src/ops.tmacro",
+    `${meta}import {trip} from "./trip.tmacro" with {type:"macro"};
+export function make():Quote<object>{const q:Quote<object>=quote{new (class{sentinel=trip();constructor(private readonly tag:number){}})(21)};return quote{({nested:~{q}})}}`,
+  );
+  ok(f.native("--noEmit"));
+  const message = rejected(
+    f.mprog("build", "-p", f.cfg),
+    /unnameable native class.*original returned quote/u,
+  );
+  assert.doesNotMatch(message, /RESIDUAL EXECUTED/u);
   assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
 });

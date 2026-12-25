@@ -15,6 +15,7 @@ import {
   contextOwnerAt,
   contextPeerInsertion,
   nativeIdentifierNames,
+  nativeRootClass,
   renderContextRecipe,
   verifyContextBindings,
   verifyContextObservation,
@@ -212,16 +213,26 @@ export function verifyQuoteContexts(
     }
     const raw = expressionAt(source, context.raw);
     if (meta.rootOnly) {
-      const cls = raw && unwrap(raw);
+      const operand = raw && unwrap(raw);
       const returned = origin.returnedOperand && unwrap(origin.returnedOperand);
       if (
-        !cls ||
-        !ast.isClassExpression(cls) ||
+        !operand ||
         context.mode !== "bare" ||
         !meta.C ||
-        (origin.original && (!returned || returned !== cls))
+        (origin.original && returned !== operand)
       ) {
         failed(context, "an unnameable native class must be the original returned quote");
+      }
+      if (
+        meta.rootOnly === "instance" &&
+        !context.observed.some(
+          ({ observation, offset }) =>
+            observation.kind === "new" &&
+            observation.classConstruction &&
+            offset === operand.getStart(),
+        )
+      ) {
+        failed(context, "missing the direct native constructor selection");
       }
     }
     const at = raw && contextPeerInsertion(raw);
@@ -481,11 +492,10 @@ export function verifyQuoteContexts(
       // The author's native class has an unnameable I. It is never made
       // available to enclosing quote syntax. Only the actual public boundary
       // may consume it, with the genuine C and P proved equal in this checker.
-      const cls = unwrap(raw);
       if (
         !C ||
         !boundary.meta.rootOnly ||
-        !ast.isClassExpression(cls) ||
+        nativeRootClass(checker, raw, actual) !== boundary.meta.rootOnly ||
         actual.isErrorType() ||
         !checker.isTypeAssignableTo(actual, checker.getTypeFromTypeNode(C))
       ) {
