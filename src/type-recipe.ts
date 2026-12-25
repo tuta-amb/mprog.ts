@@ -20,7 +20,7 @@ export type TypeOrigin =
   // A proven inline caller function is a separate source of native evidence.
   // It denotes a particular original argument, not the corresponding
   // argument of whichever macro eventually returns the saved syntax.
-  | { readonly argument: number; readonly receipt: CapturedExpression }
+  | { readonly argument: number }
   | { readonly scalar: string };
 export interface TypeRecipe {
   readonly text: string;

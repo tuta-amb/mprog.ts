@@ -1,6 +1,7 @@
 import * as ast from "typescript/ast";
 import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
+import type { CapturedExpression } from "./capture-types.ts";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject, type ProjectSelector } from "./native-project.ts";
@@ -15,6 +16,11 @@ import {
   type TypeOrigin,
   type TypeRecipe,
 } from "./type-recipe.ts";
+
+// The frozen origin is a capability, not a user-supplied argument index.
+// It keeps its capture-time proof only while the original recipe survives;
+// another argument or even an identical source spelling cannot manufacture it.
+const inlineReceipts = new WeakMap<Extract<TypeOrigin, { argument: number }>, CapturedExpression>();
 
 function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNode | undefined {
   let n: ast.Node | undefined = ast.getTokenAtPosition(source, start);
@@ -154,10 +160,11 @@ export function verifyTypeOccurrences(
   const original = range && callAt(source, range);
   for (const use of uses) {
     const node = typeAt(source, use.start, use.end);
+    const capture = "argument" in use.origin && inlineReceipts.get(use.origin);
     const valid =
       node &&
       ("argument" in use.origin
-        ? ledger.verifyPeer({ ...use, capture: use.origin.receipt }, source, c, anchor)
+        ? capture && ledger.verifyPeer({ ...use, capture }, source, c, anchor)
         : original && verified(c, original, node, use.origin, use.authored, anchor));
     if (!valid) {
       throw new Error(
@@ -244,7 +251,11 @@ export function captureInlineType(
         return;
       }
       const receipt = ledger.capturePeer(candidate, checker, bind);
-      return receipt && { text, origin: { argument: index, receipt } };
+      if (receipt) {
+        const origin = Object.freeze({ argument: index });
+        inlineReceipts.set(origin, receipt);
+        return { text, origin };
+      }
     },
   );
 }
