@@ -287,8 +287,7 @@ argument and does not receive an erased wrapper. Preserve its own native
 inferred return and type predicate by its original source range, just as for
 its contextual parameters and selected overloads. When the surrounding
 conditional, comma expression or invocation moves, recheck those observations
-at each surviving insertion. A matching runtime value is not evidence for a
-changed native signature; discarded syntax still imposes no surviving proof.
+at each surviving insertion. A shorthand method in an object literal can receive the same native contextual return as an arrow-valued property and receives the same observation, never an expression wrapper. A matching runtime value is not evidence for a changed native signature; discarded syntax still imposes no surviving proof.
 
 ## Direct captured callable return covariance
 

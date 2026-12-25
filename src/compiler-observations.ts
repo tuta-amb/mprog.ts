@@ -3,6 +3,7 @@ import { type Checker, type Program, SymbolFlags, type Type } from "typescript/s
 import type { CaptureLedger } from "./capture.ts";
 import {
   type Atom,
+  capturedReturnSite,
   inspectCapture,
   signatureResultFacts,
   typeFacts,
@@ -353,7 +354,7 @@ export class NativeObservations {
             if (
               !(error instanceof UnprovedCaptureType) ||
               !suspended ||
-              !(ast.isArrowFunction(node) || ast.isFunctionExpression(node))
+              !capturedReturnSite(node)
             ) {
               throw error;
             }

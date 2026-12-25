@@ -3,7 +3,13 @@
  * No native AST/checker object survives the snapshot that produced evidence. */
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
-import { type Atom, type CaptureFacts, inspectCapture, typeFacts } from "./capture-evidence.ts";
+import {
+  type Atom,
+  type CaptureFacts,
+  capturedReturnSite,
+  inspectCapture,
+  typeFacts,
+} from "./capture-evidence.ts";
 import {
   type CapturedExpression,
   type CaptureOccurrence,
@@ -250,7 +256,7 @@ export class CaptureLedger {
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
       const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
-      const deferred = ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+      const deferred = capturedReturnSite(node);
       if (deferred) {
         node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
       }

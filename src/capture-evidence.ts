@@ -286,6 +286,20 @@ function suspensionOwner(n: ts.Node) {
   }
 }
 
+/** A returned object-literal method can be contextually typed just like a
+ * function-valued property. Class members and explicitly annotated returns
+ * do not earn a new observation or a direct expression boundary. */
+export function capturedReturnSite(
+  n: ts.Node,
+): n is ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration {
+  return (
+    (ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n) ||
+      (ts.isMethodDeclaration(n) && ts.isObjectLiteralExpression(n.parent))) &&
+    !n.type
+  );
+}
+
 /** Compute the same observation in both revisions. There is no reliance on
  * native symbol/type IDs remaining stable between checker lifetimes. */
 export function inspectCapture(
@@ -383,7 +397,7 @@ export function inspectCapture(
   // Finding the same function declaration is insufficient: an unannotated
   // return (including a predicate) may have gained a different contextual type.
   // An explicitly typed return already has ordinary source binding evidence.
-  if (!typeQuery && (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && !n.type) {
+  if (!typeQuery && capturedReturnSite(n)) {
     const label = "nested function's inferred return or narrowing";
     const signature = checker.getSignatureFromDeclaration(n);
     try {
