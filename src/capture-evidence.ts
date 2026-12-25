@@ -316,6 +316,41 @@ export function capturedReturnSite(
   );
 }
 
+export function arrayFacts(n: ts.ArrayLiteralExpression, c: Checker, anchor: (d: ts.Node) => Atom) {
+  return latentFacts("array construction", () => {
+    const t = c.getTypeAtLocation(n);
+    return t.isErrorType() ? undefined : typeFacts(t, c, anchor);
+  });
+}
+
+/** The native AST represents assignment patterns as literal expressions.
+ * Follow only target positions. Computed keys and default values construct
+ * ordinary values even inside a destructuring assignment. */
+export function assignmentPattern(node: ts.ArrayLiteralExpression): boolean {
+  for (let n: ts.Node = node; n.parent; n = n.parent) {
+    const p = n.parent;
+    if (ts.isBinaryExpression(p)) {
+      return p.left === n && p.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+    }
+    if (ts.isForOfStatement(p)) {
+      return p.initializer === n;
+    }
+    if (
+      !(
+        ts.isParenthesizedExpression(p) ||
+        ts.isArrayLiteralExpression(p) ||
+        ts.isSpreadElement(p) ||
+        ts.isSpreadAssignment(p) ||
+        ts.isObjectLiteralExpression(p) ||
+        (ts.isPropertyAssignment(p) && p.initializer === n)
+      )
+    ) {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Compute the same observation in both revisions. There is no reliance on
  * native symbol/type IDs remaining stable between checker lifetimes. */
 export function inspectCapture(
@@ -355,7 +390,7 @@ export function inspectCapture(
   // Native array and tuple syntax has an implicit declaration owner even
   // though there is no authored identifier to capture. Preserve that owner
   // across private peer snapshots as well as actual copied type syntax.
-  if (!typeQuery && ts.isArrayLiteralExpression(n)) {
+  if (!typeQuery && ts.isArrayLiteralExpression(n) && !assignmentPattern(n)) {
     const type = checker.getTypeAtLocation(n);
     // An unbounded array cannot acquire a fixed tuple shape simply because
     // its bytes moved. This is one-way: already-fixed tuples may widen, and

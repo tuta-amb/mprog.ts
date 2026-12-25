@@ -1,7 +1,11 @@
 import type * as ast from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
-import type { InlineCallableWitness, RetainedQuoteContext } from "./capture-types.ts";
+import type {
+  CapturedExpression,
+  InlineCallableWitness,
+  RetainedQuoteContext,
+} from "./capture-types.ts";
 import { constantValue } from "./compiler-constants.ts";
 import type { PreparedMacroModule } from "./compiler-types.ts";
 import { captureExpression } from "./runtime.ts";
@@ -15,6 +19,7 @@ interface Ready {
   readonly call: MacroApplication;
   readonly module: PreparedMacroModule;
   readonly args: readonly unknown[];
+  readonly captures: ReadonlyMap<number, CapturedExpression>;
   readonly strictChild: boolean;
 }
 
@@ -78,18 +83,19 @@ export function nextInvocation(
       call = error.call;
       continue;
     }
+    const captures = new Map<number, CapturedExpression>();
     for (const i of suspended) {
-      args[i] = captureExpression(
-        ledger.capture(
-          file,
-          node.arguments[i],
-          checker,
-          false,
-          contexts,
-          inlineCallable?.(node, i),
-        ),
+      const token = ledger.capture(
+        file,
+        node.arguments[i],
+        checker,
+        false,
+        contexts,
+        inlineCallable?.(node, i),
       );
+      captures.set(i, token);
+      args[i] = captureExpression(token);
     }
-    return { call, module, args, strictChild: call !== root };
+    return { call, module, args, captures, strictChild: call !== root };
   }
 }
