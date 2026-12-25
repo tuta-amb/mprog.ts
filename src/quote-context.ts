@@ -534,12 +534,18 @@ function overflowLiteral(node: ast.Node): ast.Node {
     ? createNumericLiteral("1e309", ast.TokenFlags.None)
     : visitEachChild(node, overflowLiteral);
 }
+// This lexical alternative carries no author declaration at all. In
+// particular, don't make a record that was portable with neutral printing
+// start naming a build-only alias simply because that alias is in scope.
+function literalTree(node: ast.TypeNode): boolean {
+  if (ast.isParenthesizedTypeNode(node)) {
+    return literalTree(node.type);
+  }
+  return ast.isUnionTypeNode(node) ? node.types.every(literalTree) : ast.isLiteralTypeNode(node);
+}
+const recipeFlags = NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias;
 function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node) {
-  let node = checker.typeToTypeNode(
-    t,
-    site,
-    NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
-  );
+  let node = checker.typeToTypeNode(t, site, recipeFlags);
   // Native TS 7.1.2 node builder lacks an empty-tuple spelling for a
   // genuinely inferred tuple target (notably Function.call's [] rest).
   // The native tuple target determines this sole candidate; the bound peer
@@ -655,6 +661,13 @@ export function authorQuoteContexts(
     } while (file.text.includes(alias) || reservedNames.has(alias));
     return { text, actual, alias, callable, at };
   };
+  function payload(t: Type, read: Candidate["actual"], call: ast.CallExpression) {
+    // TS may retain an inaccessible nested alias when printing a literal
+    // union without a lexical site. Only select its scoped alternative when
+    // TS itself produces a closed tree of literals, not another identifier.
+    const scoped = t.isUnionType() && project.checker.typeToTypeNode(t, call, recipeFlags);
+    return candidate(t, read, undefined, scoped && literalTree(scoped) ? call : undefined);
+  }
   for (const quote of unit.projection.quotes) {
     for (const hole of quote.holes) {
       if (hole.category !== "expr") {
@@ -670,10 +683,7 @@ export function authorQuoteContexts(
       const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
       dataContexts.set(hole.start, { ...unavailable(location), contextTarget: "data" });
       const at = contextPeerInsertion(call);
-      // A detached native printer can preserve an inaccessible alias to a
-      // literal union. Supply the genuine lexical call for this peer, just as
-      // observations use their own site; the rebound Type is still required.
-      const I = candidate(types.I, (p, n) => dataTypes(p, n, 0)?.I, undefined, call);
+      const I = payload(types.I, (p, n) => dataTypes(p, n, 0)?.I, call);
       if (at === undefined || !I) {
         continue;
       }
@@ -724,8 +734,8 @@ export function authorQuoteContexts(
     if (at === undefined || !types) {
       continue;
     }
-    const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I, undefined, call);
-    const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C, undefined, call);
+    const I = payload(types.I, (p, n) => quoteTypes(p, n, 0)?.I, call);
+    const C = types.C && payload(types.C, (p, n) => quoteTypes(p, n, 0)?.C, call);
     const rootOnly = !I && rootClass(project, call, types) ? "class" : undefined;
     if ((!I && !rootOnly) || (types.C && !C)) {
       continue;
