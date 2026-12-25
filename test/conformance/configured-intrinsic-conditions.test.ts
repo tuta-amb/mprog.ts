@@ -52,6 +52,46 @@ function project(t: TestContext, intrinsic: string, mapped = false) {
   const build = (...flags: string[]) => f.node(...flags, cli, "build", "-p", f.cfg);
   return { f, configure, output, marks, build };
 }
+test("a private typeof witness for a quoted imported field requires the actual native runtime condition", (t) => {
+  const { f, configure, output, marks, build } = project(t, "node-addons");
+  f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};const pick=()=>-99;export const answer=choose()+0*pick();',
+  );
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";export function choose():Quote<number>{const r=quote{({read:pick})};return quote{~{r}.read()};}',
+  );
+  configure("node-addons");
+  ok(f.native("--noEmit"));
+  ok(build());
+  assert.equal(marks(), "");
+  assert.equal(output(), "42");
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  const initialized = marks();
+  configure();
+  ok(f.native("--noEmit"));
+  rejected(
+    build(),
+    /condition.*(?:owner|declaration|depend)|(?:owner|declaration|depend).*condition/iu,
+  );
+  assert.equal(marks(), initialized);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+  ok(build("--no-addons"));
+  assert.equal(marks(), initialized);
+  assert.equal(output("--no-addons"), "13");
+  const seen = marks();
+  // Even on the mismatched route, a dropped quote must not leave a query or
+  // an otherwise-unused import. Executing the published application is inert.
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";export function choose():Quote<number>{void quote{({read:pick})};return quote{0};}',
+  );
+  ok(build());
+  assert.doesNotMatch(readFileSync(f.path("out/app.mjs"), "utf8"), /edition|\$mprog\$runtime/u);
+  assert.equal(output(), "0");
+  assert.equal(marks(), seen);
+});
 test("node-addons cannot initialize a different typed ordinary build helper before admission", (t) => {
   const { f, configure, output, marks, build } = project(t, "node-addons");
   f.write(

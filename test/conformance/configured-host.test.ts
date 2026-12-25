@@ -305,11 +305,12 @@ test("configured transport preserves shorthand key and defers unsupported namesp
     meta +
       'import {pick} from "./helper.js";import * as all from "./helper.js";' +
       "export function good():Quote<number>{void quote{all.pick(100)};const o=quote{({pick})};return quote{~{o}.pick(41)}}" +
+      "export function both():Quote<number[]>{const o=quote{({pick})};return quote{[~{o}.pick(1),~{o}.pick(40)]}}" +
       "export function bad():Quote<number>{return quote{all.pick(1)}}",
   );
   const main = f.write(
     "src/main.ts",
-    `import {good} from "./outer.tmacro" ${marked};export const v=good();`,
+    `import {good,both} from "./outer.tmacro" ${marked};const pick=()=>-1, $mprog$runtime1=()=>-2;export const v=[good(),pick(),$mprog$runtime1(),...both()];`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
   using session = openConfiguredProject(f.cfg, [], "author-peers");
@@ -322,7 +323,28 @@ test("configured transport preserves shorthand key and defers unsupported namesp
   assert.equal(good.runtimeImports?.length, 1);
   assert.match(good.text, /pick:\s*\$mprog\$runtime1/u);
   assert.doesNotMatch(good.text, /100/u);
+  const copies = module.invokeAnnotated("both", [], {}, site);
+  const live = copies.runtimeImports?.map((r) => copies.text.slice(r.start, r.end));
+  assert.ok(live);
+  assert.equal(new Set(live).size, 2);
+  assert.deepEqual(
+    copies.contexts?.flatMap((c) => (c.runtimeValues ? [c.runtimeValues.map((v) => v.name)] : [])),
+    live.map((name) => [name]),
+  );
   assert.throws(() => module.invoke("bad", [], {}, site), /runtime transport.*named ordinary/u);
+  ok(f.mprog("build", "-p", f.cfg));
+  const expanded = ok(f.mprog("expand", main, "-p", f.cfg));
+  assert.doesNotMatch(expanded, /typeof \$mprog\$runtime|\$mprog\$contextPeer|all\.pick/u);
+  assert.match(expanded, /from "\.\/helper\.js"/u);
+  const js = readFileSync(f.path("out/main.js"), "utf8");
+  assert.doesNotMatch(js, /all\.pick|typeof \$mprog\$runtime/u);
+  const url = JSON.stringify(pathToFileURL(f.path("out/main.js")).href);
+  assert.equal(
+    ok(
+      f.node("--input-type=module", "-e", `import {v} from ${url};console.log(v.join(":"))`),
+    ).trim(),
+    "42:-1:-2:2:41",
+  );
 });
 
 test("configured demanding a build loader blocker rejects the entire actual dependency closure before initialization", (t) => {
