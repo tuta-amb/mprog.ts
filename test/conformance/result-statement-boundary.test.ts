@@ -160,3 +160,18 @@ test("a check-only keyof probe sees the original statement's flow, not the prece
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout.trim(), "done");
 });
+
+test("native inline caller capture retains void across unreachable and reachable statement contexts", (t) => {
+  parity(
+    t,
+    `const xs:number[]=[]
+function named(){xs.push(2)}
+if(false) run(()=>{xs.push(-1)})
+while(false) run(function(){xs.push(-2)})
+if(true) run(()=>{xs.push(1)})
+if(false) run(named)
+run(named)
+console.log(xs.join(','))`,
+    "1,2",
+  );
+});
