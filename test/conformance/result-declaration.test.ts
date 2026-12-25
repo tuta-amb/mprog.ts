@@ -267,10 +267,21 @@ test("a same-spelling caller type cannot certify the inaccessible return of an i
       type Private = { score: number };
       dishonest(source());`,
   };
-  await assert.rejects(
-    compileProject({ entry: "main.ts", files }),
-    /declared result|public result|nameable|assignable|scope|type.*(?:represented|reif)/iu,
-  );
+  await assert.rejects(compileProject({ entry: "main.ts", files }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    if (error.message.includes("TS2769")) {
+      // The native witness may reject the actual inaccessible Private
+      // shape before the generic result-nameability proof is reached.
+      assert.match(error.message, /main\.ts(?:\(5,7\)|:5:7)/u);
+      assert.match(error.message, /'score' does not exist in type 'Private'/u);
+    } else {
+      assert.match(
+        error.message,
+        /declared result|public result|nameable|assignable|scope|type.*(?:represented|reif)/iu,
+      );
+    }
+    return true;
+  });
 });
 
 test("an accessible imported type is retained even when its exported name is shadowed", async () => {
