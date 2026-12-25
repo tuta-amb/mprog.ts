@@ -1,5 +1,6 @@
 import * as ast from "typescript/ast";
-import type { Checker, Snapshot, Type } from "typescript/sync";
+import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
+import type { CaptureLedger } from "./capture.ts";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject, type ProjectSelector } from "./native-project.ts";
@@ -24,6 +25,44 @@ function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNod
     n = n.parent;
   }
 }
+/** The authored callback's genuine native contextual and actual callable
+ * must agree with the resolved syntax-formal parameter. Only inline function
+ * literals qualify; moving a property reference can change its receiver even
+ * when the callable's type is unchanged. */
+export function inlineCallableType(
+  checker: Checker,
+  call: ast.CallExpression,
+  index: number,
+): Type | undefined {
+  const arg = call.arguments[index];
+  if (!arg) {
+    return;
+  }
+  let expression = arg;
+  while (ast.isParenthesizedExpression(expression)) {
+    expression = expression.expression;
+  }
+  if (!ast.isArrowFunction(expression) && !ast.isFunctionExpression(expression)) {
+    return;
+  }
+  const signature = checker.getResolvedSignature(call);
+  if (checker.isUnknownSignature(signature)) {
+    return;
+  }
+  const actual = checker.getTypeAtLocation(arg);
+  const contextual = checker.getContextualType(arg) ?? checker.getContextualType(expression);
+  const formal = checker.getParameterType(signature, index);
+  if (
+    !contextual ||
+    !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
+    !retainsTypeIdentity(checker, actual, contextual, call) ||
+    !retainsTypeIdentity(checker, actual, formal, call)
+  ) {
+    return;
+  }
+  return actual;
+}
+
 function authentic(
   c: Checker,
   call: ast.CallExpression,
@@ -90,6 +129,9 @@ function verified(
   // A pasted generic function literal can legitimately obtain fresh native
   // IDs for its local binders. The capture ledger additionally verifies every
   // binding in the copied source, including which receiver owns a type query.
+  if (!("slot" in origin)) {
+    return false;
+  }
   const explicit = call.typeArguments?.[origin.slot];
   return (
     authored &&
@@ -103,20 +145,108 @@ function verified(
 export function verifyTypeOccurrences(
   c: Checker,
   source: ast.SourceFile,
-  range: { start: number; end: number },
+  range: { start: number; end: number } | undefined,
   uses: readonly TypeOccurrence[],
   caller: () => string,
   anchor: DeclarationAnchor,
+  ledger: CaptureLedger,
 ): void {
-  const original = callAt(source, range);
+  const original = range && callAt(source, range);
   for (const use of uses) {
     const node = typeAt(source, use.start, use.end);
-    if (!original || !node || !verified(c, original, node, use.origin, use.authored, anchor)) {
+    const valid =
+      node &&
+      ("argument" in use.origin
+        ? ledger.verifyPeer({ ...use, capture: use.origin.receipt }, source, c, anchor)
+        : original && verified(c, original, node, use.origin, use.authored, anchor));
+    if (!valid) {
       throw new Error(
         `${caller()}: ${use.at}: cannot reify this type splice here; use an accessible caller type`,
       );
     }
   }
+}
+
+/** Bind the proposed source type in a throwaway native sibling while the
+ * actual application still exists in its original lexical/contextual scope.
+ * No emitted spans, root files, or builder calls are added by this probe. */
+function withApplicationPeer<T>(
+  call: ast.CallExpression,
+  text: string,
+  open: (source: string) => Snapshot,
+  anchor: DeclarationAnchor,
+  select: ProjectSelector,
+  read: (
+    checker: Checker,
+    original: ast.CallExpression,
+    candidate: ast.TypeNode,
+    bind: DeclarationAnchor,
+  ) => T,
+): T | undefined {
+  const file = call.getSourceFile();
+  const start = call.getStart();
+  const prefix = `${needsStatementSeparator(call) ? ";" : ""}((function():boolean{return true;})() ? `;
+  const left = prefix + call.getText() + " : (void (0 as unknown as ";
+  const suffix = "), (function():never{throw 0;})()))";
+  using snap = open(file.text.slice(0, start) + left + text + suffix + file.text.slice(call.end));
+  const { program, checker } = select(snap);
+  const source = program.getSourceFile(file.fileName);
+  if (!source) {
+    return;
+  }
+  const original = callAt(source, { start: start + prefix.length, end: call.end + prefix.length });
+  const type = typeAt(source, start + left.length, start + left.length + text.length);
+  // This read-only probe did not edit the project's provenance ledger. Only
+  // declarations from original bytes have an identity in it.
+  const bind: DeclarationAnchor = (node) => {
+    const p = node.getStart();
+    if (node.getSourceFile().fileName !== file.fileName || p < start) {
+      return anchor(node);
+    }
+    const end = start + left.length + text.length + suffix.length;
+    if (p >= end) {
+      return anchor(node, p - (end - call.end));
+    }
+    if (p >= start + prefix.length && p < call.end + prefix.length) {
+      return anchor(node, p - prefix.length);
+    }
+  };
+  return original && type ? read(checker, original, type, bind) : undefined;
+}
+
+/** A builder can retain a quote from one application and replay it in
+ * another file or another macro. Verify the portable type against its
+ * actual original callback now. The receipt is only binding evidence:
+ * each use must additionally prove the raw and outward native type. */
+export function captureInlineType(
+  call: ast.CallExpression,
+  index: number,
+  text: string,
+  open: (source: string) => Snapshot,
+  anchor: DeclarationAnchor,
+  ledger: CaptureLedger,
+  select: ProjectSelector,
+): TypeRecipe | undefined {
+  return withApplicationPeer(
+    call,
+    text,
+    open,
+    anchor,
+    select,
+    (checker, original, candidate, bind) => {
+      const actual = inlineCallableType(checker, original, index);
+      const rebound = checker.getTypeFromTypeNode(candidate);
+      if (
+        !actual ||
+        rebound.isErrorType() ||
+        !retainsTypeIdentity(checker, actual, rebound, original)
+      ) {
+        return;
+      }
+      const receipt = ledger.capturePeer(candidate, checker, bind);
+      return receipt && { text, origin: { argument: index, receipt } };
+    },
+  );
 }
 
 /** TS 7 has no public checker.keyof(Type). Bind a real keyof type node at
@@ -129,43 +259,21 @@ export function nativeOutputKeys(
   anchor: DeclarationAnchor,
   select: ProjectSelector = firstProject,
 ): ReadonlySet<string> | undefined {
-  const file = call.getSourceFile();
-  const start = call.getStart();
-  const prefix = `${needsStatementSeparator(call) ? ";" : ""}((function():boolean{return true;})() ? `;
-  const left = prefix + call.getText() + " : (void (0 as unknown as ";
-  const key = `keyof (${recipe.text})`;
-  const suffix = "), (function():never{throw 0;})()))";
-  using snap = open(file.text.slice(0, start) + left + key + suffix + file.text.slice(call.end));
-  const { program, checker } = select(snap);
-  const source = program.getSourceFile(file.fileName);
-  if (!source) {
-    return;
-  }
-  const original = callAt(source, { start: start + prefix.length, end: call.end + prefix.length });
-  const type = typeAt(source, start + left.length, start + left.length + key.length);
-  // This read-only probe did not edit the project's provenance ledger. Only
-  // declarations from original bytes have an identity in it.
-  const bind: DeclarationAnchor = (node) => {
-    const p = node.getStart();
-    if (node.getSourceFile().fileName !== file.fileName || p < start) {
-      return anchor(node);
-    }
-    const end = start + left.length + key.length + suffix.length;
-    if (p >= end) {
-      return anchor(node, p - (end - call.end));
-    }
-    if (p >= start + prefix.length && p < call.end + prefix.length) {
-      return anchor(node, p - prefix.length);
-    }
-  };
-  if (
-    !original ||
-    !type ||
-    !ast.isTypeOperatorNode(type) ||
-    !ast.isParenthesizedTypeNode(type.type) ||
-    !verified(checker, original, type.type.type, recipe.origin, !!recipe.copy, bind)
-  ) {
-    return;
-  }
-  return literalKeys(checker.getTypeFromTypeNode(type));
+  return withApplicationPeer(
+    call,
+    `keyof (${recipe.text})`,
+    open,
+    anchor,
+    select,
+    (checker, original, type, bind) => {
+      if (
+        !ast.isTypeOperatorNode(type) ||
+        !ast.isParenthesizedTypeNode(type.type) ||
+        !verified(checker, original, type.type.type, recipe.origin, !!recipe.copy, bind)
+      ) {
+        return;
+      }
+      return literalKeys(checker.getTypeFromTypeNode(type));
+    },
+  );
 }
