@@ -155,3 +155,24 @@ test("deep finite alias arguments remain ordinary checked application types", as
   assert.match(result.expanded["main.ts"], /type Public=Box<Box</u);
   assert.doesNotMatch(result.js["main.js"], /seven\(/u);
 });
+
+test("a finite public tuple can share its nested native target without overflowing", async () => {
+  const depth = 15;
+  const layers = Array.from(
+    { length: depth },
+    (_, i) => `type L${i + 1}=Pair<L${i},L${i}>;const n${i + 1}:L${i + 1}=[n${i},n${i}];`,
+  ).join("");
+  const { js } = await compileProject({
+    entry: "main.ts",
+    files: {
+      "value.tmacro": counter,
+      "main.ts":
+        'import {seven} from "./value.tmacro" with {type:"macro"};' +
+        "type Pair<A,B>=readonly[A,B];type L0=7;const n0:L0=7;" +
+        layers +
+        `export type Public=L${depth};const value:Public=n${depth};const n:7=value${"[0]".repeat(depth)};export const answer=n+seven();`,
+    },
+  });
+  const app = await import(`data:text/javascript,${encodeURIComponent(js["main.js"])}`);
+  assert.equal(app.answer, 14);
+});

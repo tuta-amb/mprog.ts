@@ -101,6 +101,66 @@ test("closed numeric, boolean, and bigint results survive unrelated boxed amendm
   detached(f, "out", check("P."));
 });
 
+test("closed structural predicate signatures are not separately exposed values", (t) => {
+  const f = fixture(t, "interface String{authorOnly:true}", "interface String{ordinaryOnly:false}");
+  const body = `
+    export type Left={v:"foo"} extends {v:{readonly length:number}}?1:2;
+    export type Right={v:7} extends {v:"foo"}?1:2;
+    export type Nested={v:{arg:"foo"}} extends {v:{arg:{length:number}}}?1:2;
+    export type Fn=((v:"foo")=>number) extends ((v:"foo")=>number)?1:2;
+    export type Indexed={[k:string]:"foo"} extends {[k:string]:{length:number}}?1:2;
+  `;
+  const check = (ns: string) =>
+    `declare const actual:[${ns}Left,${ns}Right,${ns}Nested,${ns}Fn,${ns}Indexed];const expected:[1,2,1,1,1]=actual;const inhabitant:typeof actual=[1,2,1,1,1];`;
+  nativePair(f, body, check(""), check("P."));
+  ok(f.mprog("build", "-p", f.cfg));
+  detached(f, "out", check("P."));
+});
+
+test("an inline predicate result proof keeps actual differences, named references, branches and other public values", (t) => {
+  const f = fixture(t, `${yes}type AmbientLength=number;`, `${no}type AmbientLength=number;`);
+  f.write("src/app.ts", `${macro}export type Initial=7;`);
+  ok(f.mprog("build", "-p", f.cfg));
+  const before = tree(f.path("out"));
+  const receipt = tree(f.path(".mprog"));
+  const condition = '{v:"foo"} extends {v:{readonly length:number}}';
+  nativePair(
+    f,
+    'export type Public={v:"foo"} extends {v:{ambientFlag:true}}?1:2;',
+    proof("Public", "1"),
+    proof("P.Public", "2"),
+  );
+  rejected(f.mprog("build", "-p", f.cfg), /native closed conditional Public.*owners/u);
+  assert.deepEqual(tree(f.path("out")), before);
+  assert.deepEqual(tree(f.path(".mprog")), receipt);
+
+  for (const [body, producer, consumer, value = "1"] of [
+    [`export type Public=${condition}?1:2;export type Other={v:"foo"};`, "Public", "P.Public"],
+    [`export type Public=${condition}?"chosen":"other";`, "Public", "P.Public", '"chosen"'],
+    [
+      'export type Public={v:"foo"} extends {v:{readonly length:AmbientLength}}?1:2;',
+      "Public",
+      "P.Public",
+    ],
+    [`export type Public=string extends string?(${condition}?1:2):3;`, "Public", "P.Public"],
+    [
+      `export type Public=${condition}?{result:1}:{result:2};`,
+      'Public["result"]',
+      'P.Public["result"]',
+    ],
+    [
+      'export type Public<T={v:"foo"}>=T extends {v:{readonly length:number}}?1:2;',
+      "Public",
+      "P.Public",
+    ],
+  ] as const) {
+    nativePair(f, body, proof(producer, value), proof(consumer, value));
+    rejected(f.mprog("build", "-p", f.cfg), /standalone declaration proof.*owner/u);
+    assert.deepEqual(tree(f.path("out")), before);
+    assert.deepEqual(tree(f.path(".mprog")), receipt);
+  }
+});
+
 test("a canonical string result and an unchanged non-distributive keyof outcome need no unrelated predicate owners", (t) => {
   const f = fixture(
     t,

@@ -160,6 +160,7 @@ function references(
   const implicit: ts.Node[] = [];
   const exposed: ts.Node[] = [];
   const reduced = new Set<ts.ConditionalTypeNode>();
+  let inProvenOperand = false;
   let keySites = 0;
   const symbols: (NativeSymbol | undefined)[] = [];
   function operand(node: ts.TypeNode, unwrapReadonly = false) {
@@ -301,6 +302,18 @@ function references(
     }
     return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n) ? [] : undefined;
   }
+  function visitOperand(n: ts.Node, proven: boolean) {
+    // Only this exact closed comparison's operands are hidden value shapes.
+    // Do not carry the exemption into its result branches or a separate
+    // referenced declaration. Named dependencies are still visited normally.
+    const previous = inProvenOperand;
+    inProvenOperand ||= proven;
+    try {
+      visit(n);
+    } finally {
+      inProvenOperand = previous;
+    }
+  }
   function visit(n: ts.Node) {
     if (hidden?.has(n)) {
       return;
@@ -315,6 +328,7 @@ function references(
     // literal nested in a conditional, mapped key or generic argument is
     // not necessarily a value the consumer can observe.
     if (
+      !inProvenOperand &&
       (ts.isTypeAliasDeclaration(n) ||
         ts.isVariableDeclaration(n) ||
         ts.isParameterDeclaration(n) ||
@@ -339,15 +353,16 @@ function references(
     if (ts.isConditionalTypeNode(n)) {
       const source = operand(n.checkType);
       const target = operand(n.extendsType);
+      const proven = reduced.has(n);
       if (
         closedScalar(source) &&
         ts.isTypeOperatorNode(target) &&
         target.operator === ts.SyntaxKind.KeyOfKeyword
       ) {
         const scalar = operand(target.type);
-        if (reduced.has(n) || (closedScalar(scalar) && keys.selected(source, target, scalar))) {
-          visit(source);
-          visit(scalar);
+        if (proven || (closedScalar(scalar) && keys.selected(source, target, scalar))) {
+          visitOperand(source, proven);
+          visitOperand(scalar, proven);
           visit(n.trueType);
           visit(n.falseType);
           return;
@@ -355,17 +370,18 @@ function references(
       }
       const scalarTuple = (t: ts.TypeNode) =>
         ts.isTupleTypeNode(t) && t.elements.every(closedScalar);
-      if (!reduced.has(n) && !(scalarTuple(source) && scalarTuple(target))) {
+      if (!proven && !(scalarTuple(source) && scalarTuple(target))) {
         conditional(n);
       }
       // A named closed literal remains an operand, not a public value. Keep
       // unknown predicates and independently exported aliases on the full proof.
-      visit(
+      visitOperand(
         closedScalar(source) && (closedScalar(target) || ts.isTypeLiteralNode(target))
           ? source
           : n.checkType,
+        proven,
       );
-      visit(closedScalar(target) ? target : n.extendsType);
+      visitOperand(closedScalar(target) ? target : n.extendsType, proven);
       visit(n.trueType);
       visit(n.falseType);
       return;

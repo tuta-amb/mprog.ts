@@ -18,6 +18,7 @@ import { DEFAULT_TIMEOUT_MS, validTimeout } from "./worker-protocol.ts";
 const HELP = `Usage: mprog <build|check|expand> <source> [options]
        mprog <build|check> -p <config-or-directory>
        mprog expand <source> -p <config-or-directory>
+       mprog [build|check|expand] <--help|--version>
 
   build   Check and expand the project, then publish its configured outputs
   check   Check macro definitions, invocations, and expanded code; write nothing
@@ -34,10 +35,14 @@ const HELP = `Usage: mprog <build|check|expand> <source> [options]
 Build only projects and macros you trust: compilation executes macro code.
 `;
 class UsageError extends Error {}
-type Command = "build" | "check" | "expand";
+const commands = ["build", "check", "expand"] as const;
+type Command = (typeof commands)[number];
+function isCommand(value: string | undefined): value is Command {
+  return commands.some((command) => command === value);
+}
 function options(argv: string[]) {
   const [command, ...rest] = argv;
-  if (!["build", "check", "expand"].includes(command ?? "")) {
+  if (!isCommand(command)) {
     throw new UsageError("Expected build, check, or expand.");
   }
   let entry: string | undefined;
@@ -86,7 +91,7 @@ function options(argv: string[]) {
     }
     return {
       profile: "configured" as const,
-      command: command as Command,
+      command,
       project,
       entry,
       maxRounds,
@@ -105,7 +110,7 @@ function options(argv: string[]) {
     }
     return {
       profile: "configured" as const,
-      command: command as Command,
+      command,
       project: undefined,
       entry,
       maxRounds,
@@ -121,7 +126,7 @@ function options(argv: string[]) {
   return {
     profile: "closed" as const,
     timeoutMs,
-    command: command as Command,
+    command,
     entry: resolve(entry),
     root: resolve(root),
     outDir: flags.get("--out-dir") ?? "dist",
@@ -179,11 +184,15 @@ async function collect(root: string, out: string) {
   return files;
 }
 async function cli(argv: string[]) {
-  if (argv.length === 1 && ["--help", "-h", "help"].includes(argv[0])) {
+  // Information commands have the same exact standalone and subcommand forms.
+  // Do not reinterpret malformed arguments or select a project for these.
+  const info =
+    argv.length === 1 || (argv.length === 2 && isCommand(argv[0])) ? argv.at(-1) : undefined;
+  if (info === "--help" || info === "-h" || (info === "help" && argv.length === 1)) {
     process.stdout.write(HELP);
     return;
   }
-  if (argv.length === 1 && ["--version", "-v"].includes(argv[0])) {
+  if (info === "--version" || info === "-v") {
     console.log(
       JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version,
     );

@@ -33,11 +33,37 @@ test("help documents build, check, and expand; version is machine-readable", (t)
   const v = run(cwd, "--version");
   assert.equal(v.status, 0, v.stderr);
   assert.match(v.stdout.trim(), /^\d+\.\d+\.\d+(?:-\S+)?$/);
+  // Even a malformed project must not be read or executed for information flags.
+  const brokenConfig = join(cwd, "tsconfig.json");
+  const poisonedBuilder = join(cwd, "poison.tmacro");
+  writeFileSync(brokenConfig, "{not a config");
+  writeFileSync(poisonedBuilder, 'throw Error("help must not load a macro");');
+  for (const command of ["build", "check", "expand"]) {
+    for (const [flag, expected] of [
+      ["--help", h.stdout],
+      ["-h", h.stdout],
+      ["--version", v.stdout],
+      ["-v", v.stdout],
+    ]) {
+      const info = run(cwd, command, flag);
+      assert.equal(info.status, 0, info.stderr);
+      assert.equal(info.stdout, expected);
+      assert.equal(info.stderr, "");
+    }
+  }
+  assert.equal(run(cwd, "help").stdout, h.stdout);
+  assert.equal(existsSync(join(cwd, "dist")), false);
+  assert.equal(existsSync(join(cwd, ".mprog")), false);
+  assert.equal(readFileSync(brokenConfig, "utf8"), "{not a config");
+  assert.equal(readFileSync(poisonedBuilder, "utf8"), 'throw Error("help must not load a macro");');
 });
 test("rejects malformed invocations without stack traces or artifacts", (t) => {
   const cwd = project(t);
   for (const args of [
     ["explode", "main.ts"],
+    ["explode", "--help"],
+    ["build", "--help", "--unknown"],
+    ["build", "main.ts", "--version"],
     ["build"],
     ["expand", "main.ts", "--unknown"],
     ["build", "main.ts", "--out-dir"],
