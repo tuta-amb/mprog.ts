@@ -1120,7 +1120,7 @@ export async function compileProject(
           }
         }
         const modes: ContextMode[] = (rawResult.contexts ?? []).map((c) => {
-          if (c.meta.rootOnly) {
+          if (c.meta.rootOnly || c.meta.I?.bindings.some((b) => b.runtime)) {
             return "bare";
           }
           return c.meta.C ? "construction" : "inferred";
@@ -1272,7 +1272,7 @@ export async function compileProject(
         let chosen: ContextRendering | undefined;
         for (const [i, context] of (rawResult.contexts ?? []).entries()) {
           const choices: ContextMode[] = ["bare"];
-          if (!context.meta.rootOnly) {
+          if (!context.meta.rootOnly && !context.meta.I?.bindings.some((b) => b.runtime)) {
             choices.push("inferred");
             if (context.meta.C) {
               choices.push("construction");

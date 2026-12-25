@@ -49,6 +49,11 @@ export type ContextSlot = string | number;
  * frame tokens never leave the runtime. The caller gets only their recipes
  * and exact UTF-16 evidence ranges. Captured caller syntax has no such record. */
 export interface QuoteContextOccurrence {
+  /** Driver-named value occurrences rendered inside this particular quote. Private typeof witnesses may only borrow these aliases. */
+  readonly runtimeValues?: readonly {
+    readonly name: string;
+    readonly ref: RuntimeOccurrence["ref"];
+  }[];
   readonly start: number;
   readonly end: number;
   readonly meta: import("./quote-context.ts").QuoteContextMeta;

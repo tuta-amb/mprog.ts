@@ -31,6 +31,11 @@ import {
   retainsConstructionIdentity,
 } from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
+import {
+  authorRuntimeQuery,
+  type ContextRuntimeValue,
+  runtimeValues,
+} from "./context-runtime-value.ts";
 import { contextTypeHoles } from "./context-type-holes.ts";
 import type { HostAuthorPeer, HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
@@ -46,6 +51,7 @@ export interface ContextBinding {
   readonly kind: ast.SyntaxKind;
   readonly declarations: readonly string[];
   readonly localOwner?: number;
+  readonly runtime?: ContextRuntimeValue;
 }
 export interface ContextRecipe {
   readonly text: string;
@@ -310,6 +316,10 @@ export function nativeRootClass(
   }
   return "instance";
 }
+function quoteOperand(call: ast.CallExpression) {
+  const thunk = call.arguments[0];
+  return thunk && ast.isArrowFunction(thunk) && !ast.isBlock(thunk.body) ? thunk.body : undefined;
+}
 function rootClass(project: AuthorView, call: ast.CallExpression, types: { C?: Type; I: Type }) {
   const body = call.arguments[0];
   const c = project.checker;
@@ -433,6 +443,7 @@ function certifyRecipe(
   localOwner?: (declaration: ast.Node) => number | undefined,
   inaccessible?: (declaration: ast.Node) => void,
   typeHole?: (reference: ast.TypeReferenceNode) => number | undefined,
+  runtime?: readonly ContextRuntimeValue[],
 ): ContextRecipe | undefined {
   const c = project.checker;
   const start = node.getStart();
@@ -494,6 +505,14 @@ function certifyRecipe(
             }
             bindings.push({ ...range, kind: n.kind, declarations: [], localOwner: owner });
           } else {
+            const imported =
+              runtime &&
+              ast.isIdentifier(n) &&
+              authorRuntimeQuery(c, quoteOperand(site), node, n, runtime);
+            if (imported) {
+              bindings.push({ ...range, kind: n.kind, declarations: [], runtime: imported });
+              return;
+            }
             const anchors = external.map((d) => d && globalDeclaration(project.program, d));
             if (anchors.some((a) => !a)) {
               const hidden = external.find((d, i) => !!d && !anchors[i]);
@@ -657,6 +676,7 @@ interface Candidate {
   readonly role: ConstructionRole;
   readonly at?: number;
   alias: string;
+  alternative?: Candidate;
 }
 /** The native node builder encodes overflowing number literal types as
  * NumericLiteral("Infinity"), which is not a valid source numeric spelling.
@@ -675,11 +695,11 @@ function payloadSite(t: Type, call: ast.CallExpression) {
     ? call
     : undefined;
 }
-function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node) {
+function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node, flags = 0) {
   let node = checker.typeToTypeNode(
     t,
     site,
-    NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
+    NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias | flags,
   );
   // Native TS 7.1.2 node builder lacks an empty-tuple spelling for a
   // genuinely inferred tuple target (notably Function.call's [] rest).
@@ -711,6 +731,7 @@ interface Plan {
   readonly C?: Candidate;
   readonly I?: Candidate;
   readonly rootOnly?: QuoteContext["rootOnly"];
+  readonly runtime?: readonly ContextRuntimeValue[];
   readonly contextTarget: NonNullable<QuoteContext["contextTarget"]>;
   readonly observations: readonly {
     position?: number;
@@ -755,8 +776,9 @@ export function authorQuoteContexts(
     actual: Candidate["actual"],
     role: ConstructionRole = "payload",
     site?: ast.Node,
+    flags?: number,
   ): Candidate | undefined => {
-    const text = printCandidate(api, project.checker, t, site);
+    const text = printCandidate(api, project.checker, t, site, flags);
     const at = site && contextPeerInsertion(site);
     if (site && at === undefined) {
       return;
@@ -867,6 +889,18 @@ export function authorQuoteContexts(
       undefined,
       payloadSite(types.I, call),
     );
+    const runtime = runtimeValues(
+      quoteOperand(call),
+      project.checker,
+      project.configured?.runtimeImport,
+      location,
+    );
+    if (I && runtime.length) {
+      const named = candidate(types.I, I.actual, I.role, call, NodeBuilderFlags.UseTypeOfFunction);
+      if (named && named.text !== I.text) {
+        I.alternative = named;
+      }
+    }
     const C =
       types.C &&
       candidate(
@@ -1004,6 +1038,7 @@ export function authorQuoteContexts(
       I,
       C,
       rootOnly,
+      runtime,
       contextTarget: types.contextTarget,
       statementSite,
       observations,
@@ -1015,7 +1050,12 @@ export function authorQuoteContexts(
   const edits = new Map<number, string>();
   const inserted = new Map<Candidate, { at: number; nameOffset: number; typeOffset: number }>();
   for (const p of plans) {
-    for (const candidate of [p.C, p.I, ...p.observations.flatMap((o) => o.candidates)]) {
+    for (const candidate of [
+      p.C,
+      p.I,
+      p.I?.alternative,
+      ...p.observations.flatMap((o) => o.candidates),
+    ]) {
       if (candidate) {
         const at = candidate.at ?? p.at;
         const prior = edits.get(at) ?? "";
@@ -1113,10 +1153,18 @@ export function authorQuoteContexts(
         if (!actual || !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.role)) {
           return;
         }
-        return certifyRecipe(peer, alias.type, call, localOwner, inaccessible, typeHole);
+        return certifyRecipe(
+          peer,
+          alias.type,
+          call,
+          localOwner,
+          inaccessible,
+          typeHole,
+          w === p.I?.alternative ? p.runtime : undefined,
+        );
       };
       const C = p.C && verify(p.C);
-      const I = p.I && verify(p.I);
+      const I = p.I && (verify(p.I) ?? (p.I.alternative && verify(p.I.alternative)));
       if (p.dataStart !== undefined) {
         const actual = dataTypes(peer, call, 0);
         if (actual && I && actual.dataFresh === p.dataFresh) {
@@ -1286,19 +1334,24 @@ export function renderContextRecipe(
   recipe: ContextRecipe,
   slots: readonly { name: ContextSlot; recipe: TypeRecipe }[],
   owners: ReadonlyMap<number, string> = new Map(),
+  runtimeName?: (value: ContextRuntimeValue) => string | undefined,
 ): RenderedContextRecipe {
   let text = "";
   let pos = 0;
   const types: TypeOccurrence[] = [];
   const occurrences: CaptureOccurrence[] = [];
   const moves: { end: number; delta: number }[] = [];
-  for (const hole of [...recipe.slots, ...(recipe.locals ?? [])].sort(
-    (a, b) => a.start - b.start,
-  )) {
-    if ("owner" in hole) {
-      const name = owners.get(hole.owner);
+  for (const hole of [
+    ...recipe.slots,
+    ...(recipe.locals ?? []),
+    ...recipe.bindings.flatMap((b) =>
+      b.runtime ? [{ start: b.start, end: b.end, runtime: b.runtime }] : [],
+    ),
+  ].sort((a, b) => a.start - b.start)) {
+    if ("owner" in hole || "runtime" in hole) {
+      const name = "runtime" in hole ? runtimeName?.(hole.runtime) : owners.get(hole.owner);
       if (!name || hole.start < pos || hole.end <= hole.start || hole.end > recipe.text.length) {
-        throw new Error("Missing native generated observation owner");
+        throw new Error("Missing native generated observation or runtime query owner");
       }
       text += recipe.text.slice(pos, hole.start) + name;
       moves.push({ end: hole.end, delta: name.length - (hole.end - hole.start) });
@@ -1350,6 +1403,7 @@ export function verifyContextBindings(
   node: ast.TypeNode,
   bindings: readonly ContextBinding[],
   owners: ReadonlyMap<number, ast.Identifier> = new Map(),
+  runtime?: (node: ast.Node, value: ContextRuntimeValue) => boolean,
 ): boolean {
   if (checker.getTypeFromTypeNode(node).isErrorType()) {
     return false;
@@ -1363,6 +1417,9 @@ export function verifyContextBindings(
     ) {
       if (n.kind !== b.kind || n.end !== base + b.end) {
         continue;
+      }
+      if (b.runtime) {
+        return runtime?.(n, b.runtime) === true;
       }
       const declarations = symbolDeclarations({ checker, program }, n);
       if (b.localOwner !== undefined) {

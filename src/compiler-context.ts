@@ -25,6 +25,7 @@ import {
 import { callAt, unsuppressedText } from "./compiler-proof.ts";
 import { retainsCallableIdentity, retainsTypeIdentity } from "./compiler-result.ts";
 import type { ContextBoundary, ContextTypeRange } from "./context-render.ts";
+import { callerRuntimeQuery, runtimeField, sameRuntimeValue } from "./context-runtime-value.ts";
 import { type ProjectSelector, requireSourceFile } from "./native-project.ts";
 import {
   type ContextRecipe,
@@ -228,6 +229,9 @@ export function verifyQuoteContexts(
       failed(context, meta.unavailable ?? "missing inferred payload");
     }
     const raw = expressionAt(source, context.raw);
+    if (meta.I?.bindings.some((b) => b.runtime) && context.mode !== "bare") {
+      failed(context, "a runtime type witness is private to the native peer");
+    }
     if (meta.rootOnly) {
       const operand = raw && unwrap(raw);
       const returned = origin.returnedOperand && unwrap(origin.returnedOperand);
@@ -267,7 +271,15 @@ export function verifyQuoteContexts(
       ownerNames.set(observation.owner, owner.text);
     }
     const append = (recipe: ContextRecipe, key: string, point = at): PeerType => {
-      const rendered = renderContextRecipe(recipe, slots, ownerNames);
+      const rendered = renderContextRecipe(recipe, slots, ownerNames, (value) => {
+        const field = raw && runtimeField(raw, value.property);
+        return field &&
+          context.runtimeValues?.some(
+            (v) => v.name === field.text && sameRuntimeValue(v.ref, value.ref),
+          )
+          ? field.text
+          : undefined;
+      });
       let name: string;
       do {
         name = `$mprog$contextPeer${++serial}`;
@@ -326,7 +338,8 @@ export function verifyQuoteContexts(
   // siblings at that point; never mistake one for a position in authored text.
   const peerStart = new Map(ordered.map(([at]) => [at, move(at, true)]));
   using snapshot = open(overlay);
-  const { checker, program } = select(snapshot);
+  const nativePeer = select(snapshot);
+  const { checker, program } = nativePeer;
   const file = requireSourceFile(program, source.fileName);
   const errors = [
     ...program.getGlobalDiagnostics(),
@@ -486,7 +499,12 @@ export function verifyQuoteContexts(
       }
       const start = base + offset;
       const node = typeAt(file, { start, end: start + recipe.text.length });
-      if (!node || !verifyContextBindings(checker, program, node, recipe.bindings, owners)) {
+      if (
+        !node ||
+        !verifyContextBindings(checker, program, node, recipe.bindings, owners, (token, value) =>
+          callerRuntimeQuery(nativePeer, raw, token, value),
+        )
+      ) {
         failed(boundary, "a witness changed its native declaration bindings");
       }
       for (const occurrence of recipe.occurrences) {

@@ -237,6 +237,19 @@ native flow, receiver/value boundary and widening contracts still apply.
 No executable identity helper, build-only type import or synthetic brand
 may remain in the application.
 
+For a configured quote such as `quote { ({ pick }) }` where `pick` is a
+named runtime import, the native printer may offer `{ pick: typeof pick }`
+instead of an anonymous function signature. Those signatures can look alike
+while losing the imported function's declaration identity. Use the named
+candidate only when the query and the original field bind to the same import
+in the author project. In the caller's private proof, bind it to the import
+already required by that *copy* of the raw field. A shadow, sibling alias or
+different runtime target cannot supply the proof. This does not make a new
+import live: the emitted record stays bare, and a discarded one adds no edge.
+An ambiguous field (spread/computed key) or unsupported import cannot grant
+this named witness. The normal native runtime condition and output checks
+still apply to every surviving edge.
+
 If no candidate both preserves all original contextual observations and
 satisfies the actual native proof, reject there with the contextual-witness
 location/provenance. Do not add a per-property context synthesizer,
