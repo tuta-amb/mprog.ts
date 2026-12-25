@@ -71,6 +71,40 @@ for (const [label, files, diagnostic] of [
   });
 }
 
+// The inline receipt helper intentionally receives an already preflighted
+// application. Native recovery can supply a callable signature for all four
+// invalid calls below, and the inline argument itself is assignable. Neither
+// that fact nor a suppressed diagnostic permits the macro module to run.
+for (const [label, call, diagnostic] of [
+  ["missing required argument", "two(()=>1)", /TS2554/u],
+  ["wrong sibling operand", 'two(()=>1,"bad")', /TS2345/u],
+  ["invalid explicit constraint", "constrained<string>(()=>1)", /TS2344/u],
+  ["extra application operand", "one(()=>1,42)", /TS2554/u],
+] as const) {
+  for (const [mode, body, directive] of [
+    ["discarded", "return quote{0}", "// @ts-ignore deliberate"],
+    ["retained", "return quote{~{fn}()}", "// @ts-expect-error deliberate"],
+  ] as const) {
+    test(`native preflight rejects ${label} even with a ${mode} inline callback`, (t) => {
+      const entered = 'console.log("CALLBACK_ENTERED");';
+      const app = buildFixture(t, {
+        "ops.tmacro": `import type {Quote} from "mprog.ts/meta";
+console.log("CALLBACK_INITIALIZED");
+export function two(fn:Quote<()=>number>,tag:number):Quote<number>{${entered}${body}}
+export function constrained<T extends number>(fn:Quote<()=>number>):Quote<number>{${entered}${body}}
+export function one(fn:Quote<()=>number>):Quote<number>{${entered}${body}}`,
+        "main.ts":
+          'import {two,constrained,one} from "./ops.tmacro" with {type:"macro"};\n' +
+          `${directive}\nconsole.log(${call});`,
+      });
+      const built = app.build();
+      assert.equal(built.status, 1, built.stdout);
+      assert.match(built.stderr, diagnostic);
+      assert.doesNotMatch(built.stdout + built.stderr, /CALLBACK_INITIALIZED|CALLBACK_ENTERED/u);
+    });
+  }
+}
+
 test("unrelated suppressions in both files and an intentional any preserve valid syntax", (t) => {
   const app = buildFixture(
     t,

@@ -500,3 +500,20 @@ for (const [label, source] of [
     assert.doesNotMatch(result.stdout, /unexpected-default-builder/u);
   });
 }
+
+test("promoted quoted callables keep two swapped type holes and never rerun their operands", (t) => {
+  const app = project(
+    t,
+    `
+    export function child<A,B>(): Quote<string> {
+      const a=getTypeArg<A>(), b=getTypeArg<B>(), order:string[]=[];
+      const value=quote{((_a:~{(order.push("A"),a)}|null,_b:~{(order.push("B"),b)}|null)=>"child")(null,null)};
+      return quote{~{value} + ":" + ~{order.join("")}};
+    }
+    export function outer<A,B>(): Quote<string> {
+      const value=child<B,A>(); return quote{~{value} + "/" + ~{value}};
+    }`,
+    "console.log(outer<number,string>());",
+  );
+  assert.equal(output(app), "child:AB/child:AB");
+});

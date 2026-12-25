@@ -109,17 +109,31 @@ test("public syntax results remain values under typeof and as callees; untouched
 });
 
 test("a strict child cannot supply an unchecked structural result", (t) => {
+  const observed = operators.replace(
+    "return quote { ~{value.n} };",
+    'console.log("read entered"); return quote { ~{value.n} };',
+  );
+  assert.match(observed, /read entered/u);
   const project = buildFixture(t, {
     ...files(`import { wrong } from "./bad.tmacro" with {type:"macro"};
       type Shape = {n: number};
       read(wrong<Shape>());`),
+    "op.tmacro": observed,
     "bad.tmacro": `import type { Quote } from "mprog.ts/meta";
       export function wrong<T>(): Quote<T> { return quote { ({other: 3}) } as unknown as Quote<T>; }`,
   });
   const build = project.build();
   assert.equal(build.status, 1, build.stdout);
-  assert.match(build.stderr, /main\.ts\(6,12\): error TS(?:2345|2353|2741|2769):/u);
-  assert.match(build.stderr, /'other' does not exist in type 'Shape'/u);
+  assert.match(
+    build.stderr,
+    /^mprog: main\.ts:6:12: wrong: bad\.tmacro:2:53:.*error TS(?:2345|2741|2769):/u,
+  );
+  assert.match(
+    build.stderr,
+    /Property 'n' is missing in type .*other: number.*required in type 'Shape'/u,
+  );
+  assert.doesNotMatch(build.stderr, /\.staged-project/u);
+  assert.doesNotMatch(build.stdout, /read entered/u);
 });
 
 test("invalid operands remain native errors even if a syntax formal would discard them", (t) => {

@@ -48,8 +48,15 @@ test("a suppressed dishonest structural child is rejected before its outer build
   );
   const result = app.build();
   assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /main\.ts\(4,11\): error TS(?:2345|2353|2741|2769):/u);
-  assert.match(result.stderr, /'x' does not exist in type 'Shape'/u);
+  assert.match(
+    result.stderr,
+    /^mprog: main\.ts:4:11: wrong: m\.tmacro:4:49:.*error TS(?:2345|2741|2769):/u,
+  );
+  assert.match(
+    result.stderr,
+    /Property 'n' is missing in type .*x: number.*required in type 'Shape'/u,
+  );
+  assert.doesNotMatch(result.stderr, /\.staged-project/u);
   assert.doesNotMatch(result.stdout, /outer entered/u);
 });
 
@@ -57,8 +64,12 @@ test("a directive inside generated syntax cannot hide a bad property from the ch
   const app = buildFixture(t, project(`${header}\nouter(inside<{n: number}>());`));
   const result = app.build();
   assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /main\.ts\(2,7\): error TS(?:2322|2345|2769):/u);
+  assert.match(
+    result.stderr,
+    /^mprog: main\.ts:2:7: inside: m\.tmacro:5:50:.*error TS(?:2322|2345|2769):/u,
+  );
   assert.match(result.stderr, /Type 'string' is not assignable to type 'number'/u);
+  assert.doesNotMatch(result.stderr, /\.staged-project/u);
   assert.doesNotMatch(result.stdout, /outer entered/u);
 });
 

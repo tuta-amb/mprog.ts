@@ -38,7 +38,41 @@ If the **valid authored project** has only macro roots, check that original conf
 
 `noEmit` is validation only, **not an empty generation**: no staging, manifest update or pruning, regardless of `emitSkipped`. A declaration-only build updates/prunes only owned declarations and their maps. Leave previous JS, JS maps and runtime assets such as copied JSON/package metadata untouched at their last JS-producing generation; neither validation-only nor declaration-only work refreshes them or uses them to certify a current generated edge. The next full build reconciles them. Unrelated files are never owned by implication.
 
-The standalone declaration proof compares two actual TypeScript programs: the configured application and a mapper-free consumer of its prospective `.d.ts` files. The consumer uses the selected compiler libraries and installed packages, not the author's custom `typeRoots`, `paths` or source files.
+### Independent declaration entries
+
+Compiling `globals.ts` alongside `app.ts` can let the latter export a value
+typed as a global `Invoice`. If `app.d.ts` has no reference to `globals.d.ts`,
+importing `app.js` alone loses the type. An augmentation of `String` in that
+same sibling can also change a public conditional from `true` to `false`
+without a diagnostic.
+
+Before full or declaration-only macro publication, classify the prospective
+declarations with TypeScript in a mapper-free program. A program rooted at
+all declarations serves only to classify them. Check each external module as
+the sole explicit root at its final path. Check the remaining global scripts
+as an explicitly included bundle. An external module that relies on such a
+script must reach it through a native reference. This rule also applies to
+internal modules behind barrels, even if the package intends to expose only
+the barrel. The check makes no assumptions about package entry points.
+
+Make all prospective output available in each program and mask retired files.
+TypeScript selects imports, references, libraries, ambient types and resolution
+modes. Check every emitted declaration loaded in that program, including
+diagnostics with suppression directives neutralized, producer identity,
+selected owners and closed conditional results. Preserve the project’s strict
+options and selected semantics such as `exactOptionalPropertyTypes` and
+`noUncheckedIndexedAccess`. Use installed packages without the author’s
+custom `typeRoots`, `paths`, mapper or source files. This proof covers the
+selected settings only. Other downstream configurations can yield different
+types. Ordinary macro-free emit and validation-only builds are unchanged.
+
+Run the native checks sequentially and release each snapshot after use.
+For E external modules, this requires E checks plus at most one script
+bundle, one classification pass and any directive rechecks. Overlapping
+graphs can require quadratic work. A single declaration needs no separate
+classification pass.
+
+### Public declaration suppliers
 
 A named global lookup demands its selected value; `keyof typeof globalThis` demands the value names; publishing `typeof globalThis` itself also demands their declaration owners. A module-private, non-generic alias does not turn a selected lookup into a demand for its entire receiver. Exporting the alias, including through an export list, or using it as a whole public value type still exposes that receiver.
 

@@ -21,7 +21,10 @@ test("only the genuine checked inline argument can supply a caller callable witn
     run(named);
     run(()=>xs.push(4));
     let actual!:()=>void;
-    let wrong!:()=>number;`;
+    let wrong!:()=>number;
+    declare function refusesCallback(x:string):void;
+    // @ts-expect-error The checker can recover a signature even for an invalid argument.
+    refusesCallback(()=>1);`;
   using api = new API();
   const open = (content: string) =>
     api.createSnapshot({
@@ -69,11 +72,16 @@ test("only the genuine checked inline argument can supply a caller callable witn
     assert.ok(inlineCallableType(checker, call, 0));
     const recipe = captureInlineType(call, 0, actual.getText(), open, anchor, ledger, firstProject);
     assert.ok(recipe && "argument" in recipe.origin);
-    const check = (node: ast.TypeNode, origin: TypeOrigin, authority = ledger) =>
+    const check = (
+      node: ast.TypeNode,
+      origin: TypeOrigin,
+      authority = ledger,
+      originalPresent = true,
+    ) =>
       verifyTypeOccurrences(
         checker,
         source,
-        { start: call.getStart(), end: call.end },
+        originalPresent ? { start: call.getStart(), end: call.end } : undefined,
         [
           {
             start: node.getStart(),
@@ -88,6 +96,15 @@ test("only the genuine checked inline argument can supply a caller callable witn
         authority,
       );
     assert.doesNotThrow(() => check(actual, recipe.origin));
+    assert.doesNotThrow(() => check(actual, recipe.origin, ledger, false));
+    assert.equal(
+      captureInlineType(call, 0, wrong.getText(), open, anchor, ledger, firstProject),
+      undefined,
+    );
+    assert.equal(
+      captureInlineType(call, 1, actual.getText(), open, anchor, ledger, firstProject),
+      undefined,
+    );
     assert.throws(() => check(wrong, recipe.origin), /cannot reify/u);
     assert.throws(() => check(actual, { argument: 1 }), /cannot reify/u);
     assert.throws(() => check(actual, { ...recipe.origin }), /cannot reify/u);
@@ -102,4 +119,17 @@ test("only the genuine checked inline argument can supply a caller callable witn
   assert.ok(returning);
   assert.equal(returning.id, checker.getTypeAtLocation(calls[4].arguments[0]).id);
   assert.notEqual(returning.id, checker.getContextualType(calls[4].arguments[0])?.id);
+  const invalid = source.statements.at(-1);
+  assert.ok(
+    invalid && ast.isExpressionStatement(invalid) && ast.isCallExpression(invalid.expression),
+  );
+  assert.ok(
+    inlineCallableType(checker, invalid.expression, 0),
+    "the syntax remains a real literal",
+  );
+  assert.equal(
+    captureInlineType(invalid.expression, 0, wrong.getText(), open, anchor, ledger, firstProject),
+    undefined,
+    "an invalid callback slot cannot mint a native receipt",
+  );
 });
