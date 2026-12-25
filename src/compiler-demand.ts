@@ -1,6 +1,7 @@
 import type * as ast from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
+import type { InlineCallableWitness, RetainedQuoteContext } from "./capture-types.ts";
 import { constantValue } from "./compiler-constants.ts";
 import type { PreparedMacroModule } from "./compiler-types.ts";
 import { captureExpression } from "./runtime.ts";
@@ -35,6 +36,8 @@ export function nextInvocation(
   file: string,
   ledger: CaptureLedger,
   verifyAlias?: (declaration: ast.VariableDeclaration) => void,
+  contexts: readonly RetainedQuoteContext[] = [],
+  inlineCallable?: (call: ast.CallExpression, index: number) => InlineCallableWitness | undefined,
 ): Ready {
   const active = new Set<ast.CallExpression>();
   let call = root;
@@ -76,7 +79,16 @@ export function nextInvocation(
       continue;
     }
     for (const i of suspended) {
-      args[i] = captureExpression(ledger.capture(file, node.arguments[i], checker));
+      args[i] = captureExpression(
+        ledger.capture(
+          file,
+          node.arguments[i],
+          checker,
+          false,
+          contexts,
+          inlineCallable?.(node, i),
+        ),
+      );
     }
     return { call, module, args, strictChild: call !== root };
   }

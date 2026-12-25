@@ -17,6 +17,9 @@ export type NamedStep = { readonly member: string } | { readonly field: string }
 export type DeclarationAnchor = (declaration: ast.Node, position?: number) => string | undefined;
 export type TypeOrigin =
   | { readonly slot: number; readonly path: readonly (string | number | NamedStep)[] }
+  // A proven inline caller function is a separate source of native evidence.
+  // It always denotes this argument of the unchanged original macro call.
+  | { readonly argument: number }
   | { readonly scalar: string };
 export interface TypeRecipe {
   readonly text: string;

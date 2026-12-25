@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import {
   type Checker,
   type Symbol as NativeSymbol,
+  SymbolFlags,
   type Type,
   TypeFormatFlags,
 } from "typescript/sync";
@@ -11,6 +12,7 @@ import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
 type Anchor = (declaration: ts.Node) => Atom;
+type Slot = readonly [kind: "alias argument slot" | "target argument slot", index: string];
 type Facts = { label: string; atoms: Atom[] };
 
 function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
@@ -34,43 +36,203 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   });
 }
 
-/** Native type displays distinguish instantiations; supplement them with real
- * declaration identities, including the arguments hidden behind a named alias.
- * This is a context-change check, never a means of constructing type syntax. */
-export function typeFacts(
-  type: Type,
+/** Authenticate the finite defining equations, not an approximation of their
+ * values. Native bindings provide every constructor and formal slot. Unknown
+ * type-level computations cannot be closed merely because a name recurs. */
+function constructorEquation(
+  root: NativeSymbol,
   checker: Checker,
   anchor: Anchor,
-  seen = new Set<number>(),
-): Atom[] {
-  if (seen.has(type.id)) {
-    return ["recursive"];
+): Atom[] | undefined {
+  const defined = new Set<NativeSymbol>();
+  const facts: Atom[] = [];
+  let recursive = false;
+  function definition(s: NativeSymbol): boolean {
+    if (defined.has(s)) {
+      return true;
+    }
+    const d = s.declarations.length === 1 && s.declarations[0].resolve();
+    if (!d || !ts.isTypeAliasDeclaration(d)) {
+      return false;
+    }
+    defined.add(s);
+    const params = checker.getSymbolAtLocation(d.typeParameters?.map((p) => p.name) ?? []);
+    facts.push("definition", anchor(d), d.type.getText());
+    function closed(n: ts.TypeNode): boolean {
+      if (ts.isTypeReferenceNode(n)) {
+        const binding = checker.getSymbolAtLocation(n.typeName);
+        if (!binding) {
+          return false;
+        }
+        const slot = params.indexOf(binding);
+        if (slot >= 0) {
+          facts.push("parameter", String(slot));
+          return !n.typeArguments?.length;
+        }
+        const target =
+          binding.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(binding) : binding;
+        const declaration = target.declarations.length === 1 && target.declarations[0].resolve();
+        const args = n.typeArguments ?? [];
+        if (
+          !declaration ||
+          !ts.isTypeAliasDeclaration(declaration) ||
+          args.length !== (declaration.typeParameters?.length ?? 0)
+        ) {
+          return false;
+        }
+        recursive ||= target === root;
+        facts.push("application", anchor(declaration));
+        return args.every(closed) && definition(target);
+      }
+      if (ts.isTupleTypeNode(n)) {
+        return n.elements.every(closed);
+      }
+      if (ts.isUnionTypeNode(n) || ts.isIntersectionTypeNode(n)) {
+        return n.types.every(closed);
+      }
+      if (ts.isArrayTypeNode(n)) {
+        return closed(n.elementType);
+      }
+      if (
+        ts.isParenthesizedTypeNode(n) ||
+        ts.isOptionalTypeNode(n) ||
+        ts.isRestTypeNode(n) ||
+        ts.isNamedTupleMember(n) ||
+        (ts.isTypeOperatorNode(n) && n.operator === ts.SyntaxKind.ReadonlyKeyword)
+      ) {
+        return closed(n.type);
+      }
+      if (ts.isTypeLiteralNode(n)) {
+        return n.members.every(
+          (m) =>
+            ts.isPropertySignatureDeclaration(m) &&
+            !ts.isComputedPropertyName(m.name) &&
+            !!m.type &&
+            closed(m.type),
+        );
+      }
+      return ts.isKeywordTypeNode(n) || ts.isLiteralTypeNode(n);
+    }
+    return closed(d.type);
   }
-  const atoms: Atom[] = [
-    String(type.flags),
-    checker.typeToString(type, undefined, TypeFormatFlags.NoTruncation),
-  ];
-  const alias = type.getAliasSymbol();
-  const symbol = type.getSymbol();
-  if (alias) {
-    atoms.push("alias", ...symbolFacts(alias, anchor));
+  return definition(root) && recursive ? facts : undefined;
+}
+
+function unprovedCycle(d: ts.TypeAliasDeclaration): never {
+  const sf = d.getSourceFile();
+  const at = sf.getLineAndCharacterOfPosition(d.name.getStart());
+  throw new Error(
+    `${sf.fileName}:${at.line + 1}:${at.character + 1}: Cannot certify the recursively expanding native type '${d.name.text}' within its observation bound.`,
+  );
+}
+
+/** Native displays distinguish instantiations; record actual declarations and
+ * substitutions as well. Never unfold an infinite polymorphic tuple as if it
+ * were a disk-full of distinct authored argument lists. */
+export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] {
+  const seen = new Set<Type>();
+  const expanded = new Map<NativeSymbol, number>();
+  const equations = new Map<NativeSymbol, Atom[] | undefined>();
+  // A depth limit alone misses branching substitutions (e.g. Pair<T,T>).
+  // Charge visited nodes only inside a repeated, as-yet unproven projection.
+  let frontier: { readonly owner: ts.TypeAliasDeclaration; remaining: number } | undefined;
+  function visit(t: Type): Atom[] {
+    if (seen.has(t)) {
+      return ["recursive"];
+    }
+    const parent = frontier;
+    if (frontier && --frontier.remaining < 0) {
+      unprovedCycle(frontier.owner);
+    }
+    const alias = t.getAliasSymbol();
+    const depth = (alias && expanded.get(alias)) ?? 0;
+    let equation: Atom[] | undefined;
+    if (alias && depth && alias.declarations.length === 1) {
+      const d = alias.declarations[0].resolve();
+      if (d && ts.isTypeAliasDeclaration(d)) {
+        if (!equations.has(alias)) {
+          equations.set(alias, constructorEquation(alias, checker, anchor));
+        }
+        equation = equations.get(alias);
+        if (!equation) {
+          frontier ??= { owner: d, remaining: 256 };
+          if (depth >= 16) {
+            unprovedCycle(d);
+          }
+        }
+      }
+    }
+    const atoms: Atom[] = [
+      String(t.flags),
+      checker.typeToString(t, undefined, TypeFormatFlags.NoTruncation),
+    ];
+    if (alias) {
+      atoms.push("alias", ...symbolFacts(alias, anchor));
+    }
+    const symbol = t.getSymbol();
+    if (symbol) {
+      atoms.push("symbol", ...symbolFacts(symbol, anchor));
+    }
+    seen.add(t);
+    const args = t.getAliasTypeArguments();
+    const supplied = args.map((a) => visit(a));
+    for (const proof of supplied) {
+      atoms.push("(", ...proof, ")");
+    }
+    if (equation) {
+      atoms.push("recursive constructor", ...equation);
+    } else if (t.isTypeReference() || t.isUnionType() || t.isIntersectionType()) {
+      const targets = t.isTypeReference() ? checker.getTypeArguments(t) : t.getTypes();
+      // References are local to this one parent. The first full proof owns
+      // its slot even when another snapshot interns equivalent types differently.
+      const byProof = new Map<string, Slot>();
+      const byType = new Map<Type, Slot>();
+      const remember = (value: Type, proof: Atom[], first: Slot) => {
+        const key = JSON.stringify(proof);
+        const previous = byProof.get(key);
+        const slot = previous ?? first;
+        byProof.set(key, slot);
+        byType.set(value, slot);
+        return previous;
+      };
+      for (const [i, proof] of supplied.entries()) {
+        remember(args[i], proof, ["alias argument slot", String(i)]);
+      }
+      for (const [i, a] of targets.entries()) {
+        const known = byType.get(a);
+        if (known) {
+          atoms.push(...known);
+          continue;
+        }
+        let proof: Atom[];
+        if (!alias) {
+          proof = visit(a);
+        } else {
+          expanded.set(alias, depth + 1);
+          proof = visit(a);
+          if (depth) {
+            expanded.set(alias, depth);
+          } else {
+            expanded.delete(alias);
+          }
+        }
+        // A single projection with no supplied arguments has nothing to share.
+        const slot =
+          byProof.size || i + 1 < targets.length
+            ? remember(a, proof, ["target argument slot", String(i)])
+            : undefined;
+        if (slot) {
+          atoms.push(...slot);
+        } else {
+          atoms.push("(", ...proof, ")");
+        }
+      }
+    }
+    seen.delete(t);
+    frontier = parent;
+    return atoms;
   }
-  if (symbol) {
-    atoms.push("symbol", ...symbolFacts(symbol, anchor));
-  }
-  seen.add(type.id);
-  const children = [...type.getAliasTypeArguments()];
-  if (type.isTypeReference()) {
-    children.push(...checker.getTypeArguments(type));
-  }
-  if (type.isUnionType() || type.isIntersectionType()) {
-    children.push(...type.getTypes());
-  }
-  for (const child of children) {
-    atoms.push("(", ...typeFacts(child, checker, anchor, seen), ")");
-  }
-  seen.delete(type.id);
-  return atoms;
+  return visit(type);
 }
 
 function isLiteralName(n: ts.Identifier) {
@@ -139,6 +301,26 @@ export function inspectCapture(
     identity.atoms.push(...typeFacts(type, checker, anchor));
     return identity;
   };
+  // Native array and tuple syntax has an implicit declaration owner even
+  // though there is no authored identifier to capture. Preserve that owner
+  // across private peer snapshots as well as actual copied type syntax.
+  if (ts.isArrayTypeNode(n) || ts.isTupleTypeNode(n)) {
+    const type = checker.getTypeFromTypeNode(n);
+    if (type.isTypeReference()) {
+      const symbol = type.getTarget().getSymbol();
+      const atoms = symbol
+        ? symbolFacts(symbol, anchor)
+        : checker.getPropertiesOfType(type).flatMap((member) => symbolFacts(member, anchor));
+      return { label: "implicit native array/tuple owner", atoms };
+    }
+    return { label: "implicit native array/tuple owner", atoms: ["unresolved"] };
+  }
+  if (ts.isImportTypeNode(n)) {
+    return {
+      label: "native import type",
+      atoms: typeFacts(checker.getTypeFromTypeNode(n), checker, anchor),
+    };
+  }
   if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
     return valueReceiver();
   }

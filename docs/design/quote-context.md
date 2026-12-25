@@ -68,6 +68,44 @@ method's `this.inner`, yet forcing `E as C` made it number or undefined.
 This is why the final native observations must be checked, even if both
 types and all diagnostics look plausible.
 
+## Typed data splices have an authentic native payload too
+
+A surviving primitive data hole is not necessarily semantically interchangeable
+with an untyped literal. The native author projection binds the genuine scalar
+overload of its private expression-hole helper, whose inferred return type is
+part of the surrounding quote's checked program. Native evidence:
+`n=~{flag?11:22}` in a generated class has type `11 | 22` in the author
+projection; naïvely rendering `n=11` instead gives the actual caller field
+type `number`. A generated `const n` can instead become the single literal
+11. A subsequent reflected residual therefore selects a different native type
+argument despite equal scalar runtime values. Existing open generated receiver
+and closure checks also detect this discrepancy.
+
+Extend the same native witness and occurrence transport to this narrow case:
+
+- Establish the actual driver-owned native expression-hole invocation and its
+  selected strict primitive overload in the original and unchanged peer
+  author snapshots. Certify its real native returned I, including native
+  regular versus fresh literal identity. No recovery type or guessed syntax.
+- Attach the immutable I witness only when the actual splice value is a live
+  primitive scalar expression. A returned Quote, identifier, reflected type
+  or statement-list token retains its existing distinct transport. Both
+  expression and statement quotes may carry expression-position data holes.
+  A dormant data hole does not reify a hypothetical witness.
+- At the real caller insertion, use the same finite bare or erased inferred
+  boundary candidates. Independently require the actual uncast scalar to be
+  assignable to I and the outward native identity to match I, including its
+  authentic literal freshness. A fresh literal is not automatically the
+  original regular literal. The candidate must preserve the original decoded
+  ECMAScript value; no executable helper, custom field or variable behavior,
+  or custom overload resolution is introduced.
+- The native result, residual signature and existing generated-owner/capture
+  contracts still apply unchanged. Retain marker evidence when a later
+  surviving syntax argument copies it. Test actual generated field and local
+  const/let contexts, overload/type-argument selection, and old generated
+  closure/receiver positive and negative controls. A missing native proof
+  remains a located hold rather than a fallback to string-to-code or P.
+
 ## Extend the existing proof machinery
 
 Do not design a second type serializer/checker:
@@ -192,6 +230,37 @@ satisfies the actual native proof, reject there with the contextual-witness
 location/provenance. Do not add a per-property context synthesizer,
 custom overload resolver, or special syntax based on which diagnostics
 were produced.
+
+## Preserve actual inline caller capture, without inventing author context
+
+A syntax argument that is an authored inline function literal may have a
+native callable type in the original macro application that changes when
+inserted in generated control flow. A stock TS unreachable inline invocation
+can infer a callback returning never even though the original checked macro
+argument, its contextual type and its resolved syntax-formal all have the
+native callable returning void. Equal runtime side effects do not certify
+that changed signature.
+
+Only a genuine direct captured arrow/function expression (possibly enclosed
+in native transparent parentheses) may carry this separate caller evidence.
+Reacquire its actual type, contextual type and selected formal type at the
+unchanged original call, requiring native identity of all three. If they do
+not agree, do not invent a witness or change ordinary capture behavior. Bind
+a native type-node candidate to the original argument ordinal in the private
+checker using the ordinary type-occurrence proof and capture ledger. A live
+captured fragment may then try its exact original bytes bare or within an
+erased native callable boundary. Independently check the actual uncast
+function is assignable to its authenticated callable type and that the
+outward native callable and selected signatures retain that type. Keep the
+ordinary lexical and contextual parameter capture evidence. Discarded
+syntax never forces an unavailable witness.
+
+This is not an author-side C. Do not wrap identifier/member references, add
+a runtime identity helper, or make an exception for arbitrary unreachable
+code. The surrounding native call, dangling-else/statement boundaries,
+receiver and evaluation order remain unchanged. Verify stock native
+reachable and unreachable branch controls, wrong original argument ordinal,
+changed callable types and actual runtime effects.
 
 ## Initial implementation scope and release gates
 

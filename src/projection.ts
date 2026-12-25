@@ -38,6 +38,8 @@ interface HoverAlias {
 export interface Projection {
   /** Exact native placeholder for each original splice, not its relocated operand. */
   holeSites: ReadonlyMap<number, number>;
+  /** Exact private helper call start for each authored quote. */
+  quoteSites: ReadonlyMap<number, number>;
   text: string;
   /** End of projected implementation, immediately before synthetic declarations. */
   implementationEnd: number;
@@ -96,6 +98,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   const { roots, quotes, diagnostics, names } = readMacro(source);
   const relocated: Projection["relocated"] = [];
   const holeSites = new Map<number, number>();
+  const quoteSites = new Map<number, number>();
   const p = helperPrefix(source, names);
   const spans: VerbatimSpan[] = [];
   const hoverAliases: HoverAlias[] = [];
@@ -216,6 +219,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
       }
       text += "return ";
     }
+    quoteSites.set(q.start, text.length);
     text += p + (q.kind === "expr" ? "quote(()=>(" : "statements(()=>{");
     body(q.bodyStart, q.bodyEnd, q.children, stage + 1, q);
     text += q.kind === "expr" ? "\n))" : "\n})";
@@ -235,6 +239,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
     diagnostics,
     relocated,
     holeSites,
+    quoteSites,
   };
 }
 

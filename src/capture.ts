@@ -4,7 +4,13 @@
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import { type Atom, inspectCapture } from "./capture-evidence.ts";
-import type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
+import {
+  type CapturedExpression,
+  type CaptureOccurrence,
+  type InlineCallableWitness,
+  offsetRetainedContext,
+  type RetainedQuoteContext,
+} from "./capture-types.ts";
 
 export type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
 export interface CaptureEdit {
@@ -45,6 +51,7 @@ interface FileState {
 interface Capture {
   readonly sites: Site[];
   readonly spans: Span[];
+  readonly peerOnly?: true;
 }
 
 function slice(spans: readonly Span[], start: number, end: number) {
@@ -179,9 +186,32 @@ export class CaptureLedger {
     return file ? at(this.#file(file).spans, position)?.span.receiverOrigin : undefined;
   }
 
-  capture(file: string, expression: ts.Node, checker: Checker, query = false): CapturedExpression {
+  capture(
+    file: string,
+    expression: ts.Node,
+    checker: Checker,
+    query = false,
+    liveContexts: readonly RetainedQuoteContext[] = [],
+    inlineCallable?: InlineCallableWitness,
+  ): CapturedExpression {
+    if (inlineCallable) {
+      let value = expression;
+      while (ts.isParenthesizedExpression(value)) {
+        value = value.expression;
+      }
+      if (query || !(ts.isArrowFunction(value) || ts.isFunctionExpression(value))) {
+        throw new Error("A native inline callable witness needs an actual function literal");
+      }
+    }
     const start = expression.getStart();
-    const token = Object.freeze({ text: expression.getText() });
+    const retainedContexts = liveContexts
+      .filter((c) => start <= c.whole.start && c.whole.end <= expression.end)
+      .map((c) => offsetRetainedContext(c, -start));
+    const token = Object.freeze({
+      text: expression.getText(),
+      ...(inlineCallable ? { inlineCallable: Object.freeze({ ...inlineCallable }) } : {}),
+      ...(retainedContexts.length ? { retainedContexts: Object.freeze(retainedContexts) } : {}),
+    });
     const sites: Site[] = [];
     const anchor = (node: ts.Node): Atom => {
       if (
@@ -253,6 +283,7 @@ export class CaptureLedger {
         const capture = this.#caps.get(item.capture);
         if (
           !capture ||
+          capture.peerOnly ||
           item.start < byte ||
           item.end > edit.text.length ||
           item.end - item.start !== item.capture.text.length ||
@@ -291,6 +322,110 @@ export class CaptureLedger {
         ),
       });
     }
+  }
+
+  /** Certify a type recipe in a private checker while its original native
+   * obligation is still available. The opaque receipt is proof-only: it has
+   * no application spans, and apply() may never copy it into actual source. */
+  capturePeer(
+    expression: ts.Node,
+    checker: Checker,
+    external: (declaration: ts.Node) => string | undefined,
+  ): CapturedExpression | undefined {
+    const start = expression.getStart();
+    const source = expression.getSourceFile();
+    const token = Object.freeze({ text: expression.getText() });
+    const sites: Site[] = [];
+    let unavailable = false;
+    const anchor = (d: ts.Node): Atom => {
+      if (d.getSourceFile() === source && d.getStart() >= start && d.end <= expression.end) {
+        return { relative: d.getStart() - start, kind: d.kind };
+      }
+      const identity = external(d);
+      if (identity === undefined) {
+        unavailable = true;
+      }
+      return identity ?? "";
+    };
+    function walk(n: ts.Node, insideQuery = false) {
+      const query = insideQuery || ts.isTypeQueryNode(n);
+      const facts = inspectCapture(n, checker, anchor, query);
+      if (facts) {
+        sites.push({
+          start: n.getStart() - start,
+          end: n.end - start,
+          kind: n.kind,
+          query,
+          ...facts,
+        });
+      }
+      n.forEachChild((child) => walk(child, query));
+    }
+    walk(expression);
+    if (unavailable) {
+      return;
+    }
+    this.#caps.set(token, { sites, spans: [], peerOnly: true });
+    return token;
+  }
+
+  /** Rebind a genuine copy inside a private proof snapshot, without adding
+   * that hypothetical copy to actual source provenance. The caller supplies
+   * an inverse anchor for unchanged declarations; synthetic peer bytes are
+   * never assigned a real application identity. */
+  verifyPeer(
+    occurrence: CaptureOccurrence,
+    source: ts.SourceFile,
+    checker: Checker,
+    external: (declaration: ts.Node) => string | undefined,
+  ): boolean {
+    const { capture, start, end } = occurrence;
+    const stored = this.#caps.get(capture);
+    if (
+      !stored ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end > source.text.length ||
+      end - start !== capture.text.length ||
+      source.text.slice(start, end) !== capture.text
+    ) {
+      return false;
+    }
+    for (const site of stored.sites) {
+      const from = start + site.start;
+      const to = start + site.end;
+      let node: ts.Node | undefined = ts.getTokenAtPosition(source, from);
+      while (node && (node.kind !== site.kind || node.getStart() !== from || node.end !== to)) {
+        node = node.parent;
+      }
+      let unavailable = false;
+      const anchor = (d: ts.Node): Atom => {
+        if (d.getSourceFile() === source && d.getStart() >= start && d.end <= end) {
+          return { relative: d.getStart() - start, kind: d.kind };
+        }
+        const identity = external(d);
+        if (identity === undefined) {
+          unavailable = true;
+        }
+        return identity ?? "";
+      };
+      const observed = node && inspectCapture(node, checker, anchor, site.query);
+      if (
+        unavailable ||
+        !observed ||
+        observed.atoms.length !== site.atoms.length ||
+        observed.atoms.some((a, i) => {
+          const b = site.atoms[i];
+          return typeof a === "string" || typeof b === "string"
+            ? a !== b
+            : a.relative !== b.relative || a.kind !== b.kind;
+        })
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   verify(file: string, source: ts.SourceFile, checker: Checker): void {

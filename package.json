@@ -41,6 +41,7 @@
     "docs/design/architecture.md",
     "docs/design/native-project.md",
     "docs/design/quality-gates.md",
+    "docs/design/quote-context.md",
     "docs/design/reflection.md",
     "docs/design/result-abi.md",
     "docs/design/spec-audit.md",

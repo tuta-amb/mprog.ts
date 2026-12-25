@@ -32,11 +32,28 @@ export function hostSources(definitions: ReadonlyMap<string, string>) {
     }),
   );
 }
+export interface HostProject {
+  readonly root: HostSource;
+  readonly program: import("typescript/sync").Program;
+  readonly checker: import("typescript/sync").Checker;
+  readonly meta: ts.SourceFile;
+  readonly metaSource: string;
+  readonly reachable: readonly HostSource[];
+  sourceOf(file: ts.SourceFile): HostSource | undefined;
+  imported(specifier: ts.StringLiteral): HostSource | undefined;
+  /** Exact native insertion coordinates accompany proof text for hosts with a mapped source. */
+  reopen(
+    views: ReadonlyMap<string, string>,
+    edits?: ReadonlyMap<string, readonly { start: number; end: number; text: string }[]>,
+  ): HostProject;
+  [Symbol.dispose](): void;
+}
 function openGraph(
   sources: ReadonlyMap<string, HostSource>,
   entry: string,
   shims: ReadonlyMap<string, string> = new Map(),
-) {
+  overlays: ReadonlyMap<string, string> = new Map(),
+): HostProject {
   const root = sources.get(entry);
   if (!root) {
     throw new Error(`Unknown macro module: ${entry}`);
@@ -56,7 +73,7 @@ function openGraph(
   entries.push(...shims);
   for (const u of sources.values()) {
     entries.push(
-      [u.path, u.projection.text],
+      [u.path, overlays.get(u.path) ?? u.projection.text],
       [u.bridge, `export * from ${JSON.stringify(`./${posix.basename(u.path)}`)};`],
     );
   }
@@ -107,6 +124,7 @@ function openGraph(
     metaSource,
     reachable,
     sourceOf: (file: ts.SourceFile) => native.get(file.fileName),
+    reopen: (views: ReadonlyMap<string, string>) => openGraph(sources, entry, shims, views),
     imported: (specifier: ts.StringLiteral) => {
       const file = checker
         .getSymbolAtLocation(specifier)
@@ -117,7 +135,6 @@ function openGraph(
     [Symbol.dispose]: () => owned.dispose(),
   };
 }
-export type HostProject = ReturnType<typeof openGraph>;
 export function openHostProject(
   sources: ReadonlyMap<string, HostSource>,
   entry: string,

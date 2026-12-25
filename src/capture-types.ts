@@ -1,9 +1,21 @@
+import type { ContextBoundary } from "./context-render.ts";
+
 /** Internal boundary between the native caller checker and fragment rendering.
  * A capture's identity, not just its text, refers to its binding evidence.
  * Ranges are half-open UTF-16 offsets in the returned expansion text.
  */
+/** The actual native argument type of a checked inline function value.
+ * References and member calls never receive this value-only boundary. */
+export interface InlineCallableWitness {
+  readonly at: string;
+  readonly recipe: import("./type-recipe.ts").TypeRecipe;
+}
 export interface CapturedExpression {
   readonly text: string;
+  readonly inlineCallable?: InlineCallableWitness;
+  /** Already-proved authored quotes wholly inside this actual caller capture.
+   * A new macro may retain or discard them, never infer a fresh author context. */
+  readonly retainedContexts?: readonly RetainedQuoteContext[];
 }
 export interface CaptureOccurrence {
   readonly typeHole?: string;
@@ -23,7 +35,45 @@ export interface ResidualCallee {
   readonly target: ResidualTarget;
   readonly at: string;
 }
+/** A single surviving insertion of an authored expression quote. Native
+ * frame tokens never leave the runtime. The caller gets only their recipes
+ * and exact UTF-16 evidence ranges. Captured caller syntax has no such record. */
+export interface QuoteContextOccurrence {
+  readonly start: number;
+  readonly end: number;
+  readonly meta: import("./quote-context.ts").QuoteContextMeta;
+  readonly slots: readonly {
+    readonly name: string;
+    readonly recipe: import("./type-recipe.ts").TypeRecipe;
+  }[];
+  readonly observed: readonly {
+    readonly offset: number;
+    readonly observation: import("./quote-context.ts").ContextObservation;
+  }[];
+}
+/** A prior proof moves through caller syntax with its original authority,
+ * not a new application slot. Receipts stay opaque to the trusted renderer. */
+export interface RetainedQuoteContext extends ContextBoundary {
+  readonly receipts?: ReadonlyMap<string, CapturedExpression>;
+}
+export function offsetRetainedContext<T extends ContextBoundary>(context: T, delta: number): T {
+  const move = <R extends { start: number; end: number }>(range: R): R => ({
+    ...range,
+    start: range.start + delta,
+    end: range.end + delta,
+  });
+  return {
+    ...move(context),
+    raw: move(context.raw),
+    whole: move(context.whole),
+    C: context.C && move(context.C),
+    I: context.I && move(context.I),
+    observed: context.observed.map((o) => ({ ...o, offset: o.offset + delta })),
+  };
+}
 export interface RenderedExpression {
+  readonly retainedContexts?: readonly RetainedQuoteContext[];
+  readonly contexts?: readonly QuoteContextOccurrence[];
   readonly types?: readonly import("./type-recipe.ts").TypeOccurrence[];
   readonly callees?: readonly ResidualCallee[];
   readonly text: string;

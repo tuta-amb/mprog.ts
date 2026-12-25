@@ -1,5 +1,5 @@
 import * as ast from "typescript/ast";
-import type { Checker, Snapshot, Type } from "typescript/sync";
+import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject } from "./native-project.ts";
@@ -24,12 +24,53 @@ function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNod
     n = n.parent;
   }
 }
+/** The authored callback's genuine native contextual and actual callable
+ * must agree with the resolved syntax-formal parameter. Only inline function
+ * literals qualify; moving a property reference can change its receiver even
+ * when the callable's type is unchanged. */
+export function inlineCallableType(
+  checker: Checker,
+  call: ast.CallExpression,
+  index: number,
+): Type | undefined {
+  const arg = call.arguments[index];
+  if (!arg) {
+    return;
+  }
+  let expression = arg;
+  while (ast.isParenthesizedExpression(expression)) {
+    expression = expression.expression;
+  }
+  if (!ast.isArrowFunction(expression) && !ast.isFunctionExpression(expression)) {
+    return;
+  }
+  const signature = checker.getResolvedSignature(call);
+  if (checker.isUnknownSignature(signature)) {
+    return;
+  }
+  const actual = checker.getTypeAtLocation(arg);
+  const contextual = checker.getContextualType(arg) ?? checker.getContextualType(expression);
+  const formal = checker.getParameterType(signature, index);
+  if (
+    !contextual ||
+    !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
+    !retainsTypeIdentity(checker, actual, contextual, call) ||
+    !retainsTypeIdentity(checker, actual, formal, call)
+  ) {
+    return;
+  }
+  return actual;
+}
+
 function authentic(
   c: Checker,
   call: ast.CallExpression,
   origin: TypeOrigin,
   anchor: DeclarationAnchor,
 ): Type | undefined {
+  if ("argument" in origin) {
+    return inlineCallableType(c, call, origin.argument);
+  }
   if (!("slot" in origin)) {
     return;
   }
@@ -90,6 +131,9 @@ function verified(
   // A pasted generic function literal can legitimately obtain fresh native
   // IDs for its local binders. The capture ledger additionally verifies every
   // binding in the copied source, including which receiver owns a type query.
+  if (!("slot" in origin)) {
+    return false;
+  }
   const explicit = call.typeArguments?.[origin.slot];
   return (
     authored &&

@@ -23,6 +23,13 @@ import {
   owningTypeQuery,
 } from "./compiler-callable.ts";
 import { ConstantAdmissionError } from "./compiler-constants.ts";
+import {
+  type CheckedContext,
+  offsetContext,
+  rebaseContext,
+  trimNeverContext,
+  verifyQuoteContexts,
+} from "./compiler-context.ts";
 import { type MacroApplication, nextInvocation } from "./compiler-demand.ts";
 import { checkDependencies } from "./compiler-evidence.ts";
 import { literalSpecifier, needsValueBoundary } from "./compiler-expression.ts";
@@ -40,7 +47,7 @@ import { publicTypeBoundary } from "./compiler-public-types.ts";
 import { publishedTypes, type ReadPublication } from "./compiler-published.ts";
 import { reflect } from "./compiler-reflect.ts";
 import { linkResiduals } from "./compiler-residual.ts";
-import { callerTypeSpelling } from "./compiler-result.ts";
+import { callerTypeSpelling, portableTypeRecipe } from "./compiler-result.ts";
 import { type PendingResult, rebaseResults } from "./compiler-result-stack.ts";
 import type {
   CompileResult,
@@ -48,13 +55,14 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import { type ContextMode, type ContextRendering, renderQuoteContexts } from "./context-render.ts";
 import { MacroDefinitionError } from "./definition-diagnostic.ts";
 import { preservesGlobalAt } from "./global-binding.ts";
 import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { needsStatementSeparator } from "./statement-list.ts";
-import { nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
+import { inlineCallableType, nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
 import type { TypeOccurrence } from "./type-recipe.ts";
 
 export type * from "./compiler-types.ts";
@@ -388,7 +396,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
   // An outer result must remain unsealed until its surviving descendants
   // settle. Checking only a hypothetical child's public call loses flow effects.
   const pending: PendingResult[] = [];
-  function apply(file: string, changes: readonly CaptureEdit[]) {
+  const liveContexts = new Map<string, CheckedContext[]>();
+  const dirtyContexts = new Set<string>();
+  function apply(file: string, changes: readonly CaptureEdit[], expanding = false) {
     const source = sources.get(file);
     if (source === undefined) {
       throw new Error(`Missing project source: ${file}`);
@@ -396,6 +406,20 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     const text = edited(source, changes);
     rebaseResults(pending, file, changes);
     ledger.apply(file, changes);
+    const contexts = liveContexts.get(file);
+    if (contexts?.length) {
+      liveContexts.set(
+        file,
+        contexts.flatMap((c) => rebaseContext(c, changes, expanding) ?? []),
+      );
+    }
+    // A different file's expansion can change a native exported signature
+    // observed by an unchanged quote body.
+    for (const [owner, occurrences] of liveContexts) {
+      if (occurrences.length) {
+        dirtyContexts.add(owner);
+      }
+    }
     revised.add(file);
     sources.set(file, text);
   }
@@ -488,6 +512,11 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         }
       }
       if (prepared) {
+        for (const [owner, occurrences] of liveContexts) {
+          if (occurrences.length) {
+            dirtyContexts.add(owner);
+          }
+        }
         continue;
       }
     }
@@ -535,6 +564,22 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           return [path, (native && overlays.get(native)) ?? text];
         }),
       );
+    }
+    // Every edited surviving context is checked before the next builder,
+    // including after a child settles or the independent public seal erases.
+    for (const { file, parsed } of live) {
+      if (dirtyContexts.has(file)) {
+        liveContexts.set(
+          file,
+          verifyQuoteContexts(
+            parsed,
+            liveContexts.get(file) ?? [],
+            (text) => checkedOverlay(new Map([[parsed.fileName, text]])),
+            { anchor, ledger },
+          ),
+        );
+        dirtyContexts.delete(file);
+      }
     }
     function attest(
       plans: readonly Scan[],
@@ -660,6 +705,12 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           { start, end: operand.getStart(), text: "" },
           { start: operand.end, end, text: "" },
         ];
+        liveContexts.set(
+          proof.file,
+          (liveContexts.get(proof.file) ?? []).map((context) =>
+            trimNeverContext(context, source, operand),
+          ),
+        );
         unwrappedNever = {
           file: proof.file,
           start,
@@ -788,7 +839,34 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
     if (p) {
       let call = p.roots[0];
       try {
-        const ready = nextInvocation(call, p.calls, modules, checker, p.file, ledger, verifyAlias);
+        const capturedFile = p.file;
+        const ready = nextInvocation(
+          call,
+          p.calls,
+          modules,
+          checker,
+          capturedFile,
+          ledger,
+          verifyAlias,
+          liveContexts.get(capturedFile),
+          (original, index) => {
+            const actual = inlineCallableType(checker, original, index);
+            const arg = original.arguments[index];
+            const node =
+              actual && checker.typeToTypeNode(actual, arg, NodeBuilderFlags.NoTruncation);
+            if (!node || !portableTypeRecipe(node)) {
+              return;
+            }
+            const origin = ledger.origin(capturedFile, arg.getStart());
+            return {
+              at: `${origin.file}:${origin.line}:${origin.column}`,
+              recipe: {
+                text: api.printer.printNode(node).trim(),
+                origin: { argument: index },
+              },
+            };
+          },
+        );
         call = ready.call;
         const { node, imp } = call;
         const depth = ledger.depth(p.file, node.getStart()) + 1;
@@ -844,13 +922,13 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           const { file, line, column } = ledger.origin(p.file, node.getStart());
           await options.reportPhase({ file, line, column, macro: imp.name });
         }
-        const result: RenderedExpression = ready.module.invokeAnnotated
+        const rawResult: RenderedExpression = ready.module.invokeAnnotated
           ? await ready.module.invokeAnnotated(imp.name, ready.args, types, site)
           : { text: await ready.module.invoke(imp.name, ready.args, types, site), occurrences: [] };
         if (options.reportPhase) {
           await options.reportPhase(null);
         }
-        if (typeof result.text !== "string" || !result.text.trim()) {
+        if (typeof rawResult.text !== "string" || !rawResult.text.trim()) {
           throw new Error("Macro must return an expression");
         }
         const publicType = checker.getReturnTypeOfSignature(signature);
@@ -866,6 +944,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         if (!decl || checker.isUnknownSignature(signature)) {
           throw new Error("Cannot identify the macro's public signature");
         }
+        const publicDeclaration = { path: decl.path, index: decl.index };
         // The original call remains in its contextual position. A second arm
         // is typed never, so it cannot widen that call or suggest a different
         // overload. Both arms are live to TS: a literal false would discard
@@ -875,8 +954,167 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         const original = { start: start + prefix.length, end: node.end + prefix.length };
         const left = `${prefix + node.getText()} : (`;
         const before = left + resultWitnessPrefix(contract);
-        const operandEnd = start + before.length + result.text.length;
         const after = `)) as (${contract}), (function(): never { throw 0; })()))`;
+        // A residual's signature must already exist in the checking overlay.
+        // Preparation checks declarations only; no residual builder runs here.
+        if (rawResult.contexts?.length || rawResult.retainedContexts?.length) {
+          for (const callee of rawResult.callees ?? []) {
+            const target = callee.target.file;
+            const text = definitions.get(target);
+            if (!modules.has(target) && text !== undefined) {
+              modules.set(target, await prepare(target, text));
+            }
+          }
+        }
+        const modes: ContextMode[] = (rawResult.contexts ?? []).map((c) => {
+          if (c.meta.rootOnly) {
+            return "bare";
+          }
+          return c.meta.C ? "construction" : "inferred";
+        });
+        const base = start + before.length;
+        const sourceFile = p.file;
+        const previousSource = p.source;
+        const name = abs(sourceFile);
+        function proveCandidate(selected: readonly ContextMode[], only?: number) {
+          const rendering = renderQuoteContexts(rawResult, selected);
+          const linked = linkResiduals(
+            sourceFile,
+            rendering,
+            base,
+            (file) => definitions.has(file),
+            site.reservedNames,
+          );
+          const replacement = before + rendering.text + after;
+          const generated =
+            previousSource.slice(0, start) +
+            replacement +
+            previousSource.slice(node.end) +
+            (linked?.text ?? "");
+          const rows = entries.map(([path, text]): [string, string] => {
+            if (path === name) {
+              return [path, generated];
+            }
+            for (const [module, prepared] of modules) {
+              if (path === abs(shimPath(module))) {
+                return [path, prepared.shim];
+              }
+            }
+            return [path, text];
+          });
+          using trial = open(rows);
+          const trialProject = firstProject(trial);
+          const trialFile = requireSourceFile(trialProject.program, name);
+          const boundaries = rendering.boundaries
+            .filter((_c, i) => only === undefined || i === only)
+            .map((c) => offsetContext(c, base));
+          const trialResult = {
+            original,
+            witness: { start: start + left.length, end: base + rendering.text.length + 2 },
+            declaration: publicDeclaration,
+          };
+          const needsResult = only === undefined || boundaries.some((c) => c.meta.rootOnly);
+          const returnedOperand = needsResult
+            ? checkedResultOperand(trialFile, trialResult, trialProject.checker)?.operand
+            : undefined;
+          const openPeer = (text: string) =>
+            open(
+              rows.map(([path, value]) => [path, path === name ? text : value] as [string, string]),
+            );
+          const trialAnchor = (declaration: ast.Node, position = declaration.getStart()) => {
+            if (declaration.getSourceFile().fileName !== trialFile.fileName || position < start) {
+              return anchor(declaration, position);
+            }
+            if (
+              position >= start + replacement.length &&
+              position < start + replacement.length + previousSource.length - node.end
+            ) {
+              return anchor(declaration, position - replacement.length + node.end - start);
+            }
+            if (position >= original.start && position < original.end) {
+              return anchor(declaration, position - prefix.length);
+            }
+          };
+          const verified = verifyQuoteContexts(trialFile, boundaries, openPeer, {
+            original,
+            ledger,
+            returnedOperand,
+            anchor: trialAnchor,
+          });
+          const retained =
+            only === undefined
+              ? verifyQuoteContexts(
+                  trialFile,
+                  (rendering.retainedContexts ?? []).map((c) => offsetContext(c, base)),
+                  openPeer,
+                  { ledger, anchor: trialAnchor },
+                )
+              : [];
+          if (
+            only === undefined &&
+            (rendering.boundaries.length || retained.length) &&
+            !returnedOperand
+          ) {
+            const problems = trialProject.program
+              .getSemanticDiagnostics(name)
+              .filter(
+                (diagnostic) =>
+                  trialResult.witness.start <= diagnostic.pos &&
+                  diagnostic.pos < trialResult.witness.end,
+              );
+            if (problems.length) {
+              throw new Error(formatDiagnostics(problems, trialProject.program).trim());
+            }
+            throw new Error(
+              "The quote's inferred payload is not assignable to the declared macro result",
+            );
+          }
+          return only === undefined
+            ? {
+                ...rendering,
+                boundaries: verified.map((context) => offsetContext(context, -base)),
+                retainedContexts: retained.map((context) => offsetContext(context, -base)),
+              }
+            : rendering;
+        }
+        // Choose at most three native forms for each actual occurrence. The
+        // renderer supplies inner-to-outer occurrences; no Cartesian product
+        // or retry of an authored builder is allowed.
+        let chosen: ContextRendering | undefined;
+        for (const [i, context] of (rawResult.contexts ?? []).entries()) {
+          const choices: ContextMode[] = ["bare"];
+          if (!context.meta.rootOnly) {
+            choices.push("inferred");
+            if (context.meta.C) {
+              choices.push("construction");
+            }
+          }
+          let accepted = false;
+          let reason: unknown;
+          for (const mode of choices) {
+            modes[i] = mode;
+            try {
+              if (modes.length === 1) {
+                chosen = proveCandidate(modes);
+              } else {
+                proveCandidate(modes, i);
+              }
+              accepted = true;
+              break;
+            } catch (error) {
+              reason = error;
+            }
+          }
+          if (!accepted) {
+            throw reason;
+          }
+        }
+        const result =
+          chosen ??
+          (modes.length || rawResult.retainedContexts?.length
+            ? proveCandidate(modes)
+            : renderQuoteContexts(rawResult, modes));
+        const operandEnd = base + result.text.length;
         const nextProof: PendingResult = {
           file: p.file,
           // The separator belongs to the statement list, outside the proof that
@@ -886,7 +1124,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           boundary: {
             original,
             witness: { start: start + left.length, end: operandEnd + 2 },
-            declaration: { path: decl.path, index: decl.index },
+            declaration: publicDeclaration,
           },
           directNever:
             publicType.flags === TypeFlags.Never && ast.isExpressionStatement(node.parent),
@@ -913,19 +1151,33 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             })),
           };
         }
-        apply(p.file, [
-          {
-            start,
-            end: node.end,
-            text: before + result.text + after,
-            generation: depth,
-            occurrences: result.occurrences.map((o) => ({
-              ...o,
-              start: o.start + before.length,
-              end: o.end + before.length,
-            })),
-          },
-        ]);
+        apply(
+          p.file,
+          [
+            {
+              start,
+              end: node.end,
+              text: before + result.text + after,
+              generation: depth,
+              occurrences: result.occurrences.map((o) => ({
+                ...o,
+                start: o.start + before.length,
+                end: o.end + before.length,
+              })),
+            },
+          ],
+          true,
+        );
+        if (result.boundaries.length || result.retainedContexts?.length) {
+          const contexts = liveContexts.get(p.file) ?? [];
+          contexts.push(
+            ...[...result.boundaries, ...(result.retainedContexts ?? [])].map((context) =>
+              offsetContext(context, base),
+            ),
+          );
+          liveContexts.set(p.file, contexts);
+          dirtyContexts.add(p.file);
+        }
         pending.push(nextProof);
         if (residualBatch) {
           const end = p.source.length + (nextProof.end - node.end);

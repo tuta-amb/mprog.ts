@@ -13,6 +13,7 @@ import { hostCalls } from "./host-calls.ts";
 import { type HostProject, type HostSource, hostSources, openHostProject } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
 import { requireSourceFile } from "./native-project.ts";
+import { authorQuoteContexts, type QuoteContext } from "./quote-context.ts";
 import { analyzeStaging, privateRuntimeName, type Rewrite, SourceMap } from "./staging.ts";
 
 export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
@@ -236,6 +237,8 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
   if (diagnostics.length || !contract) {
     throw new MacroDefinitionError(diagnostics, sources);
   }
+  const dataContexts = new Map<number, QuoteContext>();
+  const contexts = authorQuoteContexts(project, unit, dataContexts);
   const locations = new Map<string, string>();
   for (const stmt of file.statements) {
     if (
@@ -255,7 +258,11 @@ export function analyzeHostDefinition(project: HostProject, unit: HostSource) {
     contract,
     lowering: {
       edits: [...imports, ...semantics.edits, ...host.edits],
-      meta: semantics.meta,
+      meta: (...args: Parameters<typeof semantics.meta>) => ({
+        ...semantics.meta(...args),
+        context: contexts.get(args[0]),
+        holeContexts: args[2].map((h) => dataContexts.get(h.start) ?? null),
+      }),
       runtimeName,
       rewriteReflect: false,
     },
