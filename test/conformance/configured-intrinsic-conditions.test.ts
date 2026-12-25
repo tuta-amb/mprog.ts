@@ -199,6 +199,10 @@ function globalFacade(t: TestContext) {
 test("a matching quoted global supplier keeps its native literal without evaluating the helper at build time", (t) => {
   const { f, marks, build, output } = globalFacade(t);
   f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};type GlobalEdition=42;const branch=():GlobalEdition=>42;export const decoy=branch();export const answer=choose();',
+  );
+  f.write(
     "src/make.tmacro",
     'import type {Quote} from "mprog.ts/meta";import {branch} from "facade";export function choose():Quote<13>{return quote{branch()};}',
   );
@@ -207,6 +211,55 @@ test("a matching quoted global supplier keeps its native literal without evaluat
   assert.equal(marks(), "");
   assert.equal(output("--no-addons"), "13");
   assert.equal(marks(), "plain ");
+});
+
+test("an identical global literal from a different conditional file is not the same native owner", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  for (const extension of ["d.ts", "mjs"]) {
+    f.write(
+      `node_modules/edition/flagged.${extension}`,
+      readFileSync(f.path(`node_modules/edition/plain.${extension}`), "utf8"),
+    );
+  }
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch} from "facade";export function choose():Quote<13>{return quote{branch()};}',
+  );
+  ok(f.native("--noEmit"));
+  ok(f.native("--noEmit", "--customConditions", "node-addons"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  const before = marks();
+  const previous = tree(f.path("out"));
+  rejected(build(), /condition.*(?:owner|declaration|depend)/iu);
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
+});
+
+test("a nominal signature parameter stays unnameable without poisoning a discarded quote", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  f.write(
+    "node_modules/facade/index.d.ts",
+    "declare class Private{private brand:undefined} export declare function branch(input?:Private):GlobalEdition;export declare function stable():13;",
+  );
+  const use = (demand: boolean) =>
+    f.write(
+      "src/make.tmacro",
+      `import type {Quote} from "mprog.ts/meta";import {branch,stable} from "facade";export function choose():Quote<13>{const q=quote{branch()};return ${demand ? "q" : "quote{stable()}"};}`,
+    );
+  use(false);
+  ok(f.native("--noEmit"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  const before = marks();
+  const previous = tree(f.path("out"));
+  use(true);
+  ok(f.native("--noEmit"));
+  rejected(build("--no-addons"), /native construction type/u);
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
 });
 
 test("only the selected public declaration pays for a changed global type supplier", (t) => {
