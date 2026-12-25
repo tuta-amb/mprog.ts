@@ -18,7 +18,7 @@ const original = `import {helper} from "./donor.js"; const local=${literal};\r\n
 const foreign = `export const helper: number=42;\r\nexport const saved=${literal};`;
 const closed = (text: string) => ({ text, slots: [], bindings: [] });
 
-test("erased quote contexts preserve native runtime owners and only genuine caller UTF-16 origins", () => {
+function verifyMappedQuote(explicit: boolean) {
   using api = new API();
   const snapshot = (source: string) =>
     api.createSnapshot({
@@ -72,18 +72,28 @@ test("erased quote contexts preserve native runtime owners and only genuine call
       },
     },
   });
-  const helper = rt.quote("expr", ["helper"], [], [], {
-    chunks: [
-      [{ role: "runtime", id: "helper", name: "helper", start: 0, end: 6, runtime: { ref } }],
-    ],
-    context: {
-      at: "leaf",
-      C: closed("number"),
-      I: { ...closed("T"), slots: [{ name: "T", start: 0, end: 1 }] },
-      slots: ["T"],
-      observations: [],
-    },
-  });
+  const context = {
+    at: "leaf",
+    C: closed("number"),
+    I: { ...closed("T"), slots: [{ name: explicit ? 0 : "T", start: 0, end: 1 }] },
+    slots: explicit ? [] : ["T"],
+    typeSlots: explicit ? [0] : undefined,
+    observations: [],
+  };
+  const binding = {
+    role: "runtime" as const,
+    id: "helper",
+    name: "helper",
+    start: 0,
+    end: 6,
+    runtime: { ref },
+  };
+  const helper = explicit
+    ? rt.quote("expr", ["helper as ", ""], [() => rt.getTypeArg("T")], ["type"], {
+        chunks: [[binding], []],
+        context,
+      })
+    : rt.quote("expr", ["helper"], [], [], { chunks: [[binding]], context });
   const parts = [local, helper, saved, helper, saved];
   const result = rt.renderAnnotated(
     rt.quote(
@@ -144,6 +154,16 @@ test("erased quote contexts preserve native runtime owners and only genuine call
     assert.ok(b.I);
     assert.equal(candidate.text.slice(b.I.start, b.I.end), "(number)");
     exact(b.I.start + 1, typeCopy.text.length, donor, foreign.indexOf("number"));
+    if (explicit) {
+      const raw = candidate.text.slice(b.raw.start, b.raw.end);
+      assert.match(raw, /^\$mprog\$runtime\d+ as \(number\)$/u);
+      exact(
+        b.raw.start + raw.indexOf("number"),
+        typeCopy.text.length,
+        donor,
+        foreign.indexOf("number"),
+      );
+    }
   }
   // Printed C and outer I, runtime aliases, delimiters and synthetic imports
   // must all be unmapped, even where they spell an existing source token.
@@ -169,4 +189,12 @@ test("erased quote contexts preserve native runtime owners and only genuine call
   }
   assert.equal(offset, final.length);
   rt.close();
+}
+
+test("erased quote contexts preserve native runtime owners and only genuine caller UTF-16 origins", () => {
+  verifyMappedQuote(false);
+});
+
+test("explicit contextual type-hole slots preserve both actual donor type copies and runtime import coordinates", () => {
+  verifyMappedQuote(true);
 });
