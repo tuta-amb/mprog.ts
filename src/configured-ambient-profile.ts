@@ -114,6 +114,30 @@ export function verifySelectedDeclarations(
   fail: (reason: string) => never,
   wanted?: ReadonlySet<string>,
 ): void {
+  verifyDeclarationFamilies(
+    base,
+    next,
+    selected(base, left, wanted),
+    selected(next, right, wanted),
+    checked,
+    fail,
+    left.text,
+  );
+}
+
+/** The same native family worklist also supports a directly bound global
+ * type demand. Its caller may require stronger source admission on every
+ * reached declaration; no mapper-owned companion is then silently omitted. */
+export function verifyDeclarationFamilies(
+  base: Project,
+  next: Project,
+  before: readonly (NativeSymbol | undefined)[],
+  after: readonly (NativeSymbol | undefined)[],
+  checked: Set<string>,
+  fail: (reason: string) => never,
+  label: string,
+  admit?: (a: ts.Node, b: ts.Node) => boolean,
+): void {
   const pending: [NodeHandle, NodeHandle][] = [];
   const seen = new Set<string>();
   function family(p: Project, symbol: NativeSymbol | undefined) {
@@ -122,7 +146,7 @@ export function verifySelectedDeclarations(
     return (target?.declarations ?? []).filter((d) => {
       // A mapped callable's generated type-only namespace is editor metadata,
       // not another public signature or a required executable declaration.
-      if (d.kind !== ts.SyntaxKind.ModuleDeclaration) {
+      if (admit || d.kind !== ts.SyntaxKind.ModuleDeclaration) {
         return true;
       }
       return !d.resolve()?.getSourceFile().contentMapper?.startsWith("mprog.ts@");
@@ -133,19 +157,22 @@ export function verifySelectedDeclarations(
     b: readonly (NativeSymbol | undefined)[],
   ) {
     if (a.length !== b.length) {
-      fail(`the ambient declaration bindings for ${left.text} changed`);
+      fail(`the ambient declaration bindings for ${label} changed`);
     }
     for (const [index, symbol] of a.entries()) {
+      if (admit && !!symbol !== !!b[index]) {
+        fail(`the ambient declaration bindings for ${label} changed`);
+      }
       const old = family(base, symbol);
       const now = family(next, b[index]);
       if (old.length !== now.length) {
-        fail(`the merged native declarations of ${symbol?.name ?? left.text} changed`);
+        fail(`the merged native declarations of ${symbol?.name ?? label} changed`);
       }
       for (const [i, d] of old.entries()) {
         const other = now[i];
         if (d.path !== other.path || d.index !== other.index || d.kind !== other.kind) {
           fail(
-            `${symbol?.name ?? left.text} changed declaration owner from ${d.path} to ${other.path}`,
+            `${symbol?.name ?? label} changed declaration owner from ${d.path} to ${other.path}`,
           );
         }
         const key = JSON.stringify([d.path, d.index]);
@@ -156,7 +183,7 @@ export function verifySelectedDeclarations(
       }
     }
   }
-  compare(selected(base, left, wanted), selected(next, right, wanted));
+  compare(before, after);
   while (pending.length) {
     const handles = pending.pop();
     if (!handles) {
@@ -168,7 +195,7 @@ export function verifySelectedDeclarations(
     }
     const a = handles[0].resolve();
     const b = handles[1].resolve();
-    if (!a || !b || a.getText() !== b.getText()) {
+    if (!a || !b || a.getText() !== b.getText() || (admit && !admit(a, b))) {
       fail("the selected ambient declaration source changed");
     }
     compare(uses(base, a), uses(next, b));

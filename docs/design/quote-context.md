@@ -149,6 +149,11 @@ spelling. A host-local class's private brand cannot be recreated by a
 same-named or structurally similar caller declaration. Diagnose an
 unrepresentable nominal/inaccessible context.
 
+In a configured project, a direct reference to an actually retained
+ordinary global declaration root can use [native ambient owner evidence](context-ambient-root.md).
+This finite authority neither imports an unavailable type nor changes the
+independent public declaration consumer proof.
+
 For an open contextual type, identify actual active builder type parameters
 by their native declaration and slot. Reuse the existing frame-slot
 reflection and host-call substitution recipes; no replacement of matching

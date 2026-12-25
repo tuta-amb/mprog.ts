@@ -14,6 +14,7 @@ import { authorDirectiveOffsets, checkAnnotationScopes } from "./author-peer-sco
 import { insertionPlan, type PeerInsertion, sealAuthorPeer } from "./author-peer-transport.ts";
 import { ambientContributors } from "./configured-ambient-profile.ts";
 import { dependencies } from "./configured-condition-owner.ts";
+import { type AmbientRootBinding, ambientRootBinding } from "./context-ambient-root.ts";
 import type { SourceSegment } from "./mapper.ts";
 import { requireSourceFile } from "./native-project.ts";
 
@@ -21,6 +22,7 @@ export interface NativeAuthorPeer {
   readonly source: ts.SourceFile;
   readonly checker: Checker;
   readonly program: Pick<Program, "getSourceFile" | "isSourceFileDefaultLibrary">;
+  ambientRoot(n: ts.Node): AmbientRootBinding | undefined;
   diagnostics(): readonly Diagnostic[];
 }
 
@@ -226,6 +228,7 @@ export function authorPeers(
         getSourceFile: peer.program.getSourceFile,
         isSourceFileDefaultLibrary: peer.program.isSourceFileDefaultLibrary,
       },
+      ambientRoot: (node) => ambientRootBinding(peer, node),
       diagnostics: () => checked,
     });
   }

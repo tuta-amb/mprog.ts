@@ -19,6 +19,7 @@ import { insertionPlan, type PeerInsertion } from "./author-peer-transport.ts";
 import type { ResidualCallee } from "./capture-types.ts";
 import { unsuppressedText } from "./compiler-proof.ts";
 import type { OrdinaryDependency } from "./configured-host-loader.ts";
+import type { AmbientRootBinding } from "./context-ambient-root.ts";
 import { planResidualViews } from "./host-residual.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
@@ -81,6 +82,7 @@ export interface HostAuthorPeer {
   readonly checker: Checker;
   readonly meta: Pick<ts.SourceFile, "fileName">;
   readonly program: Pick<Program, "getSourceFile" | "isSourceFileDefaultLibrary">;
+  readonly ambientRoot?: (n: ts.Node) => AmbientRootBinding | undefined;
   diagnostics(): readonly Diagnostic[];
 }
 export interface HostProject extends Disposable {

@@ -31,6 +31,7 @@ import {
   retainsConstructionIdentity,
 } from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
+import type { AmbientRootBinding } from "./context-ambient-root.ts";
 import { contextTypeHoles } from "./context-type-holes.ts";
 import type { HostAuthorPeer, HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
@@ -46,6 +47,7 @@ export interface ContextBinding {
   readonly kind: ast.SyntaxKind;
   readonly declarations: readonly string[];
   readonly localOwner?: number;
+  readonly ambientRoot?: AmbientRootBinding;
 }
 export interface ContextRecipe {
   readonly text: string;
@@ -119,7 +121,7 @@ function directCallArgument(call: ast.CallExpression) {
     : undefined;
 }
 
-type AuthorView = Pick<HostAuthorPeer, "checker" | "meta" | "program">;
+type AuthorView = Pick<HostAuthorPeer, "checker" | "meta" | "program" | "ambientRoot">;
 function quoteTypes(
   project: AuthorView,
   call: ast.CallExpression,
@@ -496,6 +498,11 @@ function certifyRecipe(
           } else {
             const anchors = external.map((d) => d && globalDeclaration(project.program, d));
             if (anchors.some((a) => !a)) {
+              const ambientRoot = external.length === 1 && project.ambientRoot?.(n);
+              if (ambientRoot) {
+                bindings.push({ ...range, kind: n.kind, declarations: [], ambientRoot });
+                return;
+              }
               const hidden = external.find((d, i) => !!d && !anchors[i]);
               if (hidden) {
                 inaccessible?.(hidden);
@@ -1350,6 +1357,7 @@ export function verifyContextBindings(
   node: ast.TypeNode,
   bindings: readonly ContextBinding[],
   owners: ReadonlyMap<number, ast.Identifier> = new Map(),
+  verifyAmbientRoot?: (n: ast.Node, evidence: AmbientRootBinding) => boolean,
 ): boolean {
   if (checker.getTypeFromTypeNode(node).isErrorType()) {
     return false;
@@ -1363,6 +1371,9 @@ export function verifyContextBindings(
     ) {
       if (n.kind !== b.kind || n.end !== base + b.end) {
         continue;
+      }
+      if (b.ambientRoot) {
+        return verifyAmbientRoot?.(n, b.ambientRoot) === true;
       }
       const declarations = symbolDeclarations({ checker, program }, n);
       if (b.localOwner !== undefined) {

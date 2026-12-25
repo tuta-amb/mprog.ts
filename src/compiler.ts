@@ -413,6 +413,7 @@ export async function compileProject(
   };
   using publicResolver = api.createModuleResolver(compilerOptions);
   const ledger = new CaptureLedger();
+  const ambient = native && { author: native.session.base, retained: native.graph.sources };
   const observations = new NativeObservations(ledger);
   const revised = new Set<string>();
   const nativePaths = new Map<string, ast.SourceFile["fileName"]>();
@@ -677,7 +678,7 @@ export async function compileProject(
             parsed,
             liveContexts.get(file) ?? [],
             (text) => checkedOverlay(new Map([[parsed.fileName, text]])),
-            { anchor, ledger },
+            { anchor, ledger, ambient },
             select,
           ),
         );
@@ -1213,6 +1214,7 @@ export async function compileProject(
             {
               original,
               ledger,
+              ambient,
               returnedOperand,
               invocation: {
                 module: imp.module,
@@ -1235,7 +1237,7 @@ export async function compileProject(
                   trialFile,
                   (rendering.retainedContexts ?? []).map((c) => offsetContext(c, base)),
                   openPeer,
-                  { ledger, anchor: trialAnchor },
+                  { ledger, anchor: trialAnchor, ambient },
                   select,
                 )
               : [];

@@ -486,6 +486,58 @@ export function verifyPublicOwners(
   producers: ReadonlyMap<string, ts.SourceFile>,
   fail: (reason: string) => never,
 ) {
+  verifyOwnerDemands(
+    author,
+    consumer,
+    roots,
+    roots.map((name) => requireSourceFile(consumer.program, name)),
+    (sf) =>
+      consumer.program.isSourceFileDefaultLibrary(sf)
+        ? author.program.getSourceFile(sf.fileName)
+        : producers.get(sf.fileName),
+    fail,
+    "publication",
+  );
+}
+
+/** A quote's native demand names its actual declaration, not a published
+ * module root. In particular it cannot use the public-root-only reduction
+ * shortcut. The caller admits its physical sources lazily. */
+export function verifyContextOwners(
+  author: Project,
+  consumer: Project,
+  demand: ts.Node,
+  sourceOf: (sf: ts.SourceFile) => ts.SourceFile | undefined,
+  fail: (reason: string) => never,
+) {
+  verifyOwnerDemands(author, consumer, [], [demand], sourceOf, fail, "context");
+}
+
+/** A context proof can reach an ordinary source's type-only declaration,
+ * rather than the prospective public declaration that publication sees.
+ * Do not walk implementation bodies or admit ordinary module namespaces
+ * merely because their containing source remained in the project. */
+export function contextOwnerDeclaration(declaration: ts.Node) {
+  if (declaration.getSourceFile().isDeclarationFile) {
+    return true;
+  }
+  for (let n: ts.Node | undefined = declaration; n && !ts.isSourceFile(n); n = n.parent) {
+    if (ts.isTypeAliasDeclaration(n) || ts.isInterfaceDeclaration(n)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function verifyOwnerDemands(
+  author: Project,
+  consumer: Project,
+  roots: readonly string[],
+  demands: readonly ts.Node[],
+  sourceOf: (sf: ts.SourceFile) => ts.SourceFile | undefined,
+  fail: (reason: string) => never,
+  mode: "publication" | "context",
+) {
   const checked = new Set<NativeSymbol>();
   const pending: (NativeSymbol | undefined)[] = [];
   let globalNamesChecked = false;
@@ -502,10 +554,6 @@ export function verifyPublicOwners(
         definitions,
       ),
     );
-  const sourceOf = (sf: ts.SourceFile) =>
-    consumer.program.isSourceFileDefaultLibrary(sf)
-      ? author.program.getSourceFile(sf.fileName)
-      : producers.get(sf.fileName);
   const selectedKey = keyMembership(author, consumer, sourceOf, (s) => pending.push(s), fail);
   const closedResult = closedConditionalResults(author, consumer, roots, sourceOf, fail);
   const origins = new Map<string, { path: string | undefined; library: boolean }>();
@@ -581,8 +629,8 @@ export function verifyPublicOwners(
     }
     globalNamesChecked = true;
   }
-  for (const name of roots) {
-    collect(requireSourceFile(consumer.program, name));
+  for (const demand of demands) {
+    collect(demand);
   }
   while (pending.length) {
     const symbol = pending.pop();
@@ -620,8 +668,17 @@ export function verifyPublicOwners(
       }
       owners.push(source.fileName);
       if (!source.isDeclarationFile) {
-        // Already visited at its native emitted root.
-        continue;
+        if (mode === "publication") {
+          // Already visited at its native emitted root.
+          continue;
+        }
+        if (!contextOwnerDeclaration(decl)) {
+          fail(
+            `an ordinary source dependency of ${symbol.name} is not a retained type-only declaration`,
+          );
+        }
+        // The quote proof has no emitted roots. Continue with this actual
+        // selected type declaration, including its implicit native owners.
       }
       if (ts.isSourceFile(decl)) {
         original ??= author.checker.getSymbolAtLocation(source);

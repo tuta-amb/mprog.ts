@@ -39,6 +39,7 @@
     "README.md",
     "docs/SPEC.md",
     "docs/design/architecture.md",
+    "docs/design/context-ambient-root.md",
     "docs/design/native-project.md",
     "docs/design/native-author-peer.md",
     "docs/design/quality-gates.md",

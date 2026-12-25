@@ -24,6 +24,7 @@ import {
 } from "./captured-callable.ts";
 import { callAt, unsuppressedText } from "./compiler-proof.ts";
 import { retainsCallableIdentity, retainsTypeIdentity } from "./compiler-result.ts";
+import { type AmbientContextAuthority, ambientRootVerifier } from "./context-ambient-root.ts";
 import type { ContextBoundary, ContextTypeRange } from "./context-render.ts";
 import { type ProjectSelector, requireSourceFile } from "./native-project.ts";
 import {
@@ -45,6 +46,7 @@ interface Range {
   readonly end: number;
 }
 interface Origin {
+  readonly ambient?: AmbientContextAuthority;
   readonly invocation?: {
     readonly module: string;
     readonly name: string;
@@ -326,7 +328,9 @@ export function verifyQuoteContexts(
   // siblings at that point; never mistake one for a position in authored text.
   const peerStart = new Map(ordered.map(([at]) => [at, move(at, true)]));
   using snapshot = open(overlay);
-  const { checker, program } = select(snapshot);
+  const project = select(snapshot);
+  const { checker, program } = project;
+  const verifyAmbientRoot = origin.ambient && ambientRootVerifier(origin.ambient, project);
   const file = requireSourceFile(program, source.fileName);
   const errors = [
     ...program.getGlobalDiagnostics(),
@@ -486,7 +490,10 @@ export function verifyQuoteContexts(
       }
       const start = base + offset;
       const node = typeAt(file, { start, end: start + recipe.text.length });
-      if (!node || !verifyContextBindings(checker, program, node, recipe.bindings, owners)) {
+      if (
+        !node ||
+        !verifyContextBindings(checker, program, node, recipe.bindings, owners, verifyAmbientRoot)
+      ) {
         failed(boundary, "a witness changed its native declaration bindings");
       }
       for (const occurrence of recipe.occurrences) {
@@ -645,7 +652,7 @@ export function verifyQuoteContexts(
       if (
         !witness ||
         !node ||
-        !verifyContextBindings(checker, program, node, range.bindings, owners) ||
+        !verifyContextBindings(checker, program, node, range.bindings, owners, verifyAmbientRoot) ||
         !retainsTypeIdentity(
           checker,
           checker.getTypeFromTypeNode(node),
