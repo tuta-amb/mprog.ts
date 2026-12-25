@@ -12,6 +12,7 @@ import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
 type Anchor = (declaration: ts.Node) => Atom;
+type Slot = readonly [kind: "alias argument slot" | "target argument slot", index: string];
 type Facts = { label: string; atoms: Atom[] };
 
 function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
@@ -180,17 +181,31 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
     }
     if (equation) {
       atoms.push("recursive constructor", ...equation);
-    } else {
-      // A target slot may repeat an already recorded alias argument. Match
-      // the actual evidence, not checker interning: equivalent native values
-      // can have different handles in a fresh snapshot.
-      const keys = supplied.map((proof) => JSON.stringify(proof));
-      const project = (a: Type) => {
-        const index = args.indexOf(a);
+    } else if (t.isTypeReference() || t.isUnionType() || t.isIntersectionType()) {
+      const targets = t.isTypeReference() ? checker.getTypeArguments(t) : t.getTypes();
+      // References are local to this one parent. The first full proof owns
+      // its slot even when another snapshot interns equivalent types differently.
+      const byProof = new Map<string, Slot>();
+      const byType = new Map<Type, Slot>();
+      const remember = (value: Type, proof: Atom[], first: Slot) => {
+        const key = JSON.stringify(proof);
+        const previous = byProof.get(key);
+        const slot = previous ?? first;
+        byProof.set(key, slot);
+        byType.set(value, slot);
+        return previous;
+      };
+      for (const [i, proof] of supplied.entries()) {
+        remember(args[i], proof, ["alias argument slot", String(i)]);
+      }
+      for (const [i, a] of targets.entries()) {
+        const known = byType.get(a);
+        if (known) {
+          atoms.push(...known);
+          continue;
+        }
         let proof: Atom[];
-        if (index >= 0) {
-          proof = supplied[index];
-        } else if (!alias) {
+        if (!alias) {
           proof = visit(a);
         } else {
           expanded.set(alias, depth + 1);
@@ -201,18 +216,16 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
             expanded.delete(alias);
           }
         }
-        const slot = keys.length ? keys.indexOf(JSON.stringify(proof)) : -1;
-        if (slot >= 0) {
-          atoms.push("alias argument slot", String(slot));
+        // A single projection with no supplied arguments has nothing to share.
+        const slot =
+          byProof.size || i + 1 < targets.length
+            ? remember(a, proof, ["target argument slot", String(i)])
+            : undefined;
+        if (slot) {
+          atoms.push(...slot);
         } else {
           atoms.push("(", ...proof, ")");
         }
-      };
-      if (t.isTypeReference()) {
-        checker.getTypeArguments(t).forEach(project);
-      }
-      if (t.isUnionType() || t.isIntersectionType()) {
-        t.getTypes().forEach(project);
       }
     }
     seen.delete(t);
