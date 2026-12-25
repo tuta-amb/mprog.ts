@@ -369,7 +369,13 @@ export function createConfiguredMacroRegistry(
     if (!root || !meta) {
       throw new Error(`${key}: no native configured builder or meta declaration`);
     }
+    const metaPath = meta.fileName;
     return {
+      withAuthorPeer: (file, edits, inspect) =>
+        session.withAuthorPeer(file, edits, ({ checker, program, diagnostics }) =>
+          inspect({ checker, program, diagnostics, meta: { fileName: metaPath } }),
+        ),
+      recoverAuthorDiagnostics: session.recoverAuthorDiagnostics,
       root,
       program,
       checker,

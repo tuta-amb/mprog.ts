@@ -48,7 +48,7 @@ test("configured host uses actual ordinary type dependencies and native body bef
     `import {one} from "./one.tmacro" ${marked};export const v=one();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const key = edge(session, main).key;
@@ -95,7 +95,7 @@ test("two packed subpaths share one actual checked module and true host signatur
     `import {outer} from "./outer.tmacro" ${marked};export const v=outer();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const key = edge(session, main).key;
@@ -118,7 +118,7 @@ test("configured host preflights actual bad mapped body without any initializati
     `import {one} from "./one.tmacro" ${marked};export const v=one();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const key = edge(session, main).key;
   const definitions = new Map([[key, readFileSync(key, "utf8")]]);
   assert.throws(() => {
@@ -149,7 +149,7 @@ test("configured nested generic host calls use real slots and retain residual lo
     `import {outer} from "./outer.tmacro" ${marked};export const v=outer<boolean>();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const key = edge(session, main).key;
@@ -193,7 +193,7 @@ test("authored mapper companion names cannot be used as build types even with a 
     `import {outer} from "./outer.tmacro" ${marked};export const n=outer();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   assert.throws(() => {
     using registry = createConfiguredMacroRegistry(session, definitions);
@@ -215,7 +215,7 @@ test("a quoted ordinary imported helper carries actual native identity only thro
     `import {outer} from "../outer.tmacro" ${marked};export const result=outer();`,
   );
   f.write("tsconfig.json", config(["src/impl/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const module = registry.prepare(edge(session, main).key);
@@ -265,7 +265,7 @@ test("an undemanded native-checked ordinary build import does not initialize or 
     `import {good} from "./good.tmacro" ${marked};export const v=good();`,
   );
   f.write("tsconfig.json", config(["src/main.ts", "src/unused.tmacro"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const root = session.base.program.getSourceFile(unused);
@@ -312,7 +312,7 @@ test("configured transport preserves shorthand key and defers unsupported namesp
     `import {good} from "./outer.tmacro" ${marked};export const v=good();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const module = registry.prepare(edge(session, main).key);
@@ -349,7 +349,7 @@ test("configured demanding a build loader blocker rejects the entire actual depe
     `import {outer} from "./outer.tmacro" ${marked};export const v=outer();`,
   );
   f.write("tsconfig.json", config(["src/main.ts"]));
-  using session = openConfiguredProject(f.cfg, []);
+  using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { definitions } = discoverApplication(session);
   using registry = createConfiguredMacroRegistry(session, definitions);
   const module = registry.prepare(edge(session, main).key);

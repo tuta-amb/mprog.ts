@@ -195,3 +195,222 @@ test("a union callable must retain the whole native group, not just its first si
     /native overload/i,
   );
 });
+
+test("a read-only type peer keeps external declaration identity and its own local binders", () => {
+  const ledger = new CaptureLedger();
+  const signature = "<T>(x:T, y:Model)=>T";
+  const text = `export {}; type Model = {n:number}; let original!: ${signature};`;
+  using api = new API();
+  function snapshot(source: string) {
+    return api.createSnapshot({
+      fileSystem: createProjectFileSystem([[name, source]]),
+      createPrograms: [
+        {
+          rootFiles: [name],
+          compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+        },
+      ],
+    });
+  }
+  using before = snapshot(text);
+  const original = firstProject(before);
+  const source = requireSourceFile(original.program, name);
+  ledger.verify("app.ts", source, original.checker);
+  let syntax: ts.Node | undefined = ts.getTokenAtPosition(source, text.indexOf(signature));
+  while (syntax && !ts.isFunctionTypeNode(syntax)) {
+    syntax = syntax.parent;
+  }
+  assert.ok(syntax);
+  const capture = ledger.capture("app.ts", syntax, original.checker);
+
+  const valid = `\nlet valid!: ${signature};`;
+  const invalid = `\nfunction nested(){type Model = {n:number}; let invalid!: ${signature};}`;
+  using after = snapshot(text + valid + invalid);
+  const peer = firstProject(after);
+  assert.deepEqual(peer.program.getSemanticDiagnostics(), []);
+  const rebound = requireSourceFile(peer.program, name);
+  const anchor = (n: ts.Node) =>
+    n.getSourceFile().fileName !== name || n.getStart() < text.length
+      ? ledger.declarationId(n)
+      : undefined;
+  function use(at: number) {
+    return { capture, start: at, end: at + capture.text.length };
+  }
+  const good = use((text + valid).lastIndexOf(signature));
+  const bad = use((text + valid + invalid).lastIndexOf(signature));
+  assert.equal(ledger.verifyPeer(good, rebound, peer.checker, anchor), true);
+  assert.equal(ledger.verifyPeer(bad, rebound, peer.checker, anchor), false);
+  assert.equal(
+    ledger.verifyPeer({ ...good, start: good.start - 1 }, rebound, peer.checker, anchor),
+    false,
+  );
+  assert.equal(
+    ledger.verifyPeer({ ...good, capture: { text: capture.text } }, rebound, peer.checker, anchor),
+    false,
+  );
+  // A successful and a failed hypothetical insertion don't alter real ledger
+  // provenance or register any additional proof sites.
+  ledger.verify("app.ts", source, original.checker);
+});
+
+test("a certified proof-only peer records native bindings, including implicit array owners", () => {
+  const ledger = new CaptureLedger();
+  const signature = "[Model, Model[]]";
+  const original = "export {}; type Model = {n:number};";
+  const declaration = `\nlet peer!: ${signature};`;
+  const at = original.length + declaration.indexOf(signature);
+  using api = new API();
+  function snapshot(text: string) {
+    return api.createSnapshot({
+      fileSystem: createProjectFileSystem([[name, text]]),
+      createPrograms: [
+        {
+          rootFiles: [name],
+          compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+        },
+      ],
+    });
+  }
+  using initial = snapshot(original);
+  const start = firstProject(initial);
+  const base = requireSourceFile(start.program, name);
+  ledger.verify("app.ts", base, start.checker);
+  const external = (n: ts.Node) =>
+    n.getSourceFile().fileName !== name || n.getStart() < original.length
+      ? ledger.declarationId(n)
+      : undefined;
+  using proof = snapshot(original + declaration);
+  const native = firstProject(proof);
+  assert.deepEqual(native.program.getSemanticDiagnostics(), []);
+  const file = requireSourceFile(native.program, name);
+  let syntax: ts.Node | undefined = ts.getTokenAtPosition(file, at);
+  while (syntax && !ts.isTupleTypeNode(syntax)) {
+    syntax = syntax.parent;
+  }
+  assert.ok(syntax);
+  const capture = ledger.capturePeer(syntax, native.checker, external);
+  assert.ok(capture);
+  const use = { capture, start: at, end: at + capture.text.length };
+  assert.equal(ledger.verifyPeer(use, file, native.checker, external), true);
+  // Even if an imagined peer was valid, it cannot become real generated
+  // syntax or claim provenance by being passed as a renderer capture.
+  assert.throws(
+    () =>
+      ledger.apply("app.ts", [
+        {
+          start: original.length,
+          end: original.length,
+          text: capture.text,
+          occurrences: [{ ...use, start: 0, end: capture.text.length }],
+        },
+      ]),
+    /Invalid captured occurrence/u,
+  );
+  using changed = snapshot(
+    original + declaration + "\ndeclare global { interface Array<T> { readonly marker: true } }",
+  );
+  const modified = firstProject(changed);
+  assert.deepEqual(modified.program.getSemanticDiagnostics(), []);
+  assert.equal(
+    ledger.verifyPeer(use, requireSourceFile(modified.program, name), modified.checker, external),
+    false,
+    "an implicit array's native supplying declaration is part of the proof",
+  );
+});
+
+test("only wholly retained live quote contexts are attached relative to an authentic capture", () => {
+  const text = "export {}; const a = (([] as number[])); const b = 1;";
+  const ledger = new CaptureLedger();
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[name, text]]),
+    createPrograms: [
+      {
+        rootFiles: [name],
+        compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snapshot);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const file = requireSourceFile(program, name);
+  ledger.verify("app.ts", file, checker);
+  const declaration = (s: string) => {
+    const n = ts.getTokenAtPosition(file, text.indexOf(s));
+    assert.ok(ts.isVariableDeclaration(n.parent));
+    assert.ok(n.parent.initializer);
+    return n.parent.initializer;
+  };
+  const a = declaration("a =");
+  const b = declaration("b =");
+  const raw = text.indexOf("[]");
+  const old = {
+    start: raw,
+    end: raw + 2,
+    raw: { start: raw, end: raw + 2 },
+    whole: { start: a.getStart(), end: a.end },
+    mode: "inferred" as const,
+    meta: { at: "earlier", slots: [], observations: [] },
+    observed: [],
+    slots: [],
+    I: { start: text.indexOf("number[]"), end: text.indexOf("number[]") + 8, bindings: [] },
+  };
+  const unrelated = {
+    ...old,
+    start: b.getStart(),
+    end: b.end,
+    raw: { start: b.getStart(), end: b.end },
+    whole: { start: b.getStart(), end: b.end },
+    I: undefined,
+  };
+  const token = ledger.capture("app.ts", a, checker, false, [old, unrelated]);
+  assert.equal(token.retainedContexts?.length, 1);
+  const [retained] = token.retainedContexts ?? [];
+  assert.equal(token.text.slice(retained.raw.start, retained.raw.end), "[]");
+  assert.equal(token.text.slice(retained.I?.start, retained.I?.end), "number[]");
+  const inner = ts.getTokenAtPosition(file, raw).parent;
+  assert.ok(ts.isArrayLiteralExpression(inner));
+  assert.equal(
+    ledger.capture("app.ts", inner, checker, false, [old]).retainedContexts,
+    undefined,
+    "copying a subexpression does not invent ownership of its enclosing quote",
+  );
+});
+
+test("only a real native inline function argument can receive a caller callable witness", () => {
+  const text = prelude + "const fn=()=>{}; const obj={fn}; mark((()=>{})); mark(fn); mark(obj.fn);";
+  const ledger = new CaptureLedger();
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[name, text]]),
+    createPrograms: [
+      {
+        rootFiles: [name],
+        compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snapshot);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const file = requireSourceFile(program, name);
+  ledger.verify("app.ts", file, checker);
+  function argument(spelling: string) {
+    const n = ts.getTokenAtPosition(file, text.lastIndexOf(spelling)).parent;
+    assert.ok(ts.isCallExpression(n));
+    return n.arguments[0];
+  }
+  const recipe = { text: "()=>void", origin: { slot: 0, path: [] } };
+  const inline = { at: "app.ts:2:1", recipe };
+  const literal = ledger.capture("app.ts", argument("mark((()=>{}))"), checker, false, [], inline);
+  assert.deepEqual(literal.inlineCallable, inline);
+  assert.ok(Object.isFrozen(literal.inlineCallable));
+  assert.equal(literal.text, "(()=>{})");
+  for (const call of ["mark(fn)", "mark(obj.fn)"]) {
+    const arg = argument(call);
+    assert.throws(
+      () => ledger.capture("app.ts", arg, checker, false, [], inline),
+      /actual function literal/u,
+    );
+    assert.equal(ledger.capture("app.ts", arg, checker).inlineCallable, undefined);
+  }
+});

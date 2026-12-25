@@ -1,9 +1,16 @@
 /** A sibling of the actual configured authoring snapshot. Never return a
  * Snapshot, emitter, executable host or public source map from this scope. */
 import { isDeepStrictEqual } from "node:util";
-import type * as ts from "typescript/ast";
-import type { Checker, Diagnostic, Program, Project, Snapshot } from "typescript/sync";
-import { checkAnnotationScopes } from "./author-peer-scope.ts";
+import * as ts from "typescript/ast";
+import {
+  type Checker,
+  type Diagnostic,
+  flattenDiagnosticMessage,
+  type Program,
+  type Project,
+  type Snapshot,
+} from "typescript/sync";
+import { authorDirectiveOffsets, checkAnnotationScopes } from "./author-peer-scope.ts";
 import { insertionPlan, type PeerInsertion, sealAuthorPeer } from "./author-peer-transport.ts";
 import { ambientContributors } from "./configured-ambient-profile.ts";
 import { dependencies } from "./configured-condition-owner.ts";
@@ -49,7 +56,7 @@ function verifyGraph(
   canonical: ts.SourceFile,
   impl: ts.SourceFile,
   overlay: string,
-  plan: ReturnType<typeof insertionPlan>,
+  plan: Pick<ReturnType<typeof insertionPlan>, "text" | "move" | "mappings">,
 ) {
   same(peer.configFileName, base.configFileName, "selected config");
   same(peer.parsedCommandLine.options, base.parsedCommandLine.options, "compiler options");
@@ -75,7 +82,7 @@ function verifyGraph(
     const modified = f === canonical || f === impl;
     same(next.originalText, modified ? overlay : f.originalText, "original source revision");
     same(next.text, f === impl ? plan.text : f.text, "checked source projection");
-    if (modified) {
+    if (modified || f.spanMap || next.spanMap) {
       same(
         mapping(next),
         f === impl ? plan.mappings(mapping(f)) : mapping(f),
@@ -99,6 +106,46 @@ function diagnostics(p: Project) {
     ...p.program.getSemanticDiagnostics(),
   ];
 }
+/** Require one exact, reversible UTF-16 origin. Alias and overlapping
+ * mappings cannot authorize an edit or identify an authored diagnostic. */
+export function verbatimAuthorOffset(
+  impl: Pick<ts.SourceFile, "text" | "originalText" | "spanMap">,
+  pos: number,
+  from: "original" | "virtual",
+) {
+  const fromOriginal = from === "original";
+  const segments = impl.spanMap?.segments ?? [];
+  const matches = segments.filter((s) =>
+    fromOriginal
+      ? s.originalStart <= pos && pos < s.originalEnd
+      : s.virtualStart <= pos && pos < s.virtualEnd,
+  );
+  const [s] = matches;
+  if (
+    matches.length !== 1 ||
+    s.kind !== ts.SpanMapKind.Verbatim ||
+    s.virtualEnd - s.virtualStart !== s.originalEnd - s.originalStart
+  ) {
+    throw new Error("Missing or ambiguous verbatim author mapping");
+  }
+  const offset = pos - (fromOriginal ? s.originalStart : s.virtualStart);
+  const v = s.virtualStart + offset;
+  const o = s.originalStart + offset;
+  if (
+    impl.text[v] === undefined ||
+    impl.text[v] !== impl.originalText[o] ||
+    segments.some(
+      (other) =>
+        other !== s &&
+        (fromOriginal
+          ? other.virtualStart <= v && v < other.virtualEnd
+          : other.originalStart <= o && o < other.originalEnd),
+    )
+  ) {
+    throw new Error("Inexact or ambiguous verbatim author mapping");
+  }
+  return { v, o };
+}
 export function authorPeers(
   base: Project,
   key: Buffer | undefined,
@@ -106,11 +153,7 @@ export function authorPeers(
   select: (s: Snapshot) => Project,
 ) {
   let originalDiagnostics: readonly Diagnostic[] | undefined;
-  return function withAuthorPeer<T>(
-    impl: ts.SourceFile,
-    edits: readonly PeerInsertion[],
-    inspect: (p: NativeAuthorPeer) => T,
-  ): T {
+  function selected(impl: ts.SourceFile) {
     if (!key) {
       throw new Error("Author peers are not enabled in this native session");
     }
@@ -132,10 +175,18 @@ export function authorPeers(
     if (preexisting) {
       throw new Error(`The original author supplement has native diagnostic TS${preexisting.code}`);
     }
+    return { c, key, config: base.configFileName, local, originalDiagnostics };
+  }
+  function withAuthorPeer<T>(
+    impl: ts.SourceFile,
+    edits: readonly PeerInsertion[],
+    inspect: (p: NativeAuthorPeer) => T,
+  ): T {
+    const { c, key, config, local, originalDiagnostics } = selected(impl);
     const plan = insertionPlan(impl.text, edits);
     const overlay = sealAuthorPeer(
       key,
-      { config: base.configFileName, file: c.fileName, supplement: impl.fileName },
+      { config, file: c.fileName, supplement: impl.fileName },
       c.originalText,
       c.text,
       impl.text,
@@ -177,5 +228,53 @@ export function authorPeers(
       },
       diagnostics: () => checked,
     });
-  };
+  }
+
+  // No proof envelope or caller-provided replacement. Reproject the original
+  // through the ordinary native mapper and return only authored diagnostics.
+  function recoverAuthorDiagnostics(impl: ts.SourceFile) {
+    const { c, local, originalDiagnostics } = selected(impl);
+    const offsets = authorDirectiveOffsets(impl);
+    if (!offsets.length) {
+      return [];
+    }
+    const original = c.originalText.split("");
+    const cleaned = impl.text.split("");
+    for (const at of offsets) {
+      const { v, o } = verbatimAuthorOffset(impl, at, "virtual");
+      if (original[o] !== "@" || cleaned[v] !== "@") {
+        throw new Error("Inexact author directive origin");
+      }
+      original[o] = " ";
+      cleaned[v] = " ";
+    }
+    const overlay = original.join("");
+    using snapshot = revise(c.fileName, overlay);
+    const peer = select(snapshot);
+    verifyGraph(base, peer, c, impl, overlay, {
+      text: cleaned.join(""),
+      mappings: (m) => [...m],
+      move: (n) => n,
+    });
+    const now = diagnostics(peer);
+    same(
+      now.filter((d) => !local(d)),
+      originalDiagnostics.filter((d) => !local(d)),
+      "unrelated native diagnostics",
+    );
+    return now.filter(local).map((d) => {
+      // TS18074 denotes an unmapped virtual diagnostic even when its file
+      // name is canonical. It cannot be interpreted as an authored offset.
+      if (d.messageChain?.some((m) => m.code === 18074)) {
+        throw new Error("Unmapped author diagnostic");
+      }
+      const { o } = verbatimAuthorOffset(
+        impl,
+        d.pos,
+        d.fileName === c.fileName ? "original" : "virtual",
+      );
+      return { pos: o, code: d.code, message: flattenDiagnosticMessage(d, "\n") };
+    });
+  }
+  return { withAuthorPeer, recoverAuthorDiagnostics };
 }

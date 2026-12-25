@@ -34,7 +34,7 @@ function runHost(
     import * as ts from "typescript/ast";
     const [cfg,main,name,mutate]=process.argv.slice(1);
     try{
-      using session=openConfiguredProject(cfg,[]);
+      using session=openConfiguredProject(cfg,[],"author-peers");
       const {definitions}=discoverApplication(session);
       using registry=createConfiguredMacroRegistry(session,definitions);
       const stmt=session.base.program.getSourceFile(main).statements.find(ts.isImportDeclaration);

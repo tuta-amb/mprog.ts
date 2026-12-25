@@ -42,6 +42,7 @@
     "docs/design/native-project.md",
     "docs/design/native-author-peer.md",
     "docs/design/quality-gates.md",
+    "docs/design/quote-context.md",
     "docs/design/reflection.md",
     "docs/design/result-abi.md",
     "docs/design/spec-audit.md",

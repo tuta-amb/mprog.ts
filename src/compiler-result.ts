@@ -33,12 +33,40 @@ export function retainsCallableIdentity(
   return checkTypeBindings(checker, wanted, printed, site, true);
 }
 
+/** Only an actual, closed type-alias RHS whose native Type is the named
+ * anonymous record/callable/compound type may lose its root alias at quote construction. This is
+ * deliberately separate from the public result/splice identity rules. */
+export function retainsConstructionIdentity(
+  checker: Checker,
+  wanted: Type,
+  printed: Type,
+  site: ast.Node,
+  callableRoot = false,
+) {
+  const alias = wanted.getAliasSymbol();
+  const handle = alias?.declarations.length === 1 ? alias.declarations[0] : undefined;
+  const declaration = handle?.resolve();
+  const transparent = !!(
+    declaration &&
+    ast.isTypeAliasDeclaration(declaration) &&
+    !declaration.typeParameters?.length &&
+    (ast.isTypeLiteralNode(declaration.type) ||
+      ast.isFunctionTypeNode(declaration.type) ||
+      ast.isUnionTypeNode(declaration.type) ||
+      ast.isIntersectionTypeNode(declaration.type)) &&
+    checker.getTypeFromTypeNode(declaration.type).id === wanted.id &&
+    !printed.getAliasSymbol()
+  );
+  return checkTypeBindings(checker, wanted, printed, site, callableRoot, transparent);
+}
+
 function checkTypeBindings(
   checker: Checker,
   wanted: Type,
   printed: Type,
   site: ast.Node,
   callableRoot: boolean,
+  transparentRoot = false,
 ) {
   let remaining = 256;
   const binders = new Map<number, number>();
@@ -212,7 +240,7 @@ function checkTypeBindings(
     }
     const leftAlias = a.getAliasSymbol();
     const rightAlias = b.getAliasSymbol();
-    if (leftAlias || rightAlias) {
+    if ((leftAlias || rightAlias) && !(transparentRoot && a === wanted && b === printed)) {
       return (
         !!leftAlias &&
         leftAlias.id === rightAlias?.id &&
