@@ -18,6 +18,14 @@ import {
 import { insertionPlan } from "./author-peer-transport.ts";
 import type { CaptureOccurrence } from "./capture-types.ts";
 import {
+  type CapturedFormal,
+  capturedFormal,
+  concreteSignature,
+  directSelection,
+  discardedCall,
+  sameInputs,
+} from "./captured-callable.ts";
+import {
   type ConstructionRole,
   portableTypeRecipe,
   retainsConstructionIdentity,
@@ -46,6 +54,7 @@ export interface ContextRecipe {
   readonly locals?: readonly { start: number; end: number; owner: number }[];
 }
 export interface ContextObservation {
+  readonly formal?: CapturedFormal;
   readonly chunk: number;
   readonly offset: number;
   readonly kind: "call" | "new" | "parameter" | "receiver" | "owner";
@@ -968,6 +977,8 @@ export function authorQuoteContexts(
               kind,
               chunk: index,
               offset: authored.start - chunks[index].start,
+              formal:
+                kind === "call" ? capturedFormal(project, unit, actual.node, (n) => n) : undefined,
               declaration: actual.declaration,
               classConstruction: actual.classConstruction,
               classReceiver: actual.classReceiver,
@@ -1211,8 +1222,16 @@ export function authorQuoteContexts(
             move(o.position),
             o.meta.kind,
           );
+          const formal = o.meta.formal;
+          const rebound = formal && observed && capturedFormal(peer, unit, observed.node, move);
           if (
             !observed ||
+            (formal &&
+              (!rebound ||
+                formal.file !== rebound.file ||
+                formal.name !== rebound.name ||
+                formal.index !== rebound.index ||
+                formal.discarded !== rebound.discarded)) ||
             observed.declaration !== o.meta.declaration ||
             observed.selected !== o.meta.selected ||
             observed.classConstruction !== o.meta.classConstruction ||
@@ -1619,6 +1638,10 @@ export function verifyContextObservation(
   peers: readonly ast.TypeNode[],
   owners: ReadonlyMap<number, ast.Identifier> = new Map(),
   construction?: ast.TypeNode,
+  authority?: {
+    readonly retained: boolean;
+    verify(call: ast.CallExpression, formal: CapturedFormal, expected: Type): boolean;
+  },
 ): boolean {
   if (observation.residualProperty) {
     const node = contextObservationNode(source, offset, "receiver");
@@ -1650,11 +1673,50 @@ export function verifyContextObservation(
   ) {
     return false;
   }
-  return data.types.every((t, i) => {
+  const same = (t: Type, i: number) => {
     const expected = checker.getTypeFromTypeNode(peers[i]);
     // The actual function declaration can be a captured caller overload;
     // verify its native callable ABI including ordered generic binders.
     const role = observationRole(observation.kind, data, i, peers.length);
     return retainsConstructionIdentity(checker, t, expected, data.node, role);
-  });
+  };
+  const formal = observation.formal;
+  if (!formal || !ast.isCallExpression(data.node) || !authority) {
+    return data.types.every(same);
+  }
+  // Preserve every ordered argument and instantiated type argument. Only
+  // the final two observations (return, callee) admit the direct proof.
+  const last = peers.length - 1;
+  if (!data.types.slice(0, last - 1).every(same)) {
+    return false;
+  }
+  if (!authority.retained && same(data.types[last - 1], last - 1) && same(data.types[last], last)) {
+    return true;
+  }
+  const expected = checker.getTypeFromTypeNode(peers[last]);
+  const wanted = concreteSignature(checker, expected);
+  const selected = directSelection(checker, data.node);
+  if (
+    !wanted ||
+    !selected ||
+    !sameInputs(checker, selected, wanted, data.node) ||
+    !checker.isTypeAssignableTo(data.types[last], expected)
+  ) {
+    return false;
+  }
+  const result = checker.getReturnTypeOfSignature(wanted);
+  const actual = checker.getReturnTypeOfSignature(selected);
+  return (
+    retainsConstructionIdentity(
+      checker,
+      result,
+      checker.getTypeFromTypeNode(peers[last - 1]),
+      data.node,
+    ) &&
+    (checker.isTypeAssignableTo(actual, result) ||
+      (result.id === checker.getVoidType().id &&
+        formal.discarded &&
+        discardedCall(checker, data.node))) &&
+    authority.verify(data.node, formal, expected)
+  );
 }

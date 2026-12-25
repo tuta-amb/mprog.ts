@@ -188,6 +188,9 @@ test("one configured supplement certifies statement, instance, empty, lexical an
   const f = diskProject(t);
   const source = [
     'import {getTypeArg,type Quote} from "mprog.ts/meta";',
+    "export function discard(_n:Quote<number>,fn:Quote<()=>void>):Quote<void>{return quote{void (~{fn}())}}",
+    "export function run(fn:Quote<()=>void>):Quote<void>{return quote{~{fn}()}}",
+    "export function alias(fn:Quote<()=>void>):Quote<void>{const ref=fn;return quote{void ~{ref}()}}",
     "export function stmt():Quote<number>{return quote{(()=>{let n=0;~{quote{++n}};return n;})()}}",
     "export function make():Quote<object>{return quote{new (class{constructor(public left:number,private right:number){} read(){return this.left+this.right}})(20,22)}}",
     "export function empty():Quote<number[]>{const q=quote{[]};return quote{~{q}.map(x=>x)};}",
@@ -222,7 +225,7 @@ test("one configured supplement certifies statement, instance, empty, lexical an
     definitions,
   );
   registry.prepare(key);
-  assert.equal(rows.size, 7);
+  assert.equal(rows.size, 10);
   for (const row of rows.values()) {
     assert.equal(row.unavailable, undefined, row.at);
   }
@@ -231,6 +234,19 @@ test("one configured supplement certifies statement, instance, empty, lexical an
     assert.ok(row, prefix);
     return row;
   };
+  const formal = (prefix: string) => {
+    const call = at(prefix).observations.find((o) => o.kind === "call");
+    assert.ok(call);
+    return call.formal;
+  };
+  assert.deepEqual(formal("quote{void (~{fn}"), {
+    file: key,
+    name: "discard",
+    index: 1,
+    discarded: true,
+  });
+  assert.deepEqual(formal("quote{~{fn}"), { file: key, name: "run", index: 0, discarded: false });
+  assert.equal(formal("quote{void ~{ref}"), undefined);
   assert.equal(at("quote{++n}").contextTarget, "statement");
   assert.equal(at("quote{new").rootOnly, "instance");
   assert.equal(at("quote{[]}").I?.text, "never[]");

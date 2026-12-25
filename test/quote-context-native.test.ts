@@ -678,3 +678,25 @@ test("root and scalar peers print private reflected literal unions at the authen
     assert.deepEqual(value.I.bindings, []);
   }
 });
+
+test("only a direct syntax parameter of the owning builder identifies a captured callable", () => {
+  const [owned, helper, overloaded] = witness(
+    "export function apply(fn:Quote<(x:number)=>number>):Quote<number>{return quote{~{fn}(42)}}" +
+      "function internal(fn:Quote<(x:number)=>number>):Quote<number>{return quote{~{fn}(42)}}" +
+      "export function overload(fn:Quote<{():number;(x:number):number}>):Quote<number>{return quote{~{fn}(42)}}",
+  );
+  const formal = (row: typeof owned) => {
+    assert.equal(row.unavailable, undefined);
+    const call = row.observations.find((o) => o.kind === "call");
+    assert.ok(call);
+    return call.formal;
+  };
+  assert.deepEqual(formal(owned), {
+    file: "ops.tmacro",
+    name: "apply",
+    index: 0,
+    discarded: false,
+  });
+  assert.equal(formal(helper), undefined);
+  assert.equal(formal(overloaded), undefined);
+});
