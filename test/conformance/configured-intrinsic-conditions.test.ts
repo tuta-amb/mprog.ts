@@ -196,6 +196,19 @@ function globalFacade(t: TestContext) {
   );
   return { f, marks, build, output };
 }
+test("a matching quoted global supplier keeps its native literal without evaluating the helper at build time", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch} from "facade";export function choose():Quote<13>{return quote{branch()};}',
+  );
+  ok(f.native("--noEmit"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  assert.equal(marks(), "plain ");
+});
+
 test("only the selected public declaration pays for a changed global type supplier", (t) => {
   const { f, marks, build, output } = globalFacade(t);
   const use = (name: string) =>
