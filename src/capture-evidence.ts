@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import {
   type Checker,
   type Symbol as NativeSymbol,
+  type Signature,
   SymbolFlags,
   type Type,
   TypeFormatFlags,
@@ -13,7 +14,25 @@ import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
 type Anchor = (declaration: ts.Node) => Atom;
 type Slot = readonly [kind: "alias argument slot" | "target argument slot", index: string];
-type Facts = { label: string; atoms: Atom[] };
+export type CaptureFacts = { label: string; atoms: Atom[]; unavailable?: true };
+
+export class UnprovedCaptureType extends Error {}
+
+/** A missing native observation may be held or discarded, never certified
+ * by observing the same failure again. Preserve unrelated compiler errors. */
+function latentFacts(label: string, observe: () => Atom[] | undefined): CaptureFacts {
+  try {
+    const atoms = observe();
+    if (atoms) {
+      return { label, atoms };
+    }
+  } catch (error) {
+    if (!(error instanceof UnprovedCaptureType)) {
+      throw error;
+    }
+  }
+  return { label, atoms: [], unavailable: true };
+}
 
 function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   if (!symbol) {
@@ -28,7 +47,7 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   return declarations.flatMap((handle) => {
     const declaration = handle.resolve();
     if (!declaration) {
-      throw new Error(
+      throw new UnprovedCaptureType(
         "Could not resolve a captured declaration in the current TypeScript snapshot",
       );
     }
@@ -121,7 +140,7 @@ function constructorEquation(
 function unprovedCycle(d: ts.TypeAliasDeclaration): never {
   const sf = d.getSourceFile();
   const at = sf.getLineAndCharacterOfPosition(d.name.getStart());
-  throw new Error(
+  throw new UnprovedCaptureType(
     `${sf.fileName}:${at.line + 1}:${at.character + 1}: Cannot certify the recursively expanding native type '${d.name.text}' within its observation bound.`,
   );
 }
@@ -235,6 +254,24 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
   return visit(type);
 }
 
+/** Same native return and inferred predicate facts for declarations and for
+ * a function literal that travels as part of a larger syntax capture. */
+export function signatureResultFacts(
+  signature: Signature,
+  checker: Checker,
+  anchor: Anchor,
+): Atom[] {
+  const predicate = checker.getTypePredicateOfSignature(signature);
+  const atoms = typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor);
+  if (predicate) {
+    atoms.push("predicate", String(predicate.kind), String(predicate.parameterIndex));
+    if (predicate.type) {
+      atoms.push(...typeFacts(predicate.type, checker, anchor));
+    }
+  }
+  return atoms;
+}
+
 function isLiteralName(n: ts.Identifier) {
   const p = n.parent;
   return (
@@ -265,6 +302,20 @@ function suspensionOwner(n: ts.Node) {
   }
 }
 
+/** A returned object-literal method can be contextually typed just like a
+ * function-valued property. Class members and explicitly annotated returns
+ * do not earn a new observation or a direct expression boundary. */
+export function capturedReturnSite(
+  n: ts.Node,
+): n is ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration {
+  return (
+    (ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n) ||
+      (ts.isMethodDeclaration(n) && ts.isObjectLiteralExpression(n.parent))) &&
+    !n.type
+  );
+}
+
 /** Compute the same observation in both revisions. There is no reliance on
  * native symbol/type IDs remaining stable between checker lifetimes. */
 export function inspectCapture(
@@ -272,12 +323,12 @@ export function inspectCapture(
   checker: Checker,
   anchor: Anchor,
   typeQuery = false,
-): Facts | undefined {
-  const owner = (node: ts.Node | undefined): Facts => ({
+): CaptureFacts | undefined {
+  const owner = (node: ts.Node | undefined): CaptureFacts => ({
     label: `owner of '${n.getText()}'`,
     atoms: [node ? anchor(node) : "module:" + n.getSourceFile().fileName],
   });
-  const valueReceiver = (): Facts => {
+  const valueReceiver = (): CaptureFacts => {
     const frame = receiverOwner(n);
     const identity = owner(frame);
     // A function expression may acquire a different contextual this type
@@ -304,6 +355,19 @@ export function inspectCapture(
   // Native array and tuple syntax has an implicit declaration owner even
   // though there is no authored identifier to capture. Preserve that owner
   // across private peer snapshots as well as actual copied type syntax.
+  if (!typeQuery && ts.isArrayLiteralExpression(n)) {
+    const type = checker.getTypeAtLocation(n);
+    // An unbounded array cannot acquire a fixed tuple shape simply because
+    // its bytes moved. This is one-way: already-fixed tuples may widen, and
+    // legal covariance does not require the element types to be identical.
+    if (!checker.isArrayType(type) || checker.isTupleType(type)) {
+      return;
+    }
+    return latentFacts("unbounded array literal's native owner or shape", () => {
+      const owner = type.isTypeReference() ? type.getTarget().getSymbol() : undefined;
+      return owner?.declarations.length ? symbolFacts(owner, anchor) : undefined;
+    });
+  }
   if (ts.isArrayTypeNode(n) || ts.isTupleTypeNode(n)) {
     const type = checker.getTypeFromTypeNode(n);
     if (type.isTypeReference()) {
@@ -358,6 +422,19 @@ export function inspectCapture(
       return owner(receiverOwner(n));
     }
     return { label: `binding '${n.text}'`, atoms: symbolFacts(symbol, anchor) };
+  }
+  // Finding the same function declaration is insufficient: an unannotated
+  // return (including a predicate) may have gained a different contextual type.
+  // An explicitly typed return already has ordinary source binding evidence.
+  if (!typeQuery && capturedReturnSite(n)) {
+    return latentFacts("nested function's inferred return or narrowing", () => {
+      const signature = checker.getSignatureFromDeclaration(n);
+      return signature.declaration?.resolve() === n &&
+        !checker.isUnknownSignature(signature) &&
+        !checker.getReturnTypeOfSignature(signature).isErrorType()
+        ? signatureResultFacts(signature, checker, anchor)
+        : undefined;
+    });
   }
   if (
     ts.isParameterDeclaration(n) &&

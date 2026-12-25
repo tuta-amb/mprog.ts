@@ -88,3 +88,11 @@ test("an authored empty statement still ends a native directive prologue", async
     42,
   );
 });
+
+test("an expression in a nested statement quote uses its immediate native statement context", async () => {
+  assert.equal(
+    await result(`
+    return quote { (() => { let n = 0; ~{quote statements { ~{quote { ++n }}; }}; return n; })() };`),
+    1,
+  );
+});

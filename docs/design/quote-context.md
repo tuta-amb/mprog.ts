@@ -280,6 +280,21 @@ receiver and evaluation order remain unchanged. Verify stock native
 reachable and unreachable branch controls, wrong original argument ordinal,
 changed callable types and actual runtime effects.
 
+A function literal inside a larger captured expression is not itself a direct
+argument and does not receive an erased wrapper. Preserve its own native
+inferred return and type predicate by its original source range, just as for
+its contextual parameters and selected overloads. When the surrounding
+conditional, comma expression or invocation moves, recheck those observations
+at each surviving insertion. A shorthand method in an object literal can receive the same native contextual return as an arrow-valued property and receives the same observation, never an expression wrapper. A matching runtime value is not evidence for a changed native signature; discarded syntax still imposes no surviving proof.
+
+An ordinary captured array literal can also receive tuple context after a
+move. If its original native type was an unbounded Array, require the actual
+literal at insertion to retain its native Array declaration owner; a tuple
+does not satisfy that shape obligation. This is not element-type identity:
+`(1|2)[]` may widen to `number[]`, and already fixed tuples may widen to
+arrays. Other native assignment, binding and selected-overload checks remain.
+
+
 ## Direct captured callable return covariance
 
 For an ordinary captured callable, exact native callee preservation remains
