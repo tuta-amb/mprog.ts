@@ -21,7 +21,10 @@ test("only the genuine checked inline argument can supply a caller callable witn
     run(named);
     run(()=>xs.push(4));
     let actual!:()=>void;
-    let wrong!:()=>number;`;
+    let wrong!:()=>number;
+    declare function refusesCallback(x:string):void;
+    // @ts-expect-error The checker can recover a signature even for an invalid argument.
+    refusesCallback(()=>1);`;
   using api = new API();
   const open = (content: string) =>
     api.createSnapshot({
@@ -131,4 +134,17 @@ test("only the genuine checked inline argument can supply a caller callable witn
   assert.ok(returning);
   assert.equal(returning.id, checker.getTypeAtLocation(calls[4].arguments[0]).id);
   assert.notEqual(returning.id, checker.getContextualType(calls[4].arguments[0])?.id);
+  const invalid = source.statements.at(-1);
+  assert.ok(
+    invalid && ast.isExpressionStatement(invalid) && ast.isCallExpression(invalid.expression),
+  );
+  assert.ok(
+    inlineCallableType(checker, invalid.expression, 0),
+    "the syntax remains a real literal",
+  );
+  assert.equal(
+    captureInlineType(invalid.expression, 0, wrong.getText(), open, anchor, ledger, firstProject),
+    undefined,
+    "an erroneous original application may not mint a native receipt",
+  );
 });

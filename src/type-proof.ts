@@ -1,5 +1,5 @@
 import * as ast from "typescript/ast";
-import type { Checker, Snapshot, Type } from "typescript/sync";
+import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import type { CapturedExpression } from "./capture-types.ts";
 import { sameInferredEmptyReturn, unwrap } from "./captured-callable.ts";
@@ -225,9 +225,14 @@ export function captureInlineType(
     select,
     (checker, original, candidate, bind) => {
       const actual = inlineCallableType(checker, original, index);
+      const signature = checker.getResolvedSignature(original);
       const rebound = checker.getTypeFromTypeNode(candidate);
       if (
         !actual ||
+        actual.isErrorType() ||
+        !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
+        checker.isUnknownSignature(signature) ||
+        !checker.isTypeAssignableTo(actual, checker.getParameterType(signature, index)) ||
         rebound.isErrorType() ||
         !(
           retainsTypeIdentity(checker, actual, rebound, original) ||
