@@ -3,9 +3,12 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import * as ast from "typescript/ast";
 import { API, ModuleKind, ModuleResolutionKind } from "typescript/sync";
+import { CaptureLedger } from "../src/capture.ts";
 import { firstProject, requireSourceFile } from "../src/native-project.ts";
 import { createProjectFileSystem } from "../src/project-filesystem.ts";
-import { inlineCallableType, verifyTypeOccurrences } from "../src/type-proof.ts";
+import { captureInlineType, inlineCallableType, verifyTypeOccurrences } from "../src/type-proof.ts";
+
+import type { TypeOrigin } from "../src/type-recipe.ts";
 
 test("only the genuine checked inline argument can supply a caller callable witness", () => {
   const path = resolve(".inline-capture-fixture.ts");
@@ -20,21 +23,25 @@ test("only the genuine checked inline argument can supply a caller callable witn
     let actual!:()=>void;
     let wrong!:()=>number;`;
   using api = new API();
-  using snapshot = api.createSnapshot({
-    createPrograms: [
-      {
-        rootFiles: [path],
-        compilerOptions: {
-          strict: true,
-          target: ast.ScriptTarget.ES2022,
-          module: ModuleKind.ESNext,
-          moduleResolution: ModuleResolutionKind.Bundler,
-          types: [],
+  const open = (content: string) =>
+    api.createSnapshot({
+      createPrograms: [
+        {
+          rootFiles: [path],
+          compilerOptions: {
+            strict: true,
+            target: ast.ScriptTarget.ES2022,
+            module: ModuleKind.ESNext,
+            moduleResolution: ModuleResolutionKind.Bundler,
+            types: [],
+          },
         },
-      },
-    ],
-    fileSystem: createProjectFileSystem([[path, text]]),
-  });
+      ],
+      fileSystem: createProjectFileSystem([[path, content]]),
+    });
+  using snapshot = open(text);
+  const ledger = new CaptureLedger();
+  const anchor = (n: ast.Node, pos = n.getStart()) => `${n.getSourceFile().fileName}:${pos}`;
   const { program, checker } = firstProject(snapshot);
   assert.deepEqual(program.getSemanticDiagnostics(), []);
   const source = requireSourceFile(program, path);
@@ -60,36 +67,68 @@ test("only the genuine checked inline argument can supply a caller callable witn
   assert.ok(actual && wrong);
   for (const call of calls.slice(0, 3)) {
     assert.ok(inlineCallableType(checker, call, 0));
-    const check = (node: ast.TypeNode, index: number) =>
+    const recipe = captureInlineType(call, 0, actual.getText(), open, anchor, ledger, firstProject);
+    assert.ok(recipe && "argument" in recipe.origin);
+    const check = (
+      node: ast.TypeNode,
+      origin: TypeOrigin,
+      authority = ledger,
+      originalPresent = true,
+    ) =>
       verifyTypeOccurrences(
         checker,
         source,
-        { start: call.getStart(), end: call.end },
+        originalPresent ? { start: call.getStart(), end: call.end } : undefined,
         [
           {
             start: node.getStart(),
             end: node.end,
             at: "inline witness",
-            origin: { argument: index },
+            origin,
             authored: false,
           },
         ],
         () => "original caller",
-        (declaration, position = declaration.getStart()) =>
-          `${declaration.getSourceFile().fileName}:${position}`,
+        anchor,
+        authority,
       );
-    assert.doesNotThrow(() => check(actual, 0));
-    assert.throws(() => check(wrong, 0), /cannot reify/u);
-    assert.throws(() => check(actual, 1), /cannot reify/u);
+    assert.doesNotThrow(() => check(actual, recipe.origin));
+    assert.doesNotThrow(() => check(actual, recipe.origin, ledger, false));
+    assert.equal(
+      captureInlineType(call, 0, wrong.getText(), open, anchor, ledger, firstProject),
+      undefined,
+    );
+    // An apparently equivalent checker over different bytes is not the peer
+    // which witnessed this exact capture. Keep its mutations outside the
+    // call and candidate ranges so offsets alone could otherwise pass.
+    assert.equal(
+      captureInlineType(
+        call,
+        0,
+        actual.getText(),
+        (content) => open(content.replace("run(named);", "run(named) ")),
+        anchor,
+        ledger,
+        firstProject,
+      ),
+      undefined,
+    );
+    assert.equal(
+      captureInlineType(call, 1, actual.getText(), open, anchor, ledger, firstProject),
+      undefined,
+    );
+    assert.throws(() => check(wrong, recipe.origin), /cannot reify/u);
+    assert.throws(() => check(actual, { argument: 1 }), /cannot reify/u);
+    assert.throws(() => check(actual, { ...recipe.origin }), /cannot reify/u);
+    assert.throws(() => check(actual, recipe.origin, new CaptureLedger()), /cannot reify/u);
   }
   assert.equal(
     inlineCallableType(checker, calls[3], 0),
     undefined,
     "named syntax is not an inline callable",
   );
-  assert.equal(
-    inlineCallableType(checker, calls[4], 0),
-    undefined,
-    "actual return must equal native contextual/formal return",
-  );
+  const returning = inlineCallableType(checker, calls[4], 0);
+  assert.ok(returning);
+  assert.equal(returning.id, checker.getTypeAtLocation(calls[4].arguments[0]).id);
+  assert.notEqual(returning.id, checker.getContextualType(calls[4].arguments[0])?.id);
 });

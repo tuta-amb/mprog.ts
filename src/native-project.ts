@@ -1,4 +1,6 @@
-import type { Program, Snapshot } from "typescript/sync";
+import type { Program, Project, Snapshot } from "typescript/sync";
+
+export type ProjectSelector = (snapshot: Snapshot) => Project;
 
 /** Our virtual snapshots request one project. Fail at its boundary if the native
  * host does not return it, instead of dereferencing an absent program later. */

@@ -266,3 +266,87 @@ test("genuine inline caller callable witnesses attach to each exact captured val
   assert.equal(bare.text, "(obj.method)");
   rt.close();
 });
+
+test("context type holes borrow the actual tokens once, keeping ordinal, order and frame lifetime", () => {
+  const parent = createRuntime();
+  const child = createRuntime();
+  const reads: string[] = [];
+  const order: string[] = [];
+  const token = (name: string) =>
+    child.type(name, {
+      syntax: "same display",
+      name: "same display",
+      reify() {
+        reads.push(name);
+        return recipe(name);
+      },
+    });
+  const a = token("number");
+  const b = token("string");
+  const original = child.quote(
+    "expr",
+    ["[", " as ", ",0 as ", "]"],
+    [
+      () => {
+        order.push("value");
+        return 0;
+      },
+      () => {
+        order.push("first");
+        return a;
+      },
+      () => {
+        order.push("second");
+        return b;
+      },
+    ],
+    ["expr", "type", "type"],
+    { context: { at: "holes", slots: [], typeSlots: [1, 2], observations: [] } },
+  );
+  assert.deepEqual(order, ["value", "first", "second"]);
+  const promoted = parent.promote(original);
+  child.close();
+  assert.deepEqual(reads, [], "construction and promotion must not demand reification");
+  assert.throws(() => parent.renderAnnotated(original), /expired/u);
+  const both = parent.quote("expr", ["[", ",", "]"], [() => promoted, () => promoted]);
+  const rendered = parent.renderAnnotated(both);
+  assert.deepEqual(
+    reads,
+    ["number", "string"],
+    "one read per live token, including inline splices",
+  );
+  const slots = [
+    [1, "number"],
+    [2, "string"],
+  ];
+  assert.deepEqual(
+    rendered.contexts?.map((c) => c.slots.map((s) => [s.name, s.recipe.text])),
+    [slots, slots],
+  );
+  assert.deepEqual(order, ["value", "first", "second"], "duplicating syntax cannot replay thunks");
+  parent.close();
+  assert.throws(() => parent.renderAnnotated(both), /expired/u);
+});
+
+test("invalid contextual type-hole claims are rejected before unrelated thunk effects", () => {
+  const runtime = createRuntime();
+  const first = () => {
+    throw new Error("unrelated thunk ran");
+  };
+  for (const typeSlots of [[0], [1, 1], [2], [-1], [1.5]]) {
+    assert.throws(
+      () =>
+        runtime.quote("expr", ["", "", ""], [first, () => "not a token"], ["expr", "type"], {
+          context: { at: "invalid", slots: [], typeSlots, observations: [] },
+        }),
+      /construction-context type hole/u,
+    );
+  }
+  assert.throws(
+    () =>
+      runtime.quote("expr", ["", ""], [() => ({ syntax: "number" })], ["type"], {
+        context: { at: "forged", slots: [], typeSlots: [0], observations: [] },
+      }),
+    /reflected type token/u,
+  );
+});

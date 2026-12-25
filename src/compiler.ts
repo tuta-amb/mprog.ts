@@ -63,7 +63,12 @@ import { isEditorCompanion } from "./mapper-stage.ts";
 import { firstProject, requireSourceFile } from "./native-project.ts";
 import { createProjectFileSystem } from "./project-filesystem.ts";
 import { needsStatementSeparator } from "./statement-list.ts";
-import { inlineCallableType, nativeOutputKeys, verifyTypeOccurrences } from "./type-proof.ts";
+import {
+  captureInlineType,
+  inlineCallableType,
+  nativeOutputKeys,
+  verifyTypeOccurrences,
+} from "./type-proof.ts";
 import type { TypeOccurrence } from "./type-recipe.ts";
 
 export type * from "./compiler-types.ts";
@@ -554,6 +559,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
           return `${p.file}:${p.line}:${p.column}`;
         },
         anchor,
+        ledger,
       );
       typeBatch = undefined;
     }
@@ -858,14 +864,19 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             if (!node || !portableTypeRecipe(node)) {
               return;
             }
-            const origin = ledger.origin(capturedFile, arg.getStart());
-            return {
-              at: `${origin.file}:${origin.line}:${origin.column}`,
-              recipe: {
-                text: api.printer.printNode(node).trim(),
-                origin: { argument: index },
-              },
-            };
+            const recipe = captureInlineType(
+              original,
+              index,
+              api.printer.printNode(node).trim(),
+              (text) => checkedOverlay(new Map([[original.getSourceFile().fileName, text]])),
+              anchor,
+              ledger,
+              firstProject,
+            );
+            if (recipe) {
+              const origin = ledger.origin(capturedFile, arg.getStart());
+              return { at: `${origin.file}:${origin.line}:${origin.column}`, recipe };
+            }
           },
         );
         call = ready.call;
@@ -1040,6 +1051,17 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             original,
             ledger,
             returnedOperand,
+            invocation: {
+              module: imp.module,
+              name: imp.name,
+              file: sourceFile,
+              start,
+              occurrences: rendering.occurrences.map((o) => ({
+                ...o,
+                start: o.start + base,
+                end: o.end + base,
+              })),
+            },
             anchor: trialAnchor,
           });
           const retained =

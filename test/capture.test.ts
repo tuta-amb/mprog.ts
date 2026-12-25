@@ -414,3 +414,38 @@ test("only a real native inline function argument can receive a caller callable 
     assert.equal(ledger.capture("app.ts", arg, checker).inlineCallable, undefined);
   }
 });
+
+test("original capture authority distinguishes identical bytes, forged tokens and later copies", () => {
+  const text = prelude + "const fn=()=>42; mark(fn); mark(fn);";
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[name, text]]),
+    createPrograms: [
+      {
+        rootFiles: [name],
+        compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snapshot);
+  const file = requireSourceFile(program, name);
+  const ledger = new CaptureLedger();
+  ledger.verify("app.ts", file, checker);
+  const offset = text.lastIndexOf("fn");
+  const token = ledger.capture("app.ts", ts.getTokenAtPosition(file, offset), checker);
+  const matches = (at: number, capture = token) =>
+    ledger.matchesOriginal(capture, "app.ts", at, at + 2);
+  assert.ok(matches(offset));
+  assert.equal(matches(offset, { ...token }), false);
+  assert.equal(matches(text.indexOf("mark(fn)") + 5), false);
+  ledger.apply("app.ts", [
+    {
+      start: offset,
+      end: offset + 2,
+      text: "fn",
+      occurrences: [{ start: 0, end: 2, capture: token }],
+    },
+  ]);
+  assert.equal(ledger.origin("app.ts", offset).offset, offset);
+  assert.equal(matches(offset), false);
+});

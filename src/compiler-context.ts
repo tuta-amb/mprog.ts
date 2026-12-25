@@ -2,9 +2,21 @@
  * printed type alone certifies a quote's construction. Bind peers without
  * changing the real operand's contextual position. */
 import * as ast from "typescript/ast";
-import { type Diagnostic, formatDiagnostics, type Program, type Snapshot } from "typescript/sync";
+import {
+  type Diagnostic,
+  formatDiagnostics,
+  type Program,
+  type Snapshot,
+  type Type,
+} from "typescript/sync";
 import type { CaptureEdit, CaptureLedger } from "./capture.ts";
-import { offsetRetainedContext, type RetainedQuoteContext } from "./capture-types.ts";
+import {
+  type CapturedExpression,
+  type CaptureOccurrence,
+  offsetRetainedContext,
+  type RetainedQuoteContext,
+} from "./capture-types.ts";
+import { type CapturedFormal, concreteSignature, unwrap } from "./captured-callable.ts";
 import { callAt, unsuppressedText } from "./compiler-proof.ts";
 import { retainsCallableIdentity, retainsTypeIdentity } from "./compiler-result.ts";
 import type { ContextBoundary, ContextTypeRange } from "./context-render.ts";
@@ -15,6 +27,7 @@ import {
   contextOwnerAt,
   contextPeerInsertion,
   nativeIdentifierNames,
+  nativeRootClass,
   renderContextRecipe,
   verifyContextBindings,
   verifyContextObservation,
@@ -27,6 +40,13 @@ interface Range {
   readonly end: number;
 }
 interface Origin {
+  readonly invocation?: {
+    readonly module: string;
+    readonly name: string;
+    readonly file: string;
+    readonly start: number;
+    readonly occurrences: readonly CaptureOccurrence[];
+  };
   readonly original?: Range;
   readonly anchor: DeclarationAnchor;
   readonly ledger: CaptureLedger;
@@ -106,14 +126,6 @@ function expressionAt(source: ast.SourceFile, range: Range): ast.Expression | un
       return node;
     }
   }
-}
-
-function unwrap(expression: ast.Expression): ast.Expression {
-  let node = expression;
-  while (ast.isParenthesizedExpression(node)) {
-    node = node.expression;
-  }
-  return node;
 }
 
 /** Driver-owned direct-never erasure may remove transparent grouping/trivia
@@ -211,16 +223,26 @@ export function verifyQuoteContexts(
     }
     const raw = expressionAt(source, context.raw);
     if (meta.rootOnly) {
-      const cls = raw && unwrap(raw);
+      const operand = raw && unwrap(raw);
       const returned = origin.returnedOperand && unwrap(origin.returnedOperand);
       if (
-        !cls ||
-        !ast.isClassExpression(cls) ||
+        !operand ||
         context.mode !== "bare" ||
         !meta.C ||
-        (origin.original && (!returned || returned !== cls))
+        (origin.original && returned !== operand)
       ) {
         failed(context, "an unnameable native class must be the original returned quote");
+      }
+      if (
+        meta.rootOnly === "instance" &&
+        !context.observed.some(
+          ({ observation, offset }) =>
+            observation.kind === "new" &&
+            observation.classConstruction &&
+            offset === operand.getStart(),
+        )
+      ) {
+        failed(context, "missing the direct native constructor selection");
       }
     }
     const at = raw && contextPeerInsertion(raw);
@@ -325,6 +347,101 @@ export function verifyQuoteContexts(
     }
     return origin.anchor(node, original);
   };
+  /** Only the initial checked invocation can authorize a different return.
+   * A retained occurrence carries the original declaration and result facts
+   * through every subsequent edit, independently of its new macro parent. */
+  function authorize(
+    call: ast.CallExpression,
+    formal: CapturedFormal,
+    expected: Type,
+    receipts: Map<string, CapturedExpression>,
+    id: string,
+  ): boolean {
+    const receipt = receipts.get(id);
+    const invocation = origin.invocation;
+    const original = origin.original && callAt(file, moved(origin.original));
+    const arg = original?.arguments[formal.index];
+    const signature = original && checker.getResolvedSignature(original);
+    const callee = checker.getTypeAtLocation(call.expression);
+    // Only traverse grouping and the driver's own inline A boundary.
+    // A receiver, detached member or fabricated wrapper has no right
+    // to use a different callable's checked signature.
+    const target = unwrap(call.expression);
+    const value = ast.isAsExpression(target) ? unwrap(target.expression) : target;
+    if (ast.isAsExpression(target) && ast.isIdentifier(value)) {
+      return false;
+    }
+    if (
+      !ast.isIdentifier(value) &&
+      !ast.isArrowFunction(value) &&
+      !ast.isFunctionExpression(value)
+    ) {
+      return false;
+    }
+    const rawType = checker.getTypeAtLocation(value);
+    if (
+      !concreteSignature(checker, rawType) ||
+      !retainsCallableIdentity(checker, rawType, callee, call)
+    ) {
+      return false;
+    }
+    if (receipt) {
+      return (
+        !origin.original &&
+        origin.ledger.verifyPeer(
+          { start: value.getStart(), end: value.end, capture: receipt },
+          file,
+          checker,
+          inverseAnchor,
+        )
+      );
+    }
+    if (
+      !invocation ||
+      !original ||
+      !origin.original ||
+      !arg ||
+      !signature ||
+      checker.isUnknownSignature(signature) ||
+      formal.file !== invocation.module ||
+      formal.name !== invocation.name
+    ) {
+      return false;
+    }
+    const originalType = checker.getTypeAtLocation(arg);
+    const parameter = checker.getParameterType(signature, formal.index);
+    if (
+      !concreteSignature(checker, originalType) ||
+      !concreteSignature(checker, parameter) ||
+      !checker.isTypeAssignableTo(originalType, parameter) ||
+      !retainsCallableIdentity(checker, parameter, expected, original) ||
+      !retainsCallableIdentity(checker, originalType, rawType, original)
+    ) {
+      return false;
+    }
+    const start = invocation.start + arg.getStart() - original.getStart();
+    const end = start + arg.end - arg.getStart();
+    const actual = invocation.occurrences.find((o) => {
+      const range = moved(o);
+      const expr =
+        range.start <= value.getStart() && range.end >= value.end && expressionAt(file, range);
+      return expr && unwrap(expr) === value;
+    });
+    if (
+      !actual ||
+      (ast.isAsExpression(target) && !actual.capture.inlineCallable) ||
+      !origin.ledger.matchesOriginal(actual.capture, invocation.file, start, end)
+    ) {
+      return false;
+    }
+    const capture = origin.ledger.capturePeer(value, checker, inverseAnchor, true);
+    if (!capture) {
+      return false;
+    }
+    receipts.set(id, capture);
+    return true;
+  }
+
   const verified: CheckedContext[] = [];
   for (const peer of peers) {
     const { boundary } = peer;
@@ -375,21 +492,27 @@ export function verifyQuoteContexts(
           failed(boundary, "a captured caller type changed its native declaration bindings");
         }
       }
-      if (origin.original && recipe.types.length) {
-        const uses: TypeOccurrence[] = recipe.types.map((use) => offsetRange(use, start));
+      // An inline caller can outlive the application which captured it.
+      // Authenticate its original type receipt even when this is now a
+      // retained quote; replay's arguments are not a witness for capture.
+      const uses: TypeOccurrence[] = recipe.types
+        .filter((use) => origin.original || "argument" in use.origin)
+        .map((use) => offsetRange(use, start));
+      if (uses.length) {
         verifyTypeOccurrences(
           checker,
           file,
-          moved(origin.original),
+          origin.original && moved(origin.original),
           uses,
           () => boundary.meta.at,
           inverseAnchor,
+          origin.ledger,
         );
       }
       // Native printer-produced slot spellings also need a durable native
       // binding receipt. Later revisions no longer retain the original call.
       for (const [i, use] of recipe.types.entries()) {
-        if (!("slot" in use.origin || "argument" in use.origin) || use.authored) {
+        if (!("slot" in use.origin) || use.authored) {
           continue;
         }
         const range = offsetRange(use, start);
@@ -474,11 +597,10 @@ export function verifyQuoteContexts(
       // The author's native class has an unnameable I. It is never made
       // available to enclosing quote syntax. Only the actual public boundary
       // may consume it, with the genuine C and P proved equal in this checker.
-      const cls = unwrap(raw);
       if (
         !C ||
         !boundary.meta.rootOnly ||
-        !ast.isClassExpression(cls) ||
+        nativeRootClass(checker, raw, actual) !== boundary.meta.rootOnly ||
         actual.isErrorType() ||
         !checker.isTypeAssignableTo(actual, checker.getTypeFromTypeNode(C))
       ) {
@@ -529,6 +651,7 @@ export function verifyQuoteContexts(
     }
     for (const [i, observation] of boundary.observed.entries()) {
       const types = peer.observations[i].map(bind);
+      const id = `callee:${observation.observation.chunk}:${observation.observation.offset}`;
       if (
         !verifyContextObservation(
           checker,
@@ -539,6 +662,10 @@ export function verifyQuoteContexts(
           types,
           owners,
           boundary.C && typeAt(file, moved(boundary.C)),
+          {
+            retained: receipts.has(id),
+            verify: (call, formal, expected) => authorize(call, formal, expected, receipts, id),
+          },
         )
       ) {
         failed(boundary, `native ${observation.observation.kind} observation changed`);

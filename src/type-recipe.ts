@@ -18,7 +18,8 @@ export type DeclarationAnchor = (declaration: ast.Node, position?: number) => st
 export type TypeOrigin =
   | { readonly slot: number; readonly path: readonly (string | number | NamedStep)[] }
   // A proven inline caller function is a separate source of native evidence.
-  // It always denotes this argument of the unchanged original macro call.
+  // Its ordinal belongs to the original capture, not to a later invocation
+  // which returns the saved syntax. Only a genuine receipt can attest it.
   | { readonly argument: number }
   | { readonly scalar: string };
 export interface TypeRecipe {

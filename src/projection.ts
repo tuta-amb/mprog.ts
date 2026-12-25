@@ -38,6 +38,9 @@ interface HoverAlias {
 export interface Projection {
   /** Exact native placeholder for each original splice, not its relocated operand. */
   holeSites: ReadonlyMap<number, number>;
+  /** Generated name offsets of the separate value witness and native type
+   * alias for each authored reflected type hole. Both are proof-only. */
+  typeHoles: ReadonlyMap<number, { witness: number; alias: number }>;
   /** Exact private helper call start for each authored quote. */
   quoteSites: ReadonlyMap<number, number>;
   text: string;
@@ -98,6 +101,8 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   const { roots, quotes, diagnostics, names } = readMacro(source);
   const relocated: Projection["relocated"] = [];
   const holeSites = new Map<number, number>();
+  const typeWitnesses = new Map<number, number>();
+  const typeHoles = new Map<number, { witness: number; alias: number }>();
   const quoteSites = new Map<number, number>();
   const p = helperPrefix(source, names);
   const spans: VerbatimSpan[] = [];
@@ -178,7 +183,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
     if (h.category === "type" || name !== undefined) {
       holeSites.set(h.start, text.length);
       relocated.push({ sourceStart: h.bodyStart, sourceEnd: h.bodyEnd, generatedUse: text.length });
-      text += `${name ?? `${p}type<typeof ${p}t${h.start}>`} `;
+      text += `${name ?? `${p}hole${h.start}<typeof ${p}t${h.start}>`} `;
       return;
     }
     if (h.groupCall) {
@@ -213,7 +218,13 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
     if (witnesses.length) {
       text += `${p}scope(()=>{`;
       for (const h of witnesses) {
-        text += h.category === "type" ? `const ${p}t${h.start}=(` : `${p}id((`;
+        if (h.category === "type") {
+          text += "const ";
+          typeWitnesses.set(h.start, text.length);
+          text += `${p}t${h.start}=(`;
+        } else {
+          text += `${p}id((`;
+        }
         contents(h, stage);
         text += h.category === "type" ? "\n);" : "\n));";
       }
@@ -230,6 +241,14 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
   body(0, source.length, roots, 0);
   const implementationEnd = text.length;
   text += declarations(p);
+  // A native printer can replace "typeof witness" with its carrier Type<T>.
+  // An individual alias still identifies which authored hole supplied it,
+  // even when several different tokens share that same static T.
+  for (const [start, witness] of typeWitnesses) {
+    text += "type ";
+    typeHoles.set(start, { witness, alias: text.length });
+    text += `${p}hole${start}<R extends ${p}meta.Type<unknown>>=${p}type<R>;\n`;
+  }
   return {
     text,
     implementationEnd,
@@ -239,6 +258,7 @@ export function projectMacro(source: string, callees: readonly CheckedCallee[] =
     diagnostics,
     relocated,
     holeSites,
+    typeHoles,
     quoteSites,
   };
 }
