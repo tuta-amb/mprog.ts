@@ -10,10 +10,11 @@ import {
   StreamMessageReader,
   StreamMessageWriter,
 } from "vscode-jsonrpc/node.js";
+import { mapperKey, privateTransform } from "./author-peer-transport.ts";
 import { MacroContractError, makeShim } from "./compiler-shim.ts";
 import { originalRange, projectMacro } from "./projection.ts";
 
-type SourceSegment = [
+export type SourceSegment = [
   virtualStart: number,
   virtualLength: number,
   sourceStart: number,
@@ -32,7 +33,7 @@ interface MapperDiagnostic {
   length: number;
   code: number;
 }
-interface Transform extends VirtualFile {
+export interface Transform extends VirtualFile {
   supplemental?: VirtualFile[];
   diagnostics?: MapperDiagnostic[];
 }
@@ -178,7 +179,8 @@ export function serveMapper(): void {
     new StreamMessageReader(process.stdin),
     new StreamMessageWriter(process.stdout),
   );
-  const projects = new Set<string>();
+  const key = mapperKey();
+  const projects = new Map<string, string>();
   server.onRequest("initialize", (params: { positionEncodings: string[] }) => {
     if (!params.positionEncodings.includes("utf-16")) {
       throw new ResponseError(ErrorCodes.InvalidParams, "mprog requires UTF-16 source positions");
@@ -187,8 +189,12 @@ export function serveMapper(): void {
   });
   server.onRequest(
     "openProject",
-    (params: { projectHandle: string; options?: Record<string, unknown> }) => {
-      projects.add(params.projectHandle);
+    (params: {
+      projectHandle: string;
+      configFileName: string;
+      options?: Record<string, unknown>;
+    }) => {
+      projects.set(params.projectHandle, params.configFileName);
       return {
         optionDiagnostics: Object.keys(params.options ?? {}).map((key) => ({
           path: [key],
@@ -198,12 +204,16 @@ export function serveMapper(): void {
       };
     },
   );
-  server.onRequest("transform", (params: { projectHandle: string; content: string }) => {
-    if (!projects.has(params.projectHandle)) {
-      throw new ResponseError(ErrorCodes.InvalidParams, "Project not open");
-    }
-    return transformMacro(params.content);
-  });
+  server.onRequest(
+    "transform",
+    (params: { projectHandle: string; fileName: string; content: string }) => {
+      const config = projects.get(params.projectHandle);
+      if (config === undefined) {
+        throw new ResponseError(ErrorCodes.InvalidParams, "Project not open");
+      }
+      return privateTransform(key, config, params.fileName, params.content, transformMacro);
+    },
+  );
   server.onRequest("closeProject", (params: { projectHandle: string }) => {
     projects.delete(params.projectHandle);
     return null;

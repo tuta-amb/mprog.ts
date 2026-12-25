@@ -92,3 +92,5 @@ Release evidence must name the tested config profile and actual hosted OS result
 - The native macro-only fixture had zero diagnostics and only two mapper-owned declaration artifacts. An invalid macro definition still reported TS2322. Replacing its roots with an empty list manufactured TS18002; a genuinely invalid original empty config also reported TS18002.
 - A transitive build helper changed the native overload selected by `[1].slice(0)`: its literal-returning global augmentation in the authoring project, the standard array overload after the cut. With the exported binding annotated `unknown`, both projects still passed and emitted identical public declarations. An explicit application root or import retained the augmented overload.
 - Switching from `dist1` to `dist2`, or to `noEmit` without `outDir`, made a broad include discover yesterday's declaration and private ambient type. Masking the prior generation matched the physical clean tree's TS2304 while preserving an unrelated declaration in another `dist1` directory.
+
+Private lexical type witnesses use [configured authoring peers](./native-author-peer.md).

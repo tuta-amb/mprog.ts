@@ -9,3 +9,8 @@ name = "typescript"
 file-types = ["ts", "mts", "cts", "tmacro"]
 auto-format = false
 language-servers = ["mprog-typescript"]
+
+# JSX application callers use the same native server and keep Helix's TSX grammar.
+[[language]]
+name = "tsx"
+language-servers = ["mprog-typescript"]

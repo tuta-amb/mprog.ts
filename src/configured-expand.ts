@@ -24,7 +24,7 @@ export async function evaluateConfigured(
   job: Job,
   reportPhase: (site: BuildSite | null) => Promise<void>,
 ) {
-  using session = openConfiguredProject(job.config, job.removedPaths);
+  using session = openConfiguredProject(job.config, job.removedPaths, "author-peers");
   const { revision, graph } = checkedWorkerGraph(session, job.expectedRevision);
   if (graph.conditional.length) {
     if (

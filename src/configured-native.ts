@@ -10,6 +10,8 @@ import {
   type Snapshot,
   sortAndDeduplicateDiagnostics,
 } from "typescript/sync";
+import { launchNative, peerKey } from "./author-peer-transport.ts";
+import { authorPeers } from "./configured-author-peer.ts";
 import { nativeConditionOwners } from "./configured-condition-owner.ts";
 import { requireSourceFile } from "./native-project.ts";
 import { projectInputMask } from "./project-input-mask.ts";
@@ -135,10 +137,17 @@ export function resolveMacroImport(p: Project, stmt: ts.ImportDeclaration) {
 /** Private session for a single lexical configured project. Each revision is a sibling
  * of the same masked authoring snapshot. No generated helper paths, synthetic compiler
  * options, directory crawling or inferred project selection enter proof overlays. */
-export function openConfiguredProject(config: string, removedPaths: readonly string[]) {
+export function openConfiguredProject(
+  config: string,
+  removedPaths: readonly string[],
+  role?: "author-peers",
+) {
   using lifetime = new DisposableStack();
   const mask = projectInputMask(removedPaths);
-  const api = lifetime.use(new API({ runExternalCode: true, fs: mask.fs }));
+  const key = role === "author-peers" ? peerKey() : undefined;
+  const api = lifetime.use(
+    launchNative(key, () => new API({ runExternalCode: true, fs: mask.fs })),
+  );
   const preliminary = api.parseConfigFile(config);
   const snapshot = lifetime.use(
     api.createSnapshot({
@@ -254,6 +263,7 @@ export function openConfiguredProject(config: string, removedPaths: readonly str
     config,
     base,
     ordinaryRoots,
+    withAuthorPeer: authorPeers(base, key, (file, text) => open([[file, text]]), select),
     verifyImportProfile,
     open,
     select,

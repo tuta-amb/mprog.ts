@@ -1,8 +1,9 @@
 # Helix
 
-Open a `.tmacro` as TypeScript. Helix uses its bundled TypeScript grammar and the
-project's **TypeScript 7.1.2 language server** for both the macro definition and
-its `.ts` caller. There is no Helix plugin or second language server to install.
+Open a `.tmacro` as TypeScript. Helix uses its bundled TypeScript and TSX grammars
+and the project's **TypeScript 7.1.2 language server** for the macro definition
+and its `.ts` or `.tsx` caller. There is no Helix plugin or second language
+server to install.
 
 ## Try the validator
 
@@ -11,7 +12,7 @@ its `.ts` caller. There is no Helix plugin or second language server to install.
    loads the compiled mapper from `../..`, which must be inside the workspace.
 2. Review [languages.toml](languages.toml). **Only for a workspace and dependencies
    you trust**, copy it to `.helix/languages.toml` under that root (create the
-   directory if needed). If you already have that file, merge the two tables;
+   directory if needed). If you already have that file, merge these tables;
    keep your extra file types and any complementary servers. Don't run two
    TypeScript servers for the same files. Don't put this preset in your global
    Helix configuration: `runExternalCode = true` lets TypeScript execute the
@@ -28,9 +29,9 @@ its `.ts` caller. There is no Helix plugin or second language server to install.
    mode after `target.fi`, and press `Ctrl-x` for completion. Select `fields` with
    `Tab`, then press `Enter`. No build or macro evaluation is required after an edit.
 
-`hx --health typescript` should list `mprog-typescript` resolving to `node`, plus
-working TypeScript parser and highlight queries. That's not proof of a running
-mapper: use `gd` above to check it end to end. If it fails, run
+`hx --health typescript` and `hx --health tsx` should list `mprog-typescript`
+resolving to `node`, plus their working Tree-sitter parser and highlight
+queries. That's not proof of a running mapper: use `gd` above to check it end to end. If it fails, run
 `node node_modules/typescript/bin/tsc --version` from the root (expect `7.1.2`)
 and inspect `:log-open` in Helix.
 
@@ -76,7 +77,7 @@ ES module project, set `"type": "module"` in `package.json` and use:
 {
   "compilerOptions": { "strict": true, "target": "es2023", "module": "nodenext", "noEmit": true },
   "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }],
-  "include": ["**/*.ts", "**/*.tmacro"]
+  "include": ["**/*.ts", "**/*.tsx", "**/*.tmacro"]
 }
 ```
 
@@ -84,9 +85,13 @@ In an existing project, keep your compatible module settings and other include
 globs; add `contentMappers` at the **top level** of `tsconfig.json`.
 
 The preset extends the existing `typescript` language, preserving its `.ts`,
-`.mts` and `.cts` file types, Tree-sitter queries and TypeScript language ID. It
-starts `node` directly in the project root; no shell, downloads via `npx` or global
-`tsc` needed. See [Helix's language configuration](https://docs.helix-editor.com/languages.html)
+`.mts` and `.cts` file types, Tree-sitter queries and TypeScript language ID.
+It also routes Helix's existing `tsx` language to that same server, preserving
+the TSX grammar, JSX language ID and ordinary TSX formatting settings. Keep your
+project's native JSX compiler option and include `.tsx` files if you use them;
+JSX is supported in application callers, not inside `.tmacro` definitions.
+It starts `node` directly in the project root; no shell, downloads via `npx`
+or global `tsc` needed. See [Helix's language configuration](https://docs.helix-editor.com/languages.html)
 for the workspace settings.
 
 To run the real-terminal regression from a **source checkout** on Linux, put

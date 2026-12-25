@@ -63,12 +63,12 @@ class Terminal:
                     with suppress(json.JSONDecodeError):  # skip a partially written log line
                         yield json.loads(line[line.index(" {") + 1 :])
 
-    def opened(self, uri):
+    def opened(self, uri, language="typescript"):
         def is_document(message):
             if message.get("method") != "textDocument/didOpen":
                 return False
             doc = message["params"]["textDocument"]
-            return doc["languageId"] == "typescript" and doc["uri"].endswith(uri)
+            return doc["languageId"] == language and doc["uri"].endswith(uri)
 
         self.wait(lambda: any(map(is_document, self.messages())), f"Helix to open {uri}")
 
@@ -86,17 +86,20 @@ class Terminal:
 
 
 @contextmanager
-def run_helix(hx, root, env, log):
+def run_helix(
+    hx, root, env, log, caller="main.ts", language="typescript",
+    column=CALL.index("read") + 1,
+):
     pid, fd = pty.fork()
     if not pid:
         os.chdir(root)
-        file = f"examples/validator/main.ts:2:{CALL.index('read') + 1}"
+        file = f"examples/validator/{caller}:2:{column}"
         os.execve(hx, [hx, "-v", "--log", str(log), file], env)
     termios.tcsetwinsize(fd, (36, 120))
     session = Terminal(fd, log)
     reaped = False
     try:
-        session.opened("/main.ts")
+        session.opened(f"/{caller}", language)
         yield session
         session.send(b":quit-all!\r")
 
@@ -203,6 +206,82 @@ def exercise(base, hx):
         good = check_saved()
         assert good.returncode == 0, good.stdout + good.stderr
     assert not (example / "macro-ran").exists(), "editing/checking evaluated a macro dependency"
+    exercise_tsx(base, hx, root, example, env, check_saved)
+
+
+def exercise_tsx(base, hx, root, example, env, check_saved):
+    # A TSX caller keeps its own JSX language ID, grammar and compiler mode,
+    # but sends requests to the exact same native content-mapper server.
+    health = subprocess.check_output(
+        [hx, "--health", "tsx"], cwd=root, env=env, text=True, timeout=15
+    )
+    health = re.sub(r"\x1b\[[\d;]*m", "", health)
+    for feature in ("mprog-typescript:", "Tree-sitter parser: ✓", "Highlight queries: ✓"):
+        assert feature in health, health
+    assert "typescript-language-server:" not in health, health
+
+    macro = example / "view.tmacro"
+    macro.write_text(
+        'import type { Quote } from "mprog.ts/meta";\n'
+        'import "./probe.mjs";\n'
+        'export function readView(): Quote<{name: string}> {\n'
+        '  return quote { ({name: "Ada"}) };\n'
+        '}\n'
+    )
+    call = "export const view = <div>{readView().na}</div>;"
+    source = (
+        'import { readView } from "./view.tmacro" with {type:"macro"};\n'
+        f"{call}\n"
+        "declare global { namespace JSX { interface IntrinsicElements { div: {children?: unknown} } } }\n"
+    )
+    caller = example / "view.tsx"
+    caller.write_text(source)
+    config = example / "tsconfig.json"
+    options = json.loads(config.read_text())
+    options["compilerOptions"]["jsx"] = "preserve"
+    options["include"].append("view.tsx")
+    config.write_text(json.dumps(options))
+    bad = check_saved()
+    assert bad.returncode and "TS2339" in bad.stdout and "view.tsx" in bad.stdout, bad
+
+    marker = root / "dist/mapper-ran"
+    marker.unlink()
+    with run_helix(
+        hx, root, env, base / "tsx-completion.log", caller="view.tsx",
+        language="typescriptreact", column=call.index("readView") + 1,
+    ) as ui:
+        ui.send(b"/readView\\(\\)\\.na\ra\x18")
+        ui.response(
+            "textDocument/completion",
+            lambda r: any(i["label"] == "name" for i in r["items"]),
+        )
+        assert marker.exists(), "TSX completion didn't use the real mapper"
+        ui.send(b"\t\r")
+        ui.wait(lambda: any(m.get("method") == "textDocument/didChange" for m in ui.messages()),
+                "the accepted TSX edit")
+        ui.screen.clear()
+        ui.send(b"\x1b")
+        ui.wait(lambda: b"NOR" in ui.screen, "TSX normal mode")
+        ui.send(b":write\r")
+
+        def saved_completion():
+            try:
+                return caller.read_text() == source.replace("readView().na", "readView().name")
+            except FileNotFoundError:
+                return False
+
+        ui.wait(saved_completion, "the TypeScript completion to modify only the JSX expression")
+        good = check_saved()
+        assert good.returncode == 0, good.stdout + good.stderr
+    marker.unlink()
+    with run_helix(
+        hx, root, env, base / "tsx-navigation.log", caller="view.tsx",
+        language="typescriptreact", column=call.index("readView") + 1,
+    ) as ui:
+        ui.send(b"gd")
+        ui.opened("/view.tmacro")
+        assert marker.exists(), "TSX navigation didn't use the real mapper"
+    assert not (example / "macro-ran").exists(), "editing TSX evaluated a macro dependency"
 
 
 if __name__ == "__main__":
@@ -211,4 +290,4 @@ if __name__ == "__main__":
         sys.exit("Install released Helix with its runtime, then put hx on PATH.")
     with tempfile.TemporaryDirectory(prefix="mprog Helix ") as directory:
         exercise(Path(directory), binary)
-    print("Helix: workspace opt-in, original-source navigation, completion and saved-file check OK")
+    print("Helix: workspace opt-in, original-source TS/TSX navigation, completion and saved-file checks OK")

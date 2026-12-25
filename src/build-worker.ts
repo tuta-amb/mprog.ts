@@ -443,7 +443,8 @@ async function execute(message: unknown) {
       // nearer excluding config can lead to an inferred project even when a
       // distant explicit project includes the file; don't guess a parent.
       const { API } = await import("typescript/sync");
-      using api = new API({ runExternalCode: true });
+      const { launchNative } = await import("./author-peer-transport.ts");
+      using api = launchNative(undefined, () => new API({ runExternalCode: true }));
       using snapshot = api.createSnapshot({ openFiles: [entry], ensurePrograms: true });
       const selected = snapshot.getDefaultProjectForFile(entry);
       if (!selected?.configFileName || !selected.program.getSourceFile(entry)) {
