@@ -301,6 +301,26 @@ export function inspectCapture(
     identity.atoms.push(...typeFacts(type, checker, anchor));
     return identity;
   };
+  // Native array and tuple syntax has an implicit declaration owner even
+  // though there is no authored identifier to capture. Preserve that owner
+  // across private peer snapshots as well as actual copied type syntax.
+  if (ts.isArrayTypeNode(n) || ts.isTupleTypeNode(n)) {
+    const type = checker.getTypeFromTypeNode(n);
+    if (type.isTypeReference()) {
+      const symbol = type.getTarget().getSymbol();
+      const atoms = symbol
+        ? symbolFacts(symbol, anchor)
+        : checker.getPropertiesOfType(type).flatMap((member) => symbolFacts(member, anchor));
+      return { label: "implicit native array/tuple owner", atoms };
+    }
+    return { label: "implicit native array/tuple owner", atoms: ["unresolved"] };
+  }
+  if (ts.isImportTypeNode(n)) {
+    return {
+      label: "native import type",
+      atoms: typeFacts(checker.getTypeFromTypeNode(n), checker, anchor),
+    };
+  }
   if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
     return valueReceiver();
   }
