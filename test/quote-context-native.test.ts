@@ -657,3 +657,27 @@ test("selected TypeScript callable recipes bind equal carrier types to their own
   }).values();
   assert.ok(damaged.unavailable);
 });
+
+test("root and scalar peers print private reflected literal unions at the authentic lexical site", () => {
+  const source = `${meta}import {getTypeArg} from "mprog.ts/meta";
+    type Kind = "wrong local owner";
+    export function read<T>():Quote<string> {
+      return quote{~{getTypeArg<T>().fields.find(f=>f.name==="x")?.kind ?? "missing"}};
+    }`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  assert.deepEqual(host.program.getSemanticDiagnostics(), []);
+  const data = new Map<number, import("../src/quote-context.ts").QuoteContext>();
+  const [root] = authorQuoteContexts(host, host.root, data).values();
+  assert.equal(root.unavailable, undefined);
+  const [operand] = data.values();
+  assert.equal(operand.unavailable, undefined);
+  assert.equal(root.C?.text, "string");
+  for (const value of [root, operand]) {
+    assert.ok(value.I);
+    assert.match(value.I.text, /"missing"/u);
+    assert.match(value.I.text, /"intersection"/u);
+    assert.match(value.I.text, /"unknown"/u);
+    assert.doesNotMatch(value.I.text, /Kind|wrong local owner/u);
+    assert.deepEqual(value.I.bindings, []);
+  }
+});
