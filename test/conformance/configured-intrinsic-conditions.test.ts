@@ -84,8 +84,12 @@ test("a private typeof witness for a quoted imported field requires the actual n
   // Even on the mismatched route, a dropped quote must not leave a query or
   // an otherwise-unused import. Executing the published application is inert.
   f.write(
+    "src/drop.tmacro",
+    'import type {Quote} from "mprog.ts/meta";export function drop(_v:Quote<unknown>):Quote<number>{return quote{0};}',
+  );
+  f.write(
     "src/make.tmacro",
-    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";export function choose():Quote<number>{void quote{({read:pick})};return quote{0};}',
+    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";import {drop} from "./drop.tmacro" with {type:"macro"};export function choose():Quote<number>{void quote{({read:pick})};const r=quote{({read:pick})};return quote{drop(~{r})};}',
   );
   ok(build());
   assert.doesNotMatch(readFileSync(f.path("out/app.mjs"), "utf8"), /edition|\$mprog\$runtime/u);

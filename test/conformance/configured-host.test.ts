@@ -347,6 +347,35 @@ test("configured transport preserves shorthand key and defers unsupported namesp
   );
 });
 
+test("a named import in a __proto__ shorthand remains an own data field in the published application", (t) => {
+  const f = diskProject(t);
+  f.write("src/helper.ts", "export function pick(n:number){return n+1}");
+  f.write(
+    "src/record.tmacro",
+    `${meta}import {pick as __proto__} from "./helper.js";export function record():Quote<object>{return quote{({__proto__})}}`,
+  );
+  f.write(
+    "src/main.mts",
+    `import {record} from "./record.tmacro" ${marked};export const value=record();`,
+  );
+  f.write("tsconfig.json", config(["src/main.mts"]));
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  const uri = JSON.stringify(pathToFileURL(f.path("out/main.mjs")).href);
+  assert.equal(
+    ok(
+      f.node(
+        "--input-type=module",
+        "-e",
+        `import {value} from ${uri};
+      const key=Object.getOwnPropertyDescriptor(value,"__proto__");
+      console.log([key?.value(41),key?.enumerable,Object.getPrototypeOf(value)===Object.prototype].join(":"));`,
+      ),
+    ).trim(),
+    "42:true:true",
+  );
+});
+
 test("configured demanding a build loader blocker rejects the entire actual dependency closure before initialization", (t) => {
   const f = diskProject(t);
   const flag = "mprogConfiguredReadyBeforeBlocker";
