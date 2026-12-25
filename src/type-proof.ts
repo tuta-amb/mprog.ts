@@ -2,6 +2,7 @@ import * as ast from "typescript/ast";
 import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import type { CapturedExpression } from "./capture-types.ts";
+import { concreteSignature, sameInputs } from "./captured-callable.ts";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject, type ProjectSelector } from "./native-project.ts";
@@ -32,7 +33,8 @@ function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNod
   }
 }
 /** The authored callback's genuine native contextual and actual callable
- * must agree with the resolved syntax-formal parameter. Only inline function
+ * are checked against the resolved formal. Retain the caller's own return
+ * even when TS accepts it under a void context. Only inline function
  * literals qualify; moving a property reference can change its receiver even
  * when the callable's type is unchanged. */
 export function inlineCallableType(
@@ -61,10 +63,17 @@ export function inlineCallableType(
   if (
     !contextual ||
     !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
-    !retainsTypeIdentity(checker, actual, contextual, call) ||
-    !retainsTypeIdentity(checker, actual, formal, call)
+    !retainsTypeIdentity(checker, contextual, formal, call) ||
+    !checker.isTypeAssignableTo(actual, formal)
   ) {
     return;
+  }
+  if (!retainsTypeIdentity(checker, actual, formal, call)) {
+    const source = concreteSignature(checker, actual);
+    const target = concreteSignature(checker, formal);
+    if (!source || !target || !sameInputs(checker, source, target, call)) {
+      return;
+    }
   }
   return actual;
 }
