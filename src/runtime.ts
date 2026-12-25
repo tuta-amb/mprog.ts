@@ -692,7 +692,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
       raw = "";
       if ("capture" in p || "type" in p) {
         reserveText("type" in p ? recipe(p).text : p.capture.text);
-        if ("capture" in p && p.capture.inlineCallable) {
+        if ("capture" in p && p.capture.inlineCallable?.recipe) {
           reserveText(p.capture.inlineCallable.recipe.text);
         }
       } else if ("bind" in p && p.bind.fixedKey) {
@@ -782,6 +782,11 @@ export function createRuntime(options: RuntimeOptions = {}) {
           ),
         );
         if (inline) {
+          if (!inline.recipe) {
+            throw new Error(
+              `${inline.at}: Cannot certify the original inline callable's native type here`,
+            );
+          }
           const slot = "$inline";
           contexts.push({
             start,

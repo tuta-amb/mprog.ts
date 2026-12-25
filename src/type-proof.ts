@@ -2,7 +2,7 @@ import * as ast from "typescript/ast";
 import { type Checker, SignatureKind, type Snapshot, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
 import type { CapturedExpression } from "./capture-types.ts";
-import { concreteSignature, sameInputs } from "./captured-callable.ts";
+import { sameInferredEmptyReturn, unwrap } from "./captured-callable.ts";
 import { callAt } from "./compiler-proof.ts";
 import { retainsTypeIdentity } from "./compiler-result.ts";
 import { firstProject, type ProjectSelector } from "./native-project.ts";
@@ -32,50 +32,19 @@ function typeAt(source: ast.SourceFile, start: number, end: number): ast.TypeNod
     n = n.parent;
   }
 }
-/** The authored callback's genuine native contextual and actual callable
- * are checked against the resolved formal. Retain the caller's own return
- * even when TS accepts it under a void context. Only inline function
- * literals qualify; moving a property reference can change its receiver even
- * when the callable's type is unchanged. */
+/** A direct function literal carries its own native type obligation, even
+ * under an unknown, any, generic, or non-identical callable formal. This
+ * only identifies the argument; it never authorizes changes to a call. */
 export function inlineCallableType(
   checker: Checker,
   call: ast.CallExpression,
   index: number,
 ): Type | undefined {
   const arg = call.arguments[index];
-  if (!arg) {
-    return;
-  }
-  let expression = arg;
-  while (ast.isParenthesizedExpression(expression)) {
-    expression = expression.expression;
-  }
-  if (!ast.isArrowFunction(expression) && !ast.isFunctionExpression(expression)) {
-    return;
-  }
-  const signature = checker.getResolvedSignature(call);
-  if (checker.isUnknownSignature(signature)) {
-    return;
-  }
-  const actual = checker.getTypeAtLocation(arg);
-  const contextual = checker.getContextualType(arg) ?? checker.getContextualType(expression);
-  const formal = checker.getParameterType(signature, index);
-  if (
-    !contextual ||
-    !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
-    !retainsTypeIdentity(checker, contextual, formal, call) ||
-    !checker.isTypeAssignableTo(actual, formal)
-  ) {
-    return;
-  }
-  if (!retainsTypeIdentity(checker, actual, formal, call)) {
-    const source = concreteSignature(checker, actual);
-    const target = concreteSignature(checker, formal);
-    if (!source || !target || !sameInputs(checker, source, target, call)) {
-      return;
-    }
-  }
-  return actual;
+  const expression = arg && unwrap(arg);
+  return expression && (ast.isArrowFunction(expression) || ast.isFunctionExpression(expression))
+    ? checker.getTypeAtLocation(arg)
+    : undefined;
 }
 
 function authentic(
@@ -251,11 +220,19 @@ export function captureInlineType(
     select,
     (checker, original, candidate, bind) => {
       const actual = inlineCallableType(checker, original, index);
+      const signature = checker.getResolvedSignature(original);
       const rebound = checker.getTypeFromTypeNode(candidate);
       if (
         !actual ||
+        actual.isErrorType() ||
+        !checker.getSignaturesOfType(actual, SignatureKind.Call).length ||
+        checker.isUnknownSignature(signature) ||
+        !checker.isTypeAssignableTo(actual, checker.getParameterType(signature, index)) ||
         rebound.isErrorType() ||
-        !retainsTypeIdentity(checker, actual, rebound, original)
+        !(
+          retainsTypeIdentity(checker, actual, rebound, original) ||
+          sameInferredEmptyReturn(checker, actual, rebound, original)
+        )
       ) {
         return;
       }

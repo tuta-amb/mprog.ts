@@ -14,9 +14,9 @@ export function opaque(fn:Quote<()=>unknown>):Quote<unknown>{return fn;}`;
 const header = 'import {truthful,narrow,drop,opaque} from "./ops.tmacro" with {type:"macro"};';
 const dormant = "export const discarded=drop(()=>new(class{private n=1})());";
 test("a captured inferred empty array is not an empty tuple in either configured publication mode; dormant unnameable syntax remains unforced", (t) => {
-  const f = diskProject(t);
-  f.write("src/ops.tmacro", ops);
   for (const emitDeclarationOnly of [false, true]) {
+    const f = diskProject(t);
+    f.write("src/ops.tmacro", ops);
     const outDir = emitDeclarationOnly ? "types" : "application";
     f.write("tsconfig.json", config(["src/main.mts"], { outDir, emitDeclarationOnly }));
     f.write("src/main.mts", header + dormant + "export const result=truthful(()=>[])();");
@@ -99,5 +99,35 @@ test("a captured inferred empty array is not an empty tuple in either configured
     ok(f.native("--noEmit"));
     rejected(f.mprog("build", "-p", f.cfg), /inline callable|caller.*callable/u);
     assert.deepEqual([tree(f.path(outDir)), tree(f.path(".mprog"))], before);
+  }
+});
+
+const formals = ["unknown", "any", "()=>unknown[]", "()=>number[]", "()=>void", "()=>never[]", "T"];
+
+test("an erased, generic, or callable formal cannot retarget a captured inline return", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.mts"]));
+  const meta = 'import type {Quote} from "mprog.ts/meta";';
+  const names = formals.map((_, i) => `narrow${i}`);
+  f.write(
+    "src/ops.tmacro",
+    meta +
+      formals
+        .map(
+          (formal, i) =>
+            `export function ${names[i]}${formal === "T" ? "<T>" : ""}(fn:Quote<${formal}>):Quote<()=>[]>{return fn as unknown as Quote<()=>[]>;}`,
+        )
+        .join("\n"),
+  );
+  for (const name of names) {
+    f.write(
+      "src/main.mts",
+      `import {${name}} from "./ops.tmacro" with {type:"macro"}; export const result=${name}(()=>[])();`,
+    );
+    ok(f.native("--noEmit"));
+    rejected(
+      f.mprog("build", "-p", f.cfg),
+      /not assignable|native construction context|inline callable/u,
+    );
   }
 });

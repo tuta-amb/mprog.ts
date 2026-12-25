@@ -985,25 +985,28 @@ export async function compileProject(
           liveContexts.get(capturedFile),
           (original, index) => {
             const actual = inlineCallableType(checker, original, index);
-            const arg = original.arguments[index];
-            const node =
-              actual && checker.typeToTypeNode(actual, arg, NodeBuilderFlags.NoTruncation);
-            if (!node || !portableTypeRecipe(node)) {
+            if (!actual) {
               return;
             }
-            const recipe = captureInlineType(
-              original,
-              index,
-              api.printer.printNode(node).trim(),
-              (text) => checkedOverlay(new Map([[abs(capturedFile), text]])),
-              anchor,
-              ledger,
-              select,
-            );
-            if (recipe) {
-              const origin = ledger.origin(capturedFile, arg.getStart());
-              return { at: `${origin.file}:${origin.line}:${origin.column}`, recipe };
-            }
+            const arg = original.arguments[index];
+            const origin = ledger.origin(capturedFile, arg.getStart());
+            const at = `${origin.file}:${origin.line}:${origin.column}`;
+            const node =
+              !actual.isErrorType() &&
+              checker.typeToTypeNode(actual, arg, NodeBuilderFlags.NoTruncation);
+            const recipe =
+              node && portableTypeRecipe(node)
+                ? captureInlineType(
+                    original,
+                    index,
+                    api.printer.printNode(node).trim(),
+                    (text) => checkedOverlay(new Map([[abs(capturedFile), text]])),
+                    anchor,
+                    ledger,
+                    select,
+                  )
+                : undefined;
+            return { at, recipe };
           },
         );
         call = ready.call;
