@@ -333,9 +333,9 @@ function primitivePropertyFacts(
       literal.kind === ts.SyntaxKind.FalseKeyword ||
       literal.kind === ts.SyntaxKind.NullKeyword ||
       (ts.isPrefixUnaryExpression(literal) &&
-        (literal.operator === ts.SyntaxKind.PlusToken ||
-          literal.operator === ts.SyntaxKind.MinusToken) &&
-        ts.isNumericLiteral(literal.operand))
+        ((literal.operator === ts.SyntaxKind.PlusToken && ts.isNumericLiteral(literal.operand)) ||
+          (literal.operator === ts.SyntaxKind.MinusToken &&
+            (ts.isNumericLiteral(literal.operand) || ts.isBigIntLiteral(literal.operand)))))
     )
   ) {
     return;

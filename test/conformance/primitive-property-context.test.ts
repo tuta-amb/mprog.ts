@@ -8,6 +8,7 @@ for (const [label, original, result, initializer] of [
   ["string", "string", '"one"', '"one"'],
   ["parenthesized negative", "number", "-1", "(-1)"],
   ["bigint", "bigint", "1n", "1n"],
+  ["negative bigint", "bigint", "-1n", "-1n"],
 ]) {
   test(`a captured ${label} property cannot silently narrow its original native type`, (t) => {
     const app = buildFixture(t, {
@@ -118,4 +119,16 @@ test("an already literal Boolean contextual argument may remain true or widen", 
   const built = app.build();
   assert.equal(built.status, 0, built.stderr);
   assert.equal(app.app().stdout.trim(), "true true");
+});
+
+test("a genuine negative bigint literal property may widen to intrinsic bigint", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": `${meta}
+      export function widen(v:Quote<{xs:-1n}>):Quote<{xs:bigint}>{return v}`,
+    "main.ts":
+      'import {widen} from "./ops.tmacro" with {type:"macro"};console.log(widen({xs:-1n}).xs);',
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "-1n");
 });
