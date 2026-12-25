@@ -60,6 +60,31 @@ test("native parameter properties keep their external keys and constructor-local
   assert.deepEqual(generated, native);
 });
 
+test("an implements clause keeps the generated class's native default constructor", (t) => {
+  const app = buildFixture(t, {
+    "main.ts": `${imported} console.log(Reflect.get(make(),"n"));`,
+    "m.tmacro": `${meta} export function make():Quote<object>{
+      return quote{new (class implements Readonly<{n:number}>{private brand=0;n=42})()};
+    }`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  const ran = app.app();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), "42");
+
+  // Inheriting an actual constructor is not the same certificate: do not
+  // claim an unnameable instance using another class's selected declaration.
+  const inherited = buildFixture(t, {
+    "main.ts": `${imported} console.log(make());`,
+    "m.tmacro": `${meta} export function make():Quote<object>{
+      return quote{new (class extends (class{constructor(n:number){}}){private brand=0})(42)};
+    }`,
+  }).build();
+  assert.equal(inherited.status, 1, inherited.stdout);
+  assert.match(inherited.stderr, /native construction type/u);
+});
+
 test("a fixed parameter-property key must not capture a generated free global", (t) => {
   const app = buildFixture(t, {
     "main.ts": `${imported} console.log(make());`,
@@ -75,6 +100,33 @@ test("a fixed parameter-property key must not capture a generated free global", 
   assert.equal(built.status, 1, built.stderr);
   assert.match(built.stderr, /Global 'Math'.*parameter property/);
 });
+
+const hiddenInstance =
+  "new (class{sentinel=trip();constructor(private readonly tag:number){}})(21)";
+for (const [label, body, diagnostic] of [
+  [
+    "at a nested splice",
+    `const q:Quote<object>=quote{${hiddenInstance}}; return quote{Object.is(~{q},null)};`,
+    /unnameable native class.*original returned quote/u,
+  ],
+  [
+    "under a different public result",
+    `const q:Quote<object>=quote{${hiddenInstance}}; return q;`,
+    /construction target differs from the authentic public result/u,
+  ],
+] as const) {
+  test(`an unnameable generated instance cannot substitute its construction type ${label}`, (t) => {
+    const app = buildFixture(t, {
+      "main.ts": `${imported} console.log(make());`,
+      "m.tmacro": `${meta} import {trip} from "./trip.tmacro" with {type:"macro"}; export function make():Quote<unknown>{${body}}`,
+      "trip.tmacro": `${meta} export function trip():Quote<number>{throw Error("RESIDUAL EXECUTED")}`,
+    });
+    const built = app.build();
+    assert.equal(built.status, 1, built.stdout);
+    assert.match(built.stderr, diagnostic);
+    assert.doesNotMatch(built.stderr, /RESIDUAL EXECUTED/u);
+  });
+}
 
 test("a fixed parameter-property key must not capture a caller operand", (t) => {
   const app = buildFixture(t, {

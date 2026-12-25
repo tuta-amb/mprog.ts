@@ -230,6 +230,34 @@ test("an unnameable native anonymous class result can carry a root-only construc
   assert.equal(row.I, undefined);
   assert.match(row.C?.text ?? "", /new\s*\(\)/u);
 });
+test("an own generated instance witnesses the selected parameter property, not its equal-typed sibling", () => {
+  const source = `${meta}export function make():Quote<object>{return quote{
+    new (class{constructor(public left:number,private right:number){}
+      read(){return this.left+this.right}})(20,22)
+  }}`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  assert.deepEqual(host.program.getSemanticDiagnostics(), []);
+  const [row] = authorQuoteContexts(host, host.root).values();
+  assert.equal(row.rootOnly, "instance");
+  assert.equal(row.I, undefined);
+  const left = row.observations.find((o) => o.classReceiver?.parameterIndex === 0);
+  assert.ok(left);
+  const file = host.program.getSourceFile(host.root.path);
+  assert.ok(file);
+  const peer = ast.getTokenAtPosition(file, file.text.indexOf("left:number") + "left:".length);
+  assert.ok(ast.isTypeNode(peer) && peer.kind === ast.SyntaxKind.NumberKeyword);
+  for (const [access, matches] of [
+    ["this.left", true],
+    ["this.right", false],
+  ] as const) {
+    assert.equal(
+      verifyContextObservation(host.checker, host.program, file, file.text.indexOf(access), left, [
+        peer,
+      ]),
+      matches,
+    );
+  }
+});
 test("an inert outer unknown target differs from both absent and canonical Quote<unknown> contexts", () => {
   const [a, b, c] = witness(
     "export function row():Quote<number>{const q:unknown=quote{42};const other=quote{42};const last:Quote<unknown>=quote{42};return q as Quote<number>;}",

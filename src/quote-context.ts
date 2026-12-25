@@ -48,7 +48,7 @@ export interface ContextObservation {
   readonly owner?: number;
   readonly residualProperty?: { receiverOwner: number; memberOwner: number };
   readonly classConstruction?: true;
-  readonly classReceiver?: { memberIndex: number; static: boolean };
+  readonly classReceiver?: { memberIndex: number; parameterIndex?: number; static: boolean };
   readonly type?: ContextRecipe;
   readonly parameters?: readonly ContextRecipe[];
   readonly typeArguments?: readonly ContextRecipe[];
@@ -68,8 +68,8 @@ export interface QuoteContext {
   readonly observations: readonly ContextObservation[];
   readonly slots: readonly string[];
   readonly unavailable?: string;
-  /** A genuinely unnameable generated class may only use its exact C=P at root. */
-  readonly rootOnly?: "class";
+  /** An unnameable generated class or its direct instance may only use exact C=P at root. */
+  readonly rootOnly?: "class" | "instance";
 }
 export type QuoteContextMeta = QuoteContext;
 
@@ -189,29 +189,68 @@ function dataTypes(project: HostProject, call: ast.CallExpression, implementatio
     dataFresh: I.isLiteralType() && I.getRegularType()?.id !== I.id,
   };
 }
-/** TS has no portable type node for a fresh anonymous class constructor.
- * This is *not* authority to flatten its instance identity to an interface.
- * Only a directly emitted root class can later prove the exact C=P boundary. */
-function rootClass(project: HostProject, call: ast.CallExpression, types: { C?: Type; I: Type }) {
-  const body = call.arguments[0];
-  if (!types.C || !body || !ast.isArrowFunction(body) || ast.isBlock(body.body)) {
-    return false;
-  }
-  let expression = body.body;
+/** No nominal type is serialized. Re-establish the exact class expression or
+ * its own native construction in each checker; nested consumers still need I. */
+export function nativeRootClass(
+  checker: Checker,
+  body: ast.Expression,
+  inferred: Type,
+): QuoteContext["rootOnly"] {
+  let expression = body;
   while (ast.isParenthesizedExpression(expression)) {
     expression = expression.expression;
   }
-  if (!ast.isClassExpression(expression)) {
-    return false;
+  if (checker.getTypeAtLocation(expression).id !== inferred.id) {
+    return;
   }
-  const c = project.checker;
-  const owner = types.I.getSymbol()?.declarations;
-  return (
-    owner?.length === 1 &&
-    owner[0].resolve() === expression &&
-    c.getTypeAtLocation(expression).id === types.I.id &&
-    c.isTypeAssignableTo(types.I, types.C)
+  if (ast.isClassExpression(expression)) {
+    const owner = inferred.getSymbol()?.declarations;
+    return owner?.length === 1 && owner[0].resolve() === expression ? "class" : undefined;
+  }
+  if (!ast.isNewExpression(expression)) {
+    return;
+  }
+  const selected = checker.getResolvedSignature(expression);
+  if (
+    checker.isUnknownSignature(selected) ||
+    checker.getReturnTypeOfSignature(selected).id !== inferred.id
+  ) {
+    return;
+  }
+  const cls = nativeClassConstruction(
+    checker,
+    expression,
+    checker.getTypeAtLocation(expression.expression),
+    inferred,
   );
+  if (!cls) {
+    return;
+  }
+  if (selected.declaration) {
+    const ctor = selected.declaration.resolve();
+    if (!ctor || !ast.isConstructorDeclaration(ctor) || ctor.parent !== cls) {
+      return;
+    }
+  } else if (
+    cls.heritageClauses?.some((clause) => clause.token === ast.SyntaxKind.ExtendsKeyword) ||
+    cls.members.some(ast.isConstructorDeclaration)
+  ) {
+    return;
+  }
+  return "instance";
+}
+function rootClass(project: HostProject, call: ast.CallExpression, types: { C?: Type; I: Type }) {
+  const body = call.arguments[0];
+  const c = project.checker;
+  if (
+    types.C &&
+    body &&
+    ast.isArrowFunction(body) &&
+    !ast.isBlock(body.body) &&
+    c.isTypeAssignableTo(types.I, types.C)
+  ) {
+    return nativeRootClass(c, body.body, types.I);
+  }
 }
 /** Native Identifier.text is decoded even for Unicode escapes. Reserve
  * names at every authored native occurrence, including unresolved references,
@@ -557,7 +596,7 @@ interface Plan {
   readonly location: string;
   readonly C?: Candidate;
   readonly I?: Candidate;
-  readonly rootOnly?: "class";
+  readonly rootOnly?: QuoteContext["rootOnly"];
   readonly contextTarget: NonNullable<QuoteContext["contextTarget"]>;
   readonly observations: readonly {
     position?: number;
@@ -712,7 +751,7 @@ export function authorQuoteContexts(
     }
     const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I);
     const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C);
-    const rootOnly = !I && rootClass(project, call, types) ? "class" : undefined;
+    const rootOnly = I ? undefined : rootClass(project, call, types);
     if ((!I && !rootOnly) || (types.C && !C)) {
       continue;
     }
@@ -793,8 +832,7 @@ export function authorQuoteContexts(
                   data.selected !== actual.selected ||
                   data.declaration !== actual.declaration ||
                   data.classConstruction !== actual.classConstruction ||
-                  data.classReceiver?.memberIndex !== actual.classReceiver?.memberIndex ||
-                  data.classReceiver?.static !== actual.classReceiver?.static ||
+                  !sameClassReceiver(data.classReceiver, actual.classReceiver) ||
                   data.types.length !== actual.types.length
                 ) {
                   return;
@@ -985,7 +1023,8 @@ export function authorQuoteContexts(
     if (actual?.contextTarget !== p.contextTarget) {
       continue;
     }
-    const rootOnly = p.rootOnly && actual && rootClass(peer, call, actual) ? p.rootOnly : undefined;
+    const rootOnly =
+      p.rootOnly && actual && rootClass(peer, call, actual) === p.rootOnly ? p.rootOnly : undefined;
     if ((!I && !rootOnly) || (p.C && !C)) {
       continue;
     }
@@ -1068,8 +1107,7 @@ export function authorQuoteContexts(
           observed.declaration !== o.meta.declaration ||
           observed.selected !== o.meta.selected ||
           observed.classConstruction !== o.meta.classConstruction ||
-          observed.classReceiver?.memberIndex !== o.meta.classReceiver?.memberIndex ||
-          observed.classReceiver?.static !== o.meta.classReceiver?.static ||
+          !sameClassReceiver(observed.classReceiver, o.meta.classReceiver) ||
           observed.parameterCount !== o.meta.parameterCount ||
           observed.typeArgumentCount !== o.meta.typeArgumentCount ||
           observed.types.length !== o.candidates.length
@@ -1211,9 +1249,17 @@ export function verifyContextBindings(
   });
 }
 
+type ClassReceiver = ContextObservation["classReceiver"];
+function sameClassReceiver(a: ClassReceiver, b: ClassReceiver) {
+  return (
+    a?.memberIndex === b?.memberIndex &&
+    a?.parameterIndex === b?.parameterIndex &&
+    a?.static === b?.static
+  );
+}
 /** For a generated class the native lexical/class declaration, not a
- * rebuilt object shape, is the identity of polymorphic this. Observe only a
- * direct own public data-member read here; arbitrary this remains strict. */
+ * rebuilt object shape, is the identity of polymorphic this. Observe only
+ * a direct own data-member access here; arbitrary this remains strict. */
 function nativeClassReceiver(checker: Checker, node: ast.Node) {
   if (node.kind !== ast.SyntaxKind.ThisKeyword) {
     return;
@@ -1248,17 +1294,36 @@ function nativeClassReceiver(checker: Checker, node: ast.Node) {
   }
   const member = checker.getSymbolAtLocation(access.name);
   const d = member?.declarations.length === 1 && member.declarations[0].resolve();
-  if (!d || !ast.isPropertyDeclaration(d) || d.parent !== cls || !ast.isIdentifier(d.name)) {
+  if (!member || !d) {
     return;
   }
-  const memberIndex = cls.members.indexOf(d);
+  let element: ast.ClassElement;
+  let parameterIndex: number | undefined;
+  if (ast.isPropertyDeclaration(d) && d.parent === cls && ast.isIdentifier(d.name)) {
+    element = d;
+  } else if (
+    ast.isParameterDeclaration(d) &&
+    ast.isConstructorDeclaration(d.parent) &&
+    d.parent.parent === cls &&
+    ast.isParameterPropertyDeclaration(d, d.parent) &&
+    ast.isIdentifier(d.name) &&
+    checker.getSymbolsOfParameterPropertyDeclaration(d).property.id === member.id
+  ) {
+    element = d.parent;
+    parameterIndex = d.parent.parameters.indexOf(d);
+    if (parameterIndex < 0 || receiver.id === classValue.id) {
+      return;
+    }
+  } else {
+    return;
+  }
+  const memberIndex = cls.members.indexOf(element);
   if (memberIndex < 0) {
     return;
   }
   return {
     owner: cls,
-    memberIndex,
-    static: receiver.id === classValue.id,
+    member: { memberIndex, parameterIndex, static: receiver.id === classValue.id },
     type: checker.getTypeAtLocation(access),
   };
 }
@@ -1361,7 +1426,7 @@ export function observeContext(
         ? {
             node: n,
             classOwner: cls.owner,
-            classReceiver: { memberIndex: cls.memberIndex, static: cls.static },
+            classReceiver: cls.member,
             types: [cls.type],
           }
         : { node: n, types: [checker.getTypeAtLocation(n)] };
@@ -1467,8 +1532,7 @@ export function verifyContextObservation(
     data.parameterCount !== observation.parameterCount ||
     data.typeArgumentCount !== observation.typeArgumentCount ||
     data.classConstruction !== observation.classConstruction ||
-    data.classReceiver?.memberIndex !== observation.classReceiver?.memberIndex ||
-    data.classReceiver?.static !== observation.classReceiver?.static ||
+    !sameClassReceiver(data.classReceiver, observation.classReceiver) ||
     data.types.length !== peers.length
   ) {
     return false;
