@@ -670,7 +670,10 @@ export function authorQuoteContexts(
       const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
       dataContexts.set(hole.start, { ...unavailable(location), contextTarget: "data" });
       const at = contextPeerInsertion(call);
-      const I = candidate(types.I, (p, n) => dataTypes(p, n, 0)?.I);
+      // A detached native printer can preserve an inaccessible alias to a
+      // literal union. Supply the genuine lexical call for this peer, just as
+      // observations use their own site; the rebound Type is still required.
+      const I = candidate(types.I, (p, n) => dataTypes(p, n, 0)?.I, undefined, call);
       if (at === undefined || !I) {
         continue;
       }
@@ -721,8 +724,8 @@ export function authorQuoteContexts(
     if (at === undefined || !types) {
       continue;
     }
-    const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I);
-    const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C);
+    const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I, undefined, call);
+    const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C, undefined, call);
     const rootOnly = !I && rootClass(project, call, types) ? "class" : undefined;
     if ((!I && !rootOnly) || (types.C && !C)) {
       continue;
