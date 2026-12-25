@@ -527,7 +527,9 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
       }
     }
     for (const { file, parsed } of live) {
-      ledger.verify(file, parsed, checker);
+      ledger.verify(file, parsed, checker, (text) =>
+        checkedOverlay(new Map([[parsed.fileName, text]])),
+      );
     }
     if (objectSurface) {
       const { file, start, end } = objectSurface;
@@ -895,6 +897,14 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
         );
         call = ready.call;
         const { node, imp } = call;
+        ledger.certifyArrays(
+          p.file,
+          node,
+          ready.captures,
+          checker,
+          (text) => checkedOverlay(new Map([[node.getSourceFile().fileName, text]])),
+          (n) => api.printer.printNode(n),
+        );
         const depth = ledger.depth(p.file, node.getStart()) + 1;
         if (depth > budget) {
           throw new Error(`Macro expansion exceeded ${budget} rounds (cycle or expansion budget)`);
