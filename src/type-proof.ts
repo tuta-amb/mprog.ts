@@ -173,10 +173,11 @@ function withApplicationPeer<T>(
   const prefix = `${needsStatementSeparator(call) ? ";" : ""}((function():boolean{return true;})() ? `;
   const left = prefix + call.getText() + " : (void (0 as unknown as ";
   const suffix = "), (function():never{throw 0;})()))";
-  using snap = open(file.text.slice(0, start) + left + text + suffix + file.text.slice(call.end));
+  const overlay = file.text.slice(0, start) + left + text + suffix + file.text.slice(call.end);
+  using snap = open(overlay);
   const { program, checker } = select(snap);
   const source = program.getSourceFile(file.fileName);
-  if (!source) {
+  if (source?.text !== overlay) {
     return;
   }
   const original = callAt(source, { start: start + prefix.length, end: call.end + prefix.length });
