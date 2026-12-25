@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
+import * as ast from "typescript/ast";
+import { API, ModuleKind, ModuleResolutionKind } from "typescript/sync";
+import { firstProject, requireSourceFile } from "../../src/native-project.ts";
+import { createProjectFileSystem } from "../../src/project-filesystem.ts";
 import { buildFixture } from "../support/build-fixture.ts";
 
 const macros = `import type { Quote } from "mprog.ts/meta";
@@ -63,14 +68,56 @@ test("moving caller this into a different ordinary function is diagnosed at the 
   assert.match(result.stderr, /main\.ts:2:47:.*owner.*this/i);
 });
 
-test("a contextually typed parameter that loses its type is diagnosed at its source", (t) => {
+test("a preserved caller context keeps the native parameter and the public unknown boundary", (t) => {
   const fixture = buildFixture(t, {
     "ops.tmacro": macros,
-    "main.ts": `${header}\ndiscardContext(x => Number(x));`,
+    "main.ts": `${header}\nexport const hidden=discardContext(x => Number(x)); console.log((hidden as (v:number)=>number)(42));`,
   });
   const result = fixture.build();
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /main\.ts:2:16:.*context.*x/i);
+  assert.equal(result.status, 0, result.stderr);
+  const expanded = fixture.expand();
+  assert.equal(expanded.status, 0, expanded.stderr);
+  const path = join(fixture.root, "actual.ts");
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[path, expanded.stdout]]),
+    createPrograms: [
+      {
+        rootFiles: [path],
+        compilerOptions: {
+          strict: true,
+          target: ast.ScriptTarget.ES2022,
+          module: ModuleKind.ESNext,
+          moduleResolution: ModuleResolutionKind.Bundler,
+          types: [],
+        },
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snapshot);
+  assert.deepEqual(program.getSemanticDiagnostics(), []);
+  const source = requireSourceFile(program, path);
+  let parameter: ast.ParameterDeclaration | undefined;
+  let hidden: ast.VariableDeclaration | undefined;
+  function visit(n: ast.Node) {
+    if (ast.isArrowFunction(n)) {
+      parameter = n.parameters[0];
+    } else if (
+      ast.isVariableDeclaration(n) &&
+      ast.isIdentifier(n.name) &&
+      n.name.text === "hidden"
+    ) {
+      hidden = n;
+    }
+    n.forEachChild(visit);
+  }
+  visit(source);
+  assert.ok(parameter && hidden);
+  assert.equal(checker.getTypeAtLocation(parameter.name).id, checker.getNumberType().id);
+  assert.equal(checker.getTypeAtLocation(hidden.name).id, checker.getUnknownType().id);
+  const run = fixture.app();
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "42");
 });
 
 test("saved caller syntax may not bind a same-named local in another function", (t) => {

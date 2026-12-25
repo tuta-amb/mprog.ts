@@ -579,3 +579,20 @@ test("demanded quote recovery reports its actual native unsuppressed diagnostic 
     [],
   );
 });
+
+test("only a genuine native statement splice admits its contextual Quote constituent", () => {
+  const [outer, inner] = witness(
+    "export function row():Quote<number>{return quote{(()=>{let n=0;~{quote{++n}};return n;})()}}",
+  );
+  assert.equal(outer.unavailable, undefined);
+  assert.equal(inner.unavailable, undefined);
+  assert.equal(inner.contextTarget, "statement");
+  assert.equal(inner.C?.text, "unknown");
+  assert.equal(inner.I?.text, "number");
+
+  const [notAStatement, returned] = witness(
+    'import type {Statements} from "mprog.ts/meta"; function ordinary(value:Quote<unknown>|Statements|readonly Statements[]) {return value;} export function row():Quote<number>{ordinary(quote{42});return quote{1}}',
+  );
+  assert.ok(notAStatement.unavailable);
+  assert.equal(returned.unavailable, undefined);
+});

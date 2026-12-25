@@ -63,7 +63,14 @@ export interface QuoteContext {
   readonly at: string;
   readonly C?: ContextRecipe;
   readonly I?: ContextRecipe;
-  readonly contextTarget?: "quote" | "absent" | "unknown" | "any" | "data" | "capture";
+  readonly contextTarget?:
+    | "quote"
+    | "statement"
+    | "absent"
+    | "unknown"
+    | "any"
+    | "data"
+    | "capture";
   readonly dataFresh?: boolean;
   readonly observations: readonly ContextObservation[];
   readonly slots: readonly string[];
@@ -84,7 +91,12 @@ function callAt(file: ast.SourceFile, at: number) {
     }
   }
 }
-function quoteTypes(project: HostProject, call: ast.CallExpression, implementationEnd: number) {
+function quoteTypes(
+  project: HostProject,
+  call: ast.CallExpression,
+  implementationEnd: number,
+  statementSite?: number,
+) {
   const c = project.checker;
   const resolved = c.getResolvedSignature(call);
   const helper = resolved.declaration?.resolve();
@@ -110,7 +122,7 @@ function quoteTypes(project: HostProject, call: ast.CallExpression, implementati
   const inferred = c.getTypeArgumentsForResolvedSignature(resolved);
   const output = payload(c.getReturnTypeOfSignature(resolved));
   const target = c.getContextualType(call);
-  const C = payload(target);
+  let C = payload(target);
   let contextTarget: NonNullable<QuoteContext["contextTarget"]> = "absent";
   if (C) {
     contextTarget = "quote";
@@ -118,6 +130,45 @@ function quoteTypes(project: HostProject, call: ast.CallExpression, implementati
     contextTarget = "unknown";
   } else if (target?.id === c.getAnyType().id) {
     contextTarget = "any";
+  } else if (target?.isUnionType() && statementSite !== undefined) {
+    // Only a genuine projected statement splice can supply this union.
+    // The native statement helper accepts a Quote<unknown> alongside
+    // Statements; its other arms do not contextually type the quote body.
+    let operand: ast.Expression = call;
+    while (ast.isParenthesizedExpression(operand.parent)) {
+      operand = operand.parent;
+    }
+    const parent = operand.parent;
+    if (
+      !ast.isCallExpression(parent) ||
+      parent.getStart() !== statementSite ||
+      parent.arguments.length !== 1 ||
+      parent.arguments[0] !== operand
+    ) {
+      return;
+    }
+    const signature = c.getResolvedSignature(parent);
+    const declaration = signature.declaration?.resolve();
+    if (
+      c.isUnknownSignature(signature) ||
+      !declaration ||
+      !ast.isFunctionDeclaration(declaration) ||
+      declaration.getSourceFile() !== call.getSourceFile() ||
+      declaration.getStart() < implementationEnd ||
+      signature.getParameters().length !== 1 ||
+      c.getParameterType(signature, 0).id !== target.id
+    ) {
+      return;
+    }
+    const arms = target.getTypes().flatMap((arm) => {
+      const value = payload(arm);
+      return value ? [value] : [];
+    });
+    if (arms.length !== 1 || arms[0].id !== c.getUnknownType().id) {
+      return;
+    }
+    C = arms[0];
+    contextTarget = "statement";
   } else if (target) {
     return;
   }
@@ -552,6 +603,7 @@ interface Plan {
   readonly quoteStart: number;
   readonly dataStart?: number;
   readonly dataFresh?: boolean;
+  readonly statementSite?: number;
   readonly callStart: number;
   readonly at: number;
   readonly location: string;
@@ -706,12 +758,23 @@ export function authorQuoteContexts(
       continue;
     }
     const at = contextPeerInsertion(call);
-    const types = quoteTypes(project, call, unit.projection.implementationEnd);
+    const statementHole = unit.projection.quotes
+      .flatMap((owner) => owner.holes)
+      .find((h) => h.category === "stmt" && h.bodyStart <= q.start && q.end <= h.bodyEnd);
+    const statementSite = statementHole && unit.projection.holeSites.get(statementHole.start);
+    const types = quoteTypes(project, call, unit.projection.implementationEnd, statementSite);
     if (at === undefined || !types) {
       continue;
     }
-    const I = candidate(types.I, (p, n) => quoteTypes(p, n, 0)?.I);
-    const C = types.C && candidate(types.C, (p, n) => quoteTypes(p, n, 0)?.C);
+    const read = (p: HostProject, n: ast.CallExpression, move: (offset: number) => number) =>
+      quoteTypes(
+        p,
+        n,
+        move(unit.projection.implementationEnd),
+        statementSite === undefined ? undefined : move(statementSite),
+      );
+    const I = candidate(types.I, (p, n, move) => read(p, n, move)?.I);
+    const C = types.C && candidate(types.C, (p, n, move) => read(p, n, move)?.C);
     const rootOnly = !I && rootClass(project, call, types) ? "class" : undefined;
     if ((!I && !rootOnly) || (types.C && !C)) {
       continue;
@@ -843,6 +906,7 @@ export function authorQuoteContexts(
       C,
       rootOnly,
       contextTarget: types.contextTarget,
+      statementSite,
       observations,
     });
   }
@@ -981,7 +1045,12 @@ export function authorQuoteContexts(
       }
       continue;
     }
-    const actual = quoteTypes(peer, call, 0);
+    const actual = quoteTypes(
+      peer,
+      call,
+      move(unit.projection.implementationEnd),
+      p.statementSite === undefined ? undefined : move(p.statementSite),
+    );
     if (actual?.contextTarget !== p.contextTarget) {
       continue;
     }
