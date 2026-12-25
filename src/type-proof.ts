@@ -173,10 +173,11 @@ function withApplicationPeer<T>(
   const prefix = `${needsStatementSeparator(call) ? ";" : ""}((function():boolean{return true;})() ? `;
   const left = prefix + call.getText() + " : (void (0 as unknown as ";
   const suffix = "), (function():never{throw 0;})()))";
-  using snap = open(file.text.slice(0, start) + left + text + suffix + file.text.slice(call.end));
+  const overlay = file.text.slice(0, start) + left + text + suffix + file.text.slice(call.end);
+  using snap = open(overlay);
   const { program, checker } = select(snap);
   const source = program.getSourceFile(file.fileName);
-  if (!source) {
+  if (source?.text !== overlay) {
     return;
   }
   const original = callAt(source, { start: start + prefix.length, end: call.end + prefix.length });
@@ -202,7 +203,11 @@ function withApplicationPeer<T>(
 /** A builder can retain a quote from one application and replay it in
  * another file or another macro. Verify the portable type against its
  * actual original callback now. The receipt is only binding evidence:
- * each use must additionally prove the raw and outward native type. */
+ * each use must additionally prove the raw and outward native type.
+ *
+ * The caller has completed unsuppressed native preflight of the entire
+ * application. This helper reauthenticates the actual callback slot and its
+ * native peer; a recovered signature is not a substitute for that preflight. */
 export function captureInlineType(
   call: ast.CallExpression,
   index: number,

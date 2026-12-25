@@ -4,6 +4,7 @@ import * as ts from "typescript/ast";
 import {
   type Checker,
   type Symbol as NativeSymbol,
+  type Signature,
   SymbolFlags,
   type Type,
   TypeFormatFlags,
@@ -13,7 +14,9 @@ import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
 type Anchor = (declaration: ts.Node) => Atom;
 type Slot = readonly [kind: "alias argument slot" | "target argument slot", index: string];
-type Facts = { label: string; atoms: Atom[] };
+export type CaptureFacts = { label: string; atoms: Atom[]; unavailable?: true };
+
+export class UnprovedCaptureType extends Error {}
 
 function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   if (!symbol) {
@@ -28,7 +31,7 @@ function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   return declarations.flatMap((handle) => {
     const declaration = handle.resolve();
     if (!declaration) {
-      throw new Error(
+      throw new UnprovedCaptureType(
         "Could not resolve a captured declaration in the current TypeScript snapshot",
       );
     }
@@ -121,7 +124,7 @@ function constructorEquation(
 function unprovedCycle(d: ts.TypeAliasDeclaration): never {
   const sf = d.getSourceFile();
   const at = sf.getLineAndCharacterOfPosition(d.name.getStart());
-  throw new Error(
+  throw new UnprovedCaptureType(
     `${sf.fileName}:${at.line + 1}:${at.character + 1}: Cannot certify the recursively expanding native type '${d.name.text}' within its observation bound.`,
   );
 }
@@ -235,6 +238,24 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
   return visit(type);
 }
 
+/** Same native return and inferred predicate facts for declarations and for
+ * a function literal that travels as part of a larger syntax capture. */
+export function signatureResultFacts(
+  signature: Signature,
+  checker: Checker,
+  anchor: Anchor,
+): Atom[] {
+  const predicate = checker.getTypePredicateOfSignature(signature);
+  const atoms = typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor);
+  if (predicate) {
+    atoms.push("predicate", String(predicate.kind), String(predicate.parameterIndex));
+    if (predicate.type) {
+      atoms.push(...typeFacts(predicate.type, checker, anchor));
+    }
+  }
+  return atoms;
+}
+
 function isLiteralName(n: ts.Identifier) {
   const p = n.parent;
   return (
@@ -272,12 +293,12 @@ export function inspectCapture(
   checker: Checker,
   anchor: Anchor,
   typeQuery = false,
-): Facts | undefined {
-  const owner = (node: ts.Node | undefined): Facts => ({
+): CaptureFacts | undefined {
+  const owner = (node: ts.Node | undefined): CaptureFacts => ({
     label: `owner of '${n.getText()}'`,
     atoms: [node ? anchor(node) : "module:" + n.getSourceFile().fileName],
   });
-  const valueReceiver = (): Facts => {
+  const valueReceiver = (): CaptureFacts => {
     const frame = receiverOwner(n);
     const identity = owner(frame);
     // A function expression may acquire a different contextual this type
@@ -358,6 +379,29 @@ export function inspectCapture(
       return owner(receiverOwner(n));
     }
     return { label: `binding '${n.text}'`, atoms: symbolFacts(symbol, anchor) };
+  }
+  // Finding the same function declaration is insufficient: an unannotated
+  // return (including a predicate) may have gained a different contextual type.
+  // An explicitly typed return already has ordinary source binding evidence.
+  if (!typeQuery && (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && !n.type) {
+    const label = "nested function's inferred return or narrowing";
+    const signature = checker.getSignatureFromDeclaration(n);
+    try {
+      if (
+        signature.declaration?.resolve() === n &&
+        !checker.isUnknownSignature(signature) &&
+        !checker.getReturnTypeOfSignature(signature).isErrorType()
+      ) {
+        return { label, atoms: signatureResultFacts(signature, checker, anchor) };
+      }
+    } catch (error) {
+      if (!(error instanceof UnprovedCaptureType)) {
+        throw error;
+      }
+    }
+    // A dropped fragment must not fail because its native observation was
+    // unbounded. This marker can never prove a surviving copy, not even itself.
+    return { label, atoms: [], unavailable: true };
   }
   if (
     ts.isParameterDeclaration(n) &&
