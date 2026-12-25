@@ -360,17 +360,17 @@ function primitivePropertyFacts(
     !t.isErrorType() &&
     !t.getAliasSymbol() &&
     !t.getSymbol() &&
-    [
-      TypeFlags.Number,
-      TypeFlags.String,
-      TypeFlags.BigInt,
-      TypeFlags.Boolean,
-      TypeFlags.NumberLiteral,
-      TypeFlags.StringLiteral,
-      TypeFlags.BigIntLiteral,
-      TypeFlags.BooleanLiteral,
-      TypeFlags.Null,
-    ].includes(t.flags);
+    (t.id === checker.getBooleanType().id ||
+      [
+        TypeFlags.Number,
+        TypeFlags.String,
+        TypeFlags.BigInt,
+        TypeFlags.NumberLiteral,
+        TypeFlags.StringLiteral,
+        TypeFlags.BigIntLiteral,
+        TypeFlags.BooleanLiteral,
+        TypeFlags.Null,
+      ].includes(t.flags));
   const base = checker.getBaseTypeOfLiteralType(value);
   if (
     !allowed(value) ||

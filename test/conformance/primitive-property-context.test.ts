@@ -94,3 +94,28 @@ test("dropping a property capture never demands residual effects", (t) => {
   assert.doesNotMatch(built.stdout + built.stderr, /SCALAR_TRIP/u);
   assert.equal(app.app().stdout.trim(), "42");
 });
+
+test("Boolean admitted under unknown keeps the native intrinsic boolean type, not literal true", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": `${meta}
+      export function narrow(v:Quote<unknown>):Quote<{xs:true}>{return v as Quote<{xs:true}>}`,
+    "main.ts":
+      'import {narrow} from "./ops.tmacro" with {type:"macro"};export const flag=narrow({xs:true});',
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /Captured .*property.*changed when moved/iu);
+});
+
+test("an already literal Boolean contextual argument may remain true or widen", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": `${meta}
+      export function exact(v:Quote<{xs:boolean}>):Quote<{xs:true}>{return v as Quote<{xs:true}>}
+      export function widen(v:Quote<{xs:true}>):Quote<{xs:boolean}>{return v}`,
+    "main.ts":
+      'import {exact,widen} from "./ops.tmacro" with {type:"macro"};console.log(exact({xs:true}).xs,widen({xs:true}).xs);',
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "true true");
+});
