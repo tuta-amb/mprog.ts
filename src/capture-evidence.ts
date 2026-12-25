@@ -7,6 +7,7 @@ import {
   type Signature,
   SymbolFlags,
   type Type,
+  TypeFlags,
   TypeFormatFlags,
 } from "typescript/sync";
 import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
@@ -14,7 +15,13 @@ import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
 type Anchor = (declaration: ts.Node) => Atom;
 type Slot = readonly [kind: "alias argument slot" | "target argument slot", index: string];
-export type CaptureFacts = { label: string; atoms: Atom[]; unavailable?: true };
+export type CaptureFacts = {
+  label: string;
+  atoms: Atom[];
+  unavailable?: true;
+  /** Only a native primitive property may widen to its intrinsic scalar base. */
+  scalarBase?: readonly string[];
+};
 
 export class UnprovedCaptureType extends Error {}
 
@@ -302,6 +309,86 @@ function suspensionOwner(n: ts.Node) {
   }
 }
 
+/** The initializer's literal type alone says nothing about the inferred
+ * property: `{n:1}` may have had a native writable number property. */
+function primitivePropertyFacts(
+  n: ts.PropertyAssignment,
+  checker: Checker,
+  anchor: Anchor,
+): CaptureFacts | undefined {
+  if (!ts.isObjectLiteralExpression(n.parent) || ts.isComputedPropertyName(n.name)) {
+    return;
+  }
+  let literal = n.initializer;
+  while (ts.isParenthesizedExpression(literal)) {
+    literal = literal.expression;
+  }
+  if (
+    !(
+      ts.isStringLiteral(literal) ||
+      ts.isNoSubstitutionTemplateLiteral(literal) ||
+      ts.isNumericLiteral(literal) ||
+      ts.isBigIntLiteral(literal) ||
+      literal.kind === ts.SyntaxKind.TrueKeyword ||
+      literal.kind === ts.SyntaxKind.FalseKeyword ||
+      literal.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isPrefixUnaryExpression(literal) &&
+        ((literal.operator === ts.SyntaxKind.PlusToken && ts.isNumericLiteral(literal.operand)) ||
+          (literal.operator === ts.SyntaxKind.MinusToken &&
+            (ts.isNumericLiteral(literal.operand) || ts.isBigIntLiteral(literal.operand)))))
+    )
+  ) {
+    return;
+  }
+  const own = checker.getSymbolAtLocation(n.name);
+  const selected = own && checker.getPropertyOfType(checker.getTypeAtLocation(n.parent), own.name);
+  const exact = (s: NativeSymbol | undefined) =>
+    s?.declarations.length === 1 && s.declarations[0].resolve() === n;
+  const actual = checker.getTypeAtLocation(n);
+  // Own binder and selected property may be distinct native symbols. Each
+  // must describe this exact declaration; an overwritten spread is not it.
+  if (
+    !selected ||
+    !exact(own) ||
+    !exact(selected) ||
+    checker.getTypeOfSymbolAtLocation(selected, n).id !== actual.id
+  ) {
+    return;
+  }
+  const value = checker.getTypeAtLocation(literal);
+  const allowed = (t: Type) =>
+    !t.isErrorType() &&
+    !t.getAliasSymbol() &&
+    !t.getSymbol() &&
+    (t.id === checker.getBooleanType().id ||
+      [
+        TypeFlags.Number,
+        TypeFlags.String,
+        TypeFlags.BigInt,
+        TypeFlags.NumberLiteral,
+        TypeFlags.StringLiteral,
+        TypeFlags.BigIntLiteral,
+        TypeFlags.BooleanLiteral,
+        TypeFlags.Null,
+      ].includes(t.flags));
+  const base = checker.getBaseTypeOfLiteralType(value);
+  if (
+    !allowed(value) ||
+    !allowed(actual) ||
+    !allowed(base) ||
+    (actual.id !== value.id && actual.id !== base.id)
+  ) {
+    return;
+  }
+  const atoms = typeFacts(actual, checker, anchor);
+  const widened = actual.id !== base.id ? typeFacts(base, checker, anchor) : undefined;
+  return {
+    label: "primitive property's inferred native type",
+    atoms,
+    ...(widened?.every((a): a is string => typeof a === "string") ? { scalarBase: widened } : {}),
+  };
+}
+
 /** A returned object-literal method can be contextually typed just like a
  * function-valued property. Class members and explicitly annotated returns
  * do not earn a new observation or a direct expression boundary. */
@@ -422,6 +509,9 @@ export function inspectCapture(
       return owner(receiverOwner(n));
     }
     return { label: `binding '${n.text}'`, atoms: symbolFacts(symbol, anchor) };
+  }
+  if (!typeQuery && ts.isPropertyAssignment(n)) {
+    return primitivePropertyFacts(n, checker, anchor);
   }
   // Finding the same function declaration is insufficient: an unannotated
   // return (including a predicate) may have gained a different contextual type.

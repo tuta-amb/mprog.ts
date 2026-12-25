@@ -315,6 +315,18 @@ does not satisfy that shape obligation. This is not element-type identity:
 arrays. Other native assignment, binding and selected-overload checks remain.
 
 
+Likewise, a directly authored primitive literal property in a captured object
+can acquire an unintended narrower native property type when the object moves.
+Authenticate the actual selected property's single declaration in both native
+revisions; the initializer's literal alone is not the property's type. Only a
+genuine intrinsic scalar property may keep its original native type or widen
+to the original literal's native scalar base. Ordinary shorthand, computed
+keys, user aliases and nonliteral initializers do not acquire this special
+evidence. An overwritten property is not the selected member. The proof is
+directional, retains the original source location, and cannot infer a new
+property type at a replayed macro call.
+
+
 ## Direct captured callable return covariance
 
 For an ordinary captured callable, exact native callee preservation remains

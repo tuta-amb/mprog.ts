@@ -1,8 +1,10 @@
 # TypeScript Staged Macros for VS Code
 
-This local companion registers `.tmacro` with the native TypeScript language
-server. It does **not** execute your macro definitions. No separate language
-server or extension account is needed.
+**Preview:** this local companion registers `.tmacro` with the native TypeScript
+language server. It does **not** execute your macro definitions. No separate
+language server or extension account is needed. The native mapper and LSP have
+regression fixtures, but the installed VS Code host has not yet been verified.
+For a verified real-editor setup, see [Helix](../helix/README.md).
 
 For the checked-in example, run `npm ci && npm run check:example` in the
 repository root. Open **that root** in VS Code, then open
@@ -11,9 +13,11 @@ repository root. Open **that root** in VS Code, then open
 For a standalone project, install the tarball there and use the package name
 `mprog.ts` as in step 3.
 
-1. Install/enable a TypeScript **7.1+** language server with the content mapper
-   API (the TypeScript 7 extension is supported). The workspace package and
-   language server should use compatible versions; this repository tests 7.1.2.
+1. Use VS Code **1.110.0 or later in the 1.x series** (the companion's
+   [engine requirement](package.json)) and a TypeScript language server exposing
+   the content mapper API. The companion tries the TypeScript 7 extension or
+   the built-in TypeScript host if it exposes that API. Match the workspace SDK
+   to the reference **TypeScript 7.1.2**; later versions are not yet verified.
 2. From this directory, package the extension and install it:
 
    ```sh
@@ -24,10 +28,10 @@ For a standalone project, install the tarball there and use the package name
    Alternatively, in VS Code use **Extensions: Install from VSIX…** and select
    the generated file. For local development, run
    `code --extensionDevelopmentPath=<absolute/path/to/editors/vscode> <project>`.
-3. Install the mprog.ts package **in the project**. For a source checkout,
-   run `npm ci && npm run build && npm pack`, then install the resulting
-   `.tgz` in your project. In the project's **tsconfig.json**, configure the
-   mapper (not inside `compilerOptions`):
+3. Install mprog.ts **in the project** following the
+   [new-project quickstart](../../README.md#start-a-new-project). In the project's
+   **tsconfig.json**, configure the mapper (not inside `compilerOptions`). For
+   editor checks without application publication, for example:
 
    ```json
    {
@@ -51,6 +55,6 @@ In other editors using TypeScript 7's LSP server, route both TypeScript and
 `.tmacro` documents to `tsc --lsp --stdio` and set the server initialization
 option `runExternalCode: true` **only for trusted workspaces**. To check the
 projection without evaluating a macro implementation, use
-`npx tsc -p tsconfig.json --runExternalCode --noEmit`.
+`npm exec --offline -- tsc -p tsconfig.json --runExternalCode --noEmit`.
 
 [TypeScript content mapper documentation](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html)

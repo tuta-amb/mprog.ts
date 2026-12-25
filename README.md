@@ -30,7 +30,7 @@ npm run demo
 # Bob, John, Alice
 ```
 
-The [example builder](examples/validator/macros.tmacro) inspects a type and emits a validator. The [application](examples/validator/main.ts) imports it as a macro. To see what the driver produces, run:
+The [example builder](examples/validator/macros.tmacro) inspects a type and emits a validator. The [application](examples/validator/main.ts) imports it as a macro. Its explicit assertion-function annotation matters: stock TypeScript reports TS2775 when calling an assertion function stored in an inferred `const`. The driver can promote a simple, reifiable `const` in its checked build, but it cannot rewrite an ordinary `.ts` editor buffer. To see what the driver produces, run:
 
 ```sh
 npm run build
@@ -43,15 +43,65 @@ Each expansion runs in one fresh, noninteractive Node process. Configured native
 
 This is not a sandbox. Macros have the build user's permissions and must finish their own external tools before returning. A deliberately detached or unjoined process can outlive its builder and keep a captured log stream open. Compose builders directly rather than starting a second explicit build inside one. Workers inherit `NODE_OPTIONS` and preserve explicit Node `--conditions`/`-C` labels, along with the switches controlling the built-in `node-addons` and `module-sync` conditions. Launcher eval, debugger and loader arguments are not replayed. Node configuration files are not supported for worker launches.
 
+## Start a new project
+
+After `npm ci` in this checkout, run `npm pack` to build a local tarball.
+Create a separate workspace with a `package.json`:
+
+```json
+{ "name": "macro-app", "private": true, "type": "module" }
+```
+
+From that workspace, install the tarball and the reference TypeScript version
+(adjust the path to your checkout):
+
+```sh
+npm install --save-dev --save-exact typescript@7.1.2 "../mprog.ts/mprog.ts-0.1.0.tgz"
+```
+
+Copy `math.tmacro` and `app.ts` from the opening example and add `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "es2023",
+    "module": "nodenext",
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": []
+  },
+  "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }],
+  "include": ["*.ts", "*.tmacro"]
+}
+```
+
+Check, build and run the application:
+
+```sh
+npm exec --offline -- mprog check -p .
+npm exec --offline -- mprog build -p .
+node --input-type=module -e "import { answer } from './dist/app.js'; console.log(answer);"
+# 42
+```
+
+Node hosts the macro compiler; it is not a required runtime for emitted code.
+mprog adds no runtime library or Node/Bun-specific globals. Runtime requirements
+come from the ordinary code and dependencies you generate, and your TypeScript
+target. The transported runtime imports described below have a Node ESM
+verification profile, not a blanket guarantee for every runtime or bundler.
+
 ## Choose a project
+
+Here `mprog` denotes the installed project-local CLI: use
+`npm exec --offline -- mprog ...` or put it in an npm script. From this
+repository's checkout, use `node dist/cli.js ...` after `npm run build`.
 
 `mprog check -p ./tsconfig.json` checks **all** configured roots. `mprog build -p .` also publishes the application to `compilerOptions.outDir`. For `mprog expand src/app.ts` (or `build` / `check` with a source path), TypeScript selects the file’s default project, as in the editor. An inferred or excluded file is not silently compiled with another project’s settings. Choose a config explicitly, or use `mprog build standalone.ts --root .` for the closed-input profile. Only that profile accepts a CLI `--out-dir`. The in-memory `compileProject({ entry, files })` API stays closed.
 
-Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
-
-```json
-{ "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }] }
-```
+For an existing workspace, add the `contentMappers` setting shown above at
+the top level of your `tsconfig.json`, retaining your compatible native options
+and include globs.
 
 Use a dedicated output directory inside the config’s directory, with no dot-prefixed path components below it. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds currently give diagnostics rather than partial output. The [native source-map design](docs/design/source-maps.md) covers transformed publications; validation-only builds and expansion still work with map options, and declaration-only builds ignore JavaScript map options. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 

@@ -62,6 +62,7 @@ function callableFacts(
 }
 
 interface Site {
+  readonly scalarBase?: readonly string[];
   readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
@@ -72,6 +73,23 @@ interface Site {
   readonly label: string;
   readonly atoms: readonly Atom[];
 }
+/** Only the donor may offer a base-type alternative; a narrower observation
+ * at the destination cannot offer its own widening and thereby self-certify. */
+function matchesFacts(expected: Site, observed: CaptureFacts | undefined | false): boolean {
+  if (!observed || observed.unavailable || expected.unavailable) {
+    return false;
+  }
+  const match = (atoms: readonly Atom[]) =>
+    observed.atoms.length === atoms.length &&
+    observed.atoms.every((a, i) => {
+      const b = atoms[i];
+      return typeof a === "string" || typeof b === "string"
+        ? a === b
+        : a.relative === b.relative && a.kind === b.kind;
+    });
+  return match(expected.atoms) || (!!expected.scalarBase && match(expected.scalarBase));
+}
+
 interface FileState {
   spans: Span[];
   sites: Site[];
@@ -535,19 +553,7 @@ export class CaptureLedger {
         (site.callable
           ? callableFacts(node, checker, anchor)
           : inspectCapture(node, checker, anchor, site.query));
-      if (
-        unavailable ||
-        site.unavailable ||
-        !observed ||
-        observed.unavailable ||
-        observed.atoms.length !== site.atoms.length ||
-        observed.atoms.some((a, i) => {
-          const b = site.atoms[i];
-          return typeof a === "string" || typeof b === "string"
-            ? a !== b
-            : a.relative !== b.relative || a.kind !== b.kind;
-        })
-      ) {
+      if (unavailable || !matchesFacts(site, observed)) {
         return false;
       }
     }
@@ -585,13 +591,7 @@ export class CaptureLedger {
       }
       const observed =
         node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
-      if (
-        site.unavailable ||
-        !observed ||
-        observed.unavailable ||
-        observed.atoms.length !== site.atoms.length ||
-        observed.atoms.some((a, i) => a !== site.atoms[i])
-      ) {
+      if (!matchesFacts(site, observed)) {
         const loc = this.origin(file, site.start);
         const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
         if (site.unavailable || observed?.unavailable) {

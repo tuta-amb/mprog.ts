@@ -541,3 +541,21 @@ test("an inferred array literal retains its actual global Array owner, not a loc
     );
   }
 });
+
+test("primitive property captures offer their native base only in the donor direction", () => {
+  const declarations = `export {};
+    declare function broad(v:{xs:number}):void;declare function exact(v:{xs:1}):void;`;
+  relocate(
+    declarations + "declare function mark(x:{xs:1}):void;mark({xs:1});",
+    `[broad(${hole}),exact(${hole})]`,
+  );
+  assert.throws(
+    () =>
+      relocate(
+        declarations + "declare function mark(x:{xs:number}):void;mark({xs:1});",
+        `[broad(${hole}),exact(${hole})]`,
+      ),
+    /Captured .*property.*changed when moved/iu,
+    "a second copy cannot prove narrowing with its own wider alternative",
+  );
+});
