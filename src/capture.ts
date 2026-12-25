@@ -242,6 +242,7 @@ export class CaptureLedger {
       ...(retainedContexts.length ? { retainedContexts: Object.freeze(retainedContexts) } : {}),
     });
     const sites: Site[] = [];
+    const shapes: Site[] = [];
     const anchor = (node: ts.Node): Atom => {
       if (
         node.getSourceFile() === expression.getSourceFile() &&
@@ -261,7 +262,9 @@ export class CaptureLedger {
         node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
       }
       if (facts) {
-        sites.push({
+        // Keep a binding, selected signature or return diagnostic ahead of
+        // the more general shape failure it can cause on the same syntax.
+        (ts.isArrayLiteralExpression(node) ? shapes : sites).push({
           start: node.getStart() - start,
           end: node.end - start,
           // Value `this` is a ThisKeyword; the same receiver in a type
@@ -277,6 +280,7 @@ export class CaptureLedger {
       }
     }
     walk(expression);
+    sites.push(...shapes);
     this.#caps.set(token, { sites, spans: slice(this.#file(file).spans, start, expression.end) });
     return token;
   }

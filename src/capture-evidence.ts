@@ -18,6 +18,22 @@ export type CaptureFacts = { label: string; atoms: Atom[]; unavailable?: true };
 
 export class UnprovedCaptureType extends Error {}
 
+/** A missing native observation may be held or discarded, never certified
+ * by observing the same failure again. Preserve unrelated compiler errors. */
+function latentFacts(label: string, observe: () => Atom[] | undefined): CaptureFacts {
+  try {
+    const atoms = observe();
+    if (atoms) {
+      return { label, atoms };
+    }
+  } catch (error) {
+    if (!(error instanceof UnprovedCaptureType)) {
+      throw error;
+    }
+  }
+  return { label, atoms: [], unavailable: true };
+}
+
 function symbolFacts(symbol: NativeSymbol | undefined, anchor: Anchor): Atom[] {
   if (!symbol) {
     return ["unresolved"];
@@ -339,6 +355,19 @@ export function inspectCapture(
   // Native array and tuple syntax has an implicit declaration owner even
   // though there is no authored identifier to capture. Preserve that owner
   // across private peer snapshots as well as actual copied type syntax.
+  if (!typeQuery && ts.isArrayLiteralExpression(n)) {
+    const type = checker.getTypeAtLocation(n);
+    // An unbounded array cannot acquire a fixed tuple shape simply because
+    // its bytes moved. This is one-way: already-fixed tuples may widen, and
+    // legal covariance does not require the element types to be identical.
+    if (!checker.isArrayType(type) || checker.isTupleType(type)) {
+      return;
+    }
+    return latentFacts("unbounded array literal's native owner or shape", () => {
+      const owner = type.isTypeReference() ? type.getTarget().getSymbol() : undefined;
+      return owner?.declarations.length ? symbolFacts(owner, anchor) : undefined;
+    });
+  }
   if (ts.isArrayTypeNode(n) || ts.isTupleTypeNode(n)) {
     const type = checker.getTypeFromTypeNode(n);
     if (type.isTypeReference()) {
@@ -398,24 +427,14 @@ export function inspectCapture(
   // return (including a predicate) may have gained a different contextual type.
   // An explicitly typed return already has ordinary source binding evidence.
   if (!typeQuery && capturedReturnSite(n)) {
-    const label = "nested function's inferred return or narrowing";
-    const signature = checker.getSignatureFromDeclaration(n);
-    try {
-      if (
-        signature.declaration?.resolve() === n &&
+    return latentFacts("nested function's inferred return or narrowing", () => {
+      const signature = checker.getSignatureFromDeclaration(n);
+      return signature.declaration?.resolve() === n &&
         !checker.isUnknownSignature(signature) &&
         !checker.getReturnTypeOfSignature(signature).isErrorType()
-      ) {
-        return { label, atoms: signatureResultFacts(signature, checker, anchor) };
-      }
-    } catch (error) {
-      if (!(error instanceof UnprovedCaptureType)) {
-        throw error;
-      }
-    }
-    // A dropped fragment must not fail because its native observation was
-    // unbounded. This marker can never prove a surviving copy, not even itself.
-    return { label, atoms: [], unavailable: true };
+        ? signatureResultFacts(signature, checker, anchor)
+        : undefined;
+    });
   }
   if (
     ts.isParameterDeclaration(n) &&
