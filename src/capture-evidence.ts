@@ -516,6 +516,15 @@ export function inspectCapture(
     }
     return { label: "implicit native array/tuple owner", atoms: ["unresolved"] };
   }
+  if (ts.isTypeQueryNode(n)) {
+    // The value binding may remain the very same declaration even when the
+    // checker selects a different flow-sensitive type for an authored query.
+    // Preserve that native selection as well as its ordinary child bindings.
+    return latentFacts("native type query", () => {
+      const type = checker.getTypeFromTypeNode(n);
+      return type.isErrorType() ? undefined : typeFacts(type, checker, anchor);
+    });
+  }
   if (ts.isImportTypeNode(n)) {
     return {
       label: "native import type",

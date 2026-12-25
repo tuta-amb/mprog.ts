@@ -285,9 +285,9 @@ export class CaptureLedger {
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
       const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
-      const deferred = capturedReturnSite(node);
+      const deferred = capturedReturnSite(node) || ts.isTypeQueryNode(node);
       if (deferred) {
-        node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
+        node.forEachChild(walk); // Report existing lexical/parameter facts before selected types.
       }
       if (facts) {
         // Keep a binding, selected signature or return diagnostic ahead of
