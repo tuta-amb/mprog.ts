@@ -2,8 +2,8 @@
  * syntax formal can justify. No member access, overload or inferred generic
  * selection can be certified by a singleton's return compatibility. */
 import * as ast from "typescript/ast";
-import { type Checker, type Signature, SignatureKind, type Type } from "typescript/sync";
-import { retainsTypeIdentity } from "./compiler-result.ts";
+import { type Checker, type Signature, SignatureKind, type Type, TypeFlags } from "typescript/sync";
+import { retainsConstructionIdentity, retainsTypeIdentity } from "./compiler-result.ts";
 import { type BuilderId, builderReference } from "./host-calls.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
 
@@ -97,6 +97,56 @@ export function sameInputs(checker: Checker, actual: Signature, formal: Signatur
         same(checker.getParameterType(actual, i), checker.getParameterType(formal, i))
       );
     })
+  );
+}
+
+/** An empty array expression can infer a native noncanonical Never leaf.
+ * Only a genuine inline callable's simple array return may use the existing
+ * construction proof for that leaf. Never promote a tuple to an array, or
+ * relax a callable's parameters, nominal identity or other exposed members. */
+export function sameInferredEmptyReturn(
+  checker: Checker,
+  actual: Type,
+  printed: Type,
+  site: ast.Node,
+) {
+  const a = concreteSignature(checker, actual);
+  const b = concreteSignature(checker, printed);
+  if (
+    !a ||
+    !b ||
+    actual.getAliasSymbol() ||
+    printed.getAliasSymbol() ||
+    checker.getPropertiesOfType(actual).length ||
+    checker.getPropertiesOfType(printed).length ||
+    checker.getIndexInfosOfType(actual).length ||
+    checker.getIndexInfosOfType(printed).length ||
+    checker.getSignaturesOfType(actual, SignatureKind.Construct).length ||
+    checker.getSignaturesOfType(printed, SignatureKind.Construct).length
+  ) {
+    return false;
+  }
+  const left = checker.getReturnTypeOfSignature(a);
+  const right = checker.getReturnTypeOfSignature(b);
+  if (
+    !left.isTypeReference() ||
+    !right.isTypeReference() ||
+    !checker.isArrayType(left) ||
+    !checker.isArrayType(right) ||
+    left.getAliasSymbol() ||
+    right.getAliasSymbol() ||
+    left.getTarget().id !== right.getTarget().id
+  ) {
+    return false;
+  }
+  const element = checker.getTypeArguments(left)[0];
+  const bottom = checker.getNeverType();
+  return (
+    element?.flags === TypeFlags.Never &&
+    element.id !== bottom.id &&
+    checker.getTypeArguments(right)[0]?.id === bottom.id &&
+    sameInputs(checker, a, b, site) &&
+    retainsConstructionIdentity(checker, actual, printed, site, "callee")
   );
 }
 

@@ -255,17 +255,25 @@ that changed signature.
 
 Only a genuine direct captured arrow/function expression (possibly enclosed
 in native transparent parentheses) may carry this separate caller evidence.
-Reacquire its actual type, contextual type and selected formal type at the
-unchanged original call, requiring native identity of all three. If they do
-not agree, do not invent a witness or change ordinary capture behavior. Bind
-a native type-node candidate to the original argument ordinal in the private
-checker using the ordinary type-occurrence proof and capture ledger. A live
+Read the argument's actual native callable type at the unchanged original
+application. Its formal may be generic, `unknown`, `any`, or a broader
+callable; the formal does not replace the type of the syntax. TypeScript
+can, for example, accept `() => number` under `() => void`. Keeping that
+actual return is not authority to discard it. Bind the candidate against
+the exact original argument ordinal in a private native peer, and keep the
+resulting declaration-binding receipt with the captured value rather than
+consulting a later macro's arguments. If no candidate can be certified,
+remember the obligation; fail only if that capture is actually emitted. A live
 captured fragment may then try its exact original bytes bare or within an
 erased native callable boundary. Independently check the actual uncast
 function is assignable to its authenticated callable type and that the
 outward native callable and selected signatures retain that type. Keep the
 ordinary lexical and contextual parameter capture evidence. Discarded
-syntax never forces an unavailable witness.
+syntax never forces an unavailable witness. For a direct callback returning
+an empty array, TS can print the inferred internal `never` element as
+canonical `never`; only the original native Array target and unchanged
+callable shape certify that spelling. An empty tuple `[]` is not the same
+return type as `never[]`.
 
 This is not an author-side C. Do not wrap identifier/member references, add
 a runtime identity helper, or make an exception for arbitrary unreachable

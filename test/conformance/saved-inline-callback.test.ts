@@ -47,3 +47,83 @@ test("replay cannot retarget a saved callback's contextual type to a same-shaped
   assert.equal(built.status, 1, built.stdout);
   assert.match(built.stderr, /cannot reify|changed.*native declaration bindings/iu);
 });
+
+const emptyMacro = `${meta}
+  export function retain(fn:Quote<()=>unknown>):Quote<()=>never[]>{return fn as Quote<()=>never[]>}
+`;
+
+test("an inline callback's genuinely inferred empty array stays never[], not an empty tuple", (t) => {
+  const app = buildFixture(t, {
+    "macros.tmacro": emptyMacro,
+    "main.ts": `import {retain} from "./macros.tmacro" with {type:"macro"};
+      const fn=retain(()=>[]), values=fn();
+      const checked:never[]=values;
+      // @ts-expect-error An array of never is not a zero-length tuple.
+      const wrong:[]=values; console.log(checked.length,wrong.length);`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "0 0");
+});
+
+// The formal may describe a broad return, no callable at all, or a generic.
+// None of those descriptions is a replacement for the argument's native type.
+for (const [generic, formal] of [
+  ["", "()=>unknown"],
+  ["", "()=>never[]"],
+  ["", "()=>unknown[]"],
+  ["", "()=>number[]"],
+  ["", "()=>void"],
+  ["", "unknown"],
+  ["", "any"],
+  ["<T>", "T"],
+]) {
+  test(`a captured callback's inferred empty array cannot become a tuple under Quote<${formal}>`, (t) => {
+    const app = buildFixture(t, {
+      "macros.tmacro": `${meta}
+        export function retarget${generic}(fn:Quote<${formal}>):Quote<()=>[]>{
+          return fn as unknown as Quote<()=>[]>
+        }`,
+      "main.ts":
+        'import {retarget} from "./macros.tmacro" with {type:"macro"};export const fn=retarget(()=>[]);',
+    });
+    const built = app.build();
+    assert.equal(built.status, 1, built.stdout);
+    assert.match(built.stderr, /not assignable|TS2352/iu);
+  });
+}
+
+const secretMacros = `${meta}
+  let held:Quote<unknown>|undefined;
+  export function stash<T>(_seed:Quote<T>,fn:Quote<()=>T>):Quote<number>{held=fn;return quote{42}}
+  export function replay():Quote<unknown>{if(!held)throw Error("not saved");return held}
+`;
+const secretFiles = {
+  "macros.tmacro": secretMacros,
+  "secret.ts":
+    "class Hidden{private brand=1;value=42}export function get():Hidden{return new Hidden()}",
+  "a-donor.ts": `import {stash} from "./macros.tmacro" with {type:"macro"};
+    import {get} from "./secret.ts";
+    const h=get(); export const parked=stash(h,()=>h);`,
+};
+
+test("an inaccessible inline type can stay dormant without forcing its receipt", (t) => {
+  const app = buildFixture(t, {
+    ...secretFiles,
+    "main.ts": 'import {parked} from "./a-donor.ts";console.log(parked);',
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "42");
+});
+
+test("a surviving uncertifiable inline reports its original argument rather than dropping proof", (t) => {
+  const app = buildFixture(t, {
+    ...secretFiles,
+    "main.ts":
+      'import {parked} from "./a-donor.ts";import {replay} from "./macros.tmacro" with {type:"macro"};console.log(parked,replay());',
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /a-donor\.ts:3:\d+: cannot certify.*inline/iu);
+});
