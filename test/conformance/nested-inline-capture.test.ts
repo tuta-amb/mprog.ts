@@ -65,3 +65,27 @@ for (const used of [false, true]) {
     }
   });
 }
+
+for (const [label, result] of [
+  ["preserved", "never[]"],
+  ["retargeted", "[]"],
+]) {
+  test(`a ${label} object-literal method keeps its own native inferred result`, (t) => {
+    const app = buildFixture(t, {
+      "ops.tmacro": `import type {Quote} from "mprog.ts/meta";
+        export function use(x:Quote<{f(v:number):unknown}>):Quote<{f(v:number):${result}}>{
+          return x as unknown as Quote<{f(v:number):${result}}>
+        }`,
+      "main.ts": `import {use} from "./ops.tmacro" with {type:"macro"};
+        const obj=use({f(v){void v;return []}});console.log(obj.f(0).length);`,
+    });
+    const built = app.build();
+    if (label === "preserved") {
+      assert.equal(built.status, 0, built.stderr);
+      assert.equal(app.app().stdout.trim(), "0");
+    } else {
+      assert.equal(built.status, 1, built.stdout);
+      assert.match(built.stderr, /main\.ts:2:\d+: Captured .*return.*changed when moved/iu);
+    }
+  });
+}

@@ -287,8 +287,27 @@ argument and does not receive an erased wrapper. Preserve its own native
 inferred return and type predicate by its original source range, just as for
 its contextual parameters and selected overloads. When the surrounding
 conditional, comma expression or invocation moves, recheck those observations
-at each surviving insertion. A matching runtime value is not evidence for a
-changed native signature; discarded syntax still imposes no surviving proof.
+at each surviving insertion. A shorthand method in an object literal can receive the same native contextual return as an arrow-valued property and receives the same observation, never an expression wrapper. A matching runtime value is not evidence for a changed native signature; discarded syntax still imposes no surviving proof.
+
+An ordinary captured array literal can also receive tuple context after a
+move. If its original native type was an unbounded Array, require the actual
+literal at insertion to retain its native Array declaration owner; a tuple
+does not satisfy that shape obligation. This is not element-type identity:
+`(1|2)[]` may widen to `number[]`, and already fixed tuples may widen to
+arrays. Other native assignment, binding and selected-overload checks remain.
+
+
+Likewise, a directly authored primitive literal property in a captured object
+can acquire an unintended narrower native property type when the object moves.
+Authenticate the actual selected property's single declaration in both native
+revisions; the initializer's literal alone is not the property's type. Only a
+genuine intrinsic scalar property may keep its original native type or widen
+to the original literal's native scalar base. Ordinary shorthand, computed
+keys, user aliases and nonliteral initializers do not acquire this special
+evidence. An overwritten property is not the selected member. The proof is
+directional, retains the original source location, and cannot infer a new
+property type at a replayed macro call.
+
 
 ## Direct captured callable return covariance
 

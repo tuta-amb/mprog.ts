@@ -3,7 +3,13 @@
  * No native AST/checker object survives the snapshot that produced evidence. */
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
-import { type Atom, type CaptureFacts, inspectCapture, typeFacts } from "./capture-evidence.ts";
+import {
+  type Atom,
+  type CaptureFacts,
+  capturedReturnSite,
+  inspectCapture,
+  typeFacts,
+} from "./capture-evidence.ts";
 import {
   type CapturedExpression,
   type CaptureOccurrence,
@@ -54,6 +60,7 @@ function callableFacts(
 }
 
 interface Site {
+  readonly scalarBase?: readonly string[];
   readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
@@ -64,6 +71,23 @@ interface Site {
   readonly label: string;
   readonly atoms: readonly Atom[];
 }
+/** Only the donor may offer a base-type alternative; a narrower observation
+ * at the destination cannot offer its own widening and thereby self-certify. */
+function matchesFacts(expected: Site, observed: CaptureFacts | undefined | false): boolean {
+  if (!observed || observed.unavailable || expected.unavailable) {
+    return false;
+  }
+  const match = (atoms: readonly Atom[]) =>
+    observed.atoms.length === atoms.length &&
+    observed.atoms.every((a, i) => {
+      const b = atoms[i];
+      return typeof a === "string" || typeof b === "string"
+        ? a === b
+        : a.relative === b.relative && a.kind === b.kind;
+    });
+  return match(expected.atoms) || (!!expected.scalarBase && match(expected.scalarBase));
+}
+
 interface FileState {
   spans: Span[];
   sites: Site[];
@@ -236,6 +260,7 @@ export class CaptureLedger {
       ...(retainedContexts.length ? { retainedContexts: Object.freeze(retainedContexts) } : {}),
     });
     const sites: Site[] = [];
+    const shapes: Site[] = [];
     const anchor = (node: ts.Node): Atom => {
       if (
         node.getSourceFile() === expression.getSourceFile() &&
@@ -250,12 +275,14 @@ export class CaptureLedger {
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
       const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
-      const deferred = ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+      const deferred = capturedReturnSite(node);
       if (deferred) {
         node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
       }
       if (facts) {
-        sites.push({
+        // Keep a binding, selected signature or return diagnostic ahead of
+        // the more general shape failure it can cause on the same syntax.
+        (ts.isArrayLiteralExpression(node) ? shapes : sites).push({
           start: node.getStart() - start,
           end: node.end - start,
           // Value `this` is a ThisKeyword; the same receiver in a type
@@ -271,6 +298,7 @@ export class CaptureLedger {
       }
     }
     walk(expression);
+    sites.push(...shapes);
     this.#caps.set(token, { sites, spans: slice(this.#file(file).spans, start, expression.end) });
     return token;
   }
@@ -488,19 +516,7 @@ export class CaptureLedger {
         (site.callable
           ? callableFacts(node, checker, anchor)
           : inspectCapture(node, checker, anchor, site.query));
-      if (
-        unavailable ||
-        site.unavailable ||
-        !observed ||
-        observed.unavailable ||
-        observed.atoms.length !== site.atoms.length ||
-        observed.atoms.some((a, i) => {
-          const b = site.atoms[i];
-          return typeof a === "string" || typeof b === "string"
-            ? a !== b
-            : a.relative !== b.relative || a.kind !== b.kind;
-        })
-      ) {
+      if (unavailable || !matchesFacts(site, observed)) {
         return false;
       }
     }
@@ -538,13 +554,7 @@ export class CaptureLedger {
       }
       const observed =
         node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
-      if (
-        site.unavailable ||
-        !observed ||
-        observed.unavailable ||
-        observed.atoms.length !== site.atoms.length ||
-        observed.atoms.some((a, i) => a !== site.atoms[i])
-      ) {
+      if (!matchesFacts(site, observed)) {
         const loc = this.origin(file, site.start);
         const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
         if (site.unavailable || observed?.unavailable) {

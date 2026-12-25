@@ -449,3 +449,68 @@ test("original capture authority distinguishes identical bytes, forged tokens an
   assert.equal(ledger.origin("app.ts", offset).offset, offset);
   assert.equal(matches(offset), false);
 });
+
+test("an inferred array literal retains its actual global Array owner, not a local spelling", () => {
+  const sourceText = "export {}; const numbers:number[]=[1];";
+  const extra = "/array-owner.d.ts";
+  using api = new API();
+  const ledger = new CaptureLedger();
+  const open = (ambient: string) =>
+    api.createSnapshot({
+      fileSystem: createProjectFileSystem([
+        [name, sourceText],
+        [extra, ambient],
+      ]),
+      createPrograms: [
+        {
+          rootFiles: [name, extra],
+          compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+        },
+      ],
+    });
+  using before = open("export {};");
+  const original = firstProject(before);
+  const source = requireSourceFile(original.program, name);
+  ledger.verify("app.ts", source, original.checker);
+  const from = sourceText.indexOf("[1]");
+  const node = ts.getTokenAtPosition(source, from).parent;
+  assert.ok(ts.isArrayLiteralExpression(node));
+  const capture = ledger.capture("app.ts", node, original.checker);
+  const occurrence = { capture, start: from, end: from + 3 };
+  const anchor = (n: ts.Node) => ledger.declarationId(n);
+  for (const [ambient, valid] of [
+    ["export {}; interface Array<T>{local:T}", true],
+    ["export {}; declare global { interface Array<T>{readonly marker:true} }", false],
+  ] as const) {
+    using after = open(ambient);
+    const project = firstProject(after);
+    assert.deepEqual(project.program.getSemanticDiagnostics(), []);
+    assert.equal(
+      ledger.verifyPeer(
+        occurrence,
+        requireSourceFile(project.program, name),
+        project.checker,
+        anchor,
+      ),
+      valid,
+    );
+  }
+});
+
+test("primitive property captures offer their native base only in the donor direction", () => {
+  const declarations = `export {};
+    declare function broad(v:{xs:number}):void;declare function exact(v:{xs:1}):void;`;
+  relocate(
+    declarations + "declare function mark(x:{xs:1}):void;mark({xs:1});",
+    `[broad(${hole}),exact(${hole})]`,
+  );
+  assert.throws(
+    () =>
+      relocate(
+        declarations + "declare function mark(x:{xs:number}):void;mark({xs:1});",
+        `[broad(${hole}),exact(${hole})]`,
+      ),
+    /Captured .*property.*changed when moved/iu,
+    "a second copy cannot prove narrowing with its own wider alternative",
+  );
+});
