@@ -244,6 +244,33 @@ export class CaptureLedger {
     return token;
   }
 
+  /** The checked macro argument is still present in this ledger while the
+   * candidate runs in a private overlay. Diagnostic origin survives copying,
+   * so compare the entire ordered birth/byte interval, not just its text. */
+  matchesOriginal(capture: CapturedExpression, file: string, start: number, end: number): boolean {
+    const stored = this.#caps.get(capture);
+    if (
+      !stored ||
+      stored.peerOnly ||
+      start < 0 ||
+      end <= start ||
+      end - start !== capture.text.length
+    ) {
+      return false;
+    }
+    const spans = slice(this.#file(file).spans, start, end);
+    return (
+      spans.length > 0 &&
+      spans.length === stored.spans.length &&
+      spans.every((s, i) => {
+        const original = stored.spans[i];
+        return (
+          s.birth === original.birth && s.byte === original.byte && s.length === original.length
+        );
+      })
+    );
+  }
+
   apply(file: string, edits: readonly CaptureEdit[]): void {
     if (!edits.length) {
       return;
