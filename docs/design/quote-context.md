@@ -255,17 +255,23 @@ that changed signature.
 
 Only a genuine direct captured arrow/function expression (possibly enclosed
 in native transparent parentheses) may carry this separate caller evidence.
-Reacquire its actual type, contextual type and selected formal type at the
-unchanged original call, requiring native identity of all three. If they do
-not agree, do not invent a witness or change ordinary capture behavior. Bind
-a native type-node candidate to the original argument ordinal in the private
-checker using the ordinary type-occurrence proof and capture ledger. A live
-captured fragment may then try its exact original bytes bare or within an
-erased native callable boundary. Independently check the actual uncast
-function is assignable to its authenticated callable type and that the
-outward native callable and selected signatures retain that type. Keep the
-ordinary lexical and contextual parameter capture evidence. Discarded
-syntax never forces an unavailable witness.
+Reacquire the literal's actual native callable at the unchanged original
+application, independently of the selected formal. A `Quote<unknown>`,
+`Quote<any>` or generic syntax formal does not erase this obligation. Bind
+and verify a native type-node candidate while that argument ordinal and
+its declarations still exist; replay checks the saved receipt, not a fresh
+argument at the use site. If the type cannot be certified, a surviving use
+is an error at the original argument. A discarded capture remains inert.
+
+A live captured fragment may try its exact original bytes bare or within
+an erased native callable boundary. Independently check that the uncast
+function is assignable to its authenticated callable type and that its
+outward native type and selected signatures retain that type. For a
+simple array-returning callable, native empty-array inference may differ
+from the spelling of `never[]` only in its implicit Never element; require
+the same native array target, exact callable inputs and native construction
+proof. An empty tuple is not such an array. Ordinary lexical, contextual
+parameter and callee-selection proofs still apply.
 
 This is not an author-side C. Do not wrap identifier/member references, add
 a runtime identity helper, or make an exception for arbitrary unreachable

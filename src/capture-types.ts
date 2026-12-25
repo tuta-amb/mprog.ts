@@ -8,7 +8,9 @@ import type { ContextBoundary } from "./context-render.ts";
  * References and member calls never receive this value-only boundary. */
 export interface InlineCallableWitness {
   readonly at: string;
-  readonly recipe: import("./type-recipe.ts").TypeRecipe;
+  /** A genuine obligation outlives an unavailable portable spelling. Only
+   * a surviving use needs this receipt; dropping the value is inert. */
+  readonly recipe?: import("./type-recipe.ts").TypeRecipe;
 }
 export interface CapturedExpression {
   readonly text: string;

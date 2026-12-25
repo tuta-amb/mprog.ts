@@ -16,7 +16,12 @@ import {
   offsetRetainedContext,
   type RetainedQuoteContext,
 } from "./capture-types.ts";
-import { type CapturedFormal, concreteSignature, unwrap } from "./captured-callable.ts";
+import {
+  type CapturedFormal,
+  concreteSignature,
+  sameInferredEmptyReturn,
+  unwrap,
+} from "./captured-callable.ts";
 import { callAt, unsuppressedText } from "./compiler-proof.ts";
 import { retainsCallableIdentity, retainsTypeIdentity } from "./compiler-result.ts";
 import type { ContextBoundary, ContextTypeRange } from "./context-render.ts";
@@ -430,7 +435,7 @@ export function verifyQuoteContexts(
     });
     if (
       !actual ||
-      (ast.isAsExpression(target) && !actual.capture.inlineCallable) ||
+      (ast.isAsExpression(target) && !actual.capture.inlineCallable?.recipe) ||
       !origin.ledger.matchesOriginal(actual.capture, invocation.file, start, end)
     ) {
       return false;
@@ -577,7 +582,8 @@ export function verifyQuoteContexts(
         // A synthesized receiver/reference can never earn the inline escape.
         outwardIdentity =
           (ast.isArrowFunction(fn) || ast.isFunctionExpression(fn)) &&
-          retainsCallableIdentity(checker, wanted, outward, whole);
+          (retainsCallableIdentity(checker, wanted, outward, whole) ||
+            sameInferredEmptyReturn(checker, outward, wanted, whole));
       }
       if (
         actual.isErrorType() ||
