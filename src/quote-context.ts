@@ -14,6 +14,7 @@ import {
   SignatureKind,
   SymbolFlags,
   type Type,
+  TypeFlags,
 } from "typescript/sync";
 import { insertionPlan } from "./author-peer-transport.ts";
 import type { CaptureOccurrence } from "./capture-types.ts";
@@ -32,6 +33,11 @@ import {
 } from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
 import type { AmbientRootBinding } from "./context-ambient-root.ts";
+import {
+  authorRuntimeQuery,
+  type ContextRuntimeValue,
+  runtimeValues,
+} from "./context-runtime-value.ts";
 import { contextTypeHoles } from "./context-type-holes.ts";
 import type { HostAuthorPeer, HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
@@ -48,6 +54,7 @@ export interface ContextBinding {
   readonly declarations: readonly string[];
   readonly localOwner?: number;
   readonly ambientRoot?: AmbientRootBinding;
+  readonly runtime?: ContextRuntimeValue;
 }
 export interface ContextRecipe {
   readonly text: string;
@@ -312,6 +319,10 @@ export function nativeRootClass(
   }
   return "instance";
 }
+function quoteOperand(call: ast.CallExpression) {
+  const thunk = call.arguments[0];
+  return thunk && ast.isArrowFunction(thunk) && !ast.isBlock(thunk.body) ? thunk.body : undefined;
+}
 function rootClass(project: AuthorView, call: ast.CallExpression, types: { C?: Type; I: Type }) {
   const body = call.arguments[0];
   const c = project.checker;
@@ -435,6 +446,7 @@ function certifyRecipe(
   localOwner?: (declaration: ast.Node) => number | undefined,
   inaccessible?: (declaration: ast.Node) => void,
   typeHole?: (reference: ast.TypeReferenceNode) => number | undefined,
+  runtime?: readonly ContextRuntimeValue[],
 ): ContextRecipe | undefined {
   const c = project.checker;
   const start = node.getStart();
@@ -496,6 +508,14 @@ function certifyRecipe(
             }
             bindings.push({ ...range, kind: n.kind, declarations: [], localOwner: owner });
           } else {
+            const imported =
+              runtime &&
+              ast.isIdentifier(n) &&
+              authorRuntimeQuery(c, quoteOperand(site), node, n, runtime);
+            if (imported) {
+              bindings.push({ ...range, kind: n.kind, declarations: [], runtime: imported });
+              return;
+            }
             const anchors = external.map((d) => d && globalDeclaration(project.program, d));
             if (anchors.some((a) => !a)) {
               const ambientRoot = external.length === 1 && project.ambientRoot?.(n);
@@ -656,6 +676,7 @@ function observationRole(
 
 interface Candidate {
   readonly text: string;
+  alternative?: Candidate;
   readonly actual: (
     project: AuthorView,
     call: ast.CallExpression,
@@ -664,6 +685,12 @@ interface Candidate {
   readonly role: ConstructionRole;
   readonly at?: number;
   alias: string;
+}
+function spellings(candidate?: Candidate): Candidate[] {
+  if (!candidate) {
+    return [];
+  }
+  return candidate.alternative ? [candidate, candidate.alternative] : [candidate];
 }
 /** The native node builder encodes overflowing number literal types as
  * NumericLiteral("Infinity"), which is not a valid source numeric spelling.
@@ -682,12 +709,58 @@ function payloadSite(t: Type, call: ast.CallExpression) {
     ? call
     : undefined;
 }
-function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node) {
-  let node = checker.typeToTypeNode(
-    t,
-    site,
-    NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
-  );
+const contextPrintFlags = NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias;
+
+// In a lexical scope TS can keep an ambient return alias even when the
+// checked signature returns the canonical primitive literal itself. Try the
+// whole detached native callable as a second spelling, never as evidence.
+function detachedLiteralCallee(checker: Checker, t: Type, node: ast.TypeNode, site: ast.Node) {
+  if (!ast.isFunctionTypeNode(node) || !ast.isTypeReferenceNode(node.type)) {
+    return;
+  }
+  const selected = ast.isCallExpression(site) && directSelection(checker, site);
+  if (!selected) {
+    return;
+  }
+  const result = checker.getReturnTypeOfSignature(selected);
+  if (
+    !result.isLiteralType() ||
+    (result.flags & ~TypeFlags.Literal) !== 0 ||
+    result.getRegularType()?.id !== result.id ||
+    result.getSymbol() ||
+    result.getAliasSymbol()
+  ) {
+    return;
+  }
+  const other = checker.typeToTypeNode(t, undefined, contextPrintFlags);
+  return other && ast.isFunctionTypeNode(other) && ast.isLiteralTypeNode(other.type)
+    ? other
+    : undefined;
+}
+// Even inside a type argument, the configured peer's SourceFile.imports
+// records a literal module specifier as a new occurrence. An impossible
+// private annotation must not change that graph for an unrelated quote.
+function addsImport(n: ast.Node): true | undefined {
+  if (
+    ast.isImportTypeNode(n) &&
+    ast.isLiteralTypeNode(n.argument) &&
+    (ast.isStringLiteral(n.argument.literal) ||
+      ast.isNoSubstitutionTemplateLiteral(n.argument.literal))
+  ) {
+    return true;
+  }
+  return n.forEachChild(addsImport);
+}
+function printCandidate(
+  api: API,
+  checker: Checker,
+  t: Type,
+  role: ConstructionRole,
+  configured: boolean,
+  site?: ast.Node,
+  flags = 0,
+) {
+  let node = checker.typeToTypeNode(t, site, contextPrintFlags | flags);
   // Native TS 7.1.2 node builder lacks an empty-tuple spelling for a
   // genuinely inferred tuple target (notably Function.call's [] rest).
   // The native tuple target determines this sole candidate; the bound peer
@@ -703,9 +776,19 @@ function printCandidate(api: API, checker: Checker, t: Type, site?: ast.Node) {
       ? createTypeOperatorNode(ast.SyntaxKind.ReadonlyKeyword, empty)
       : empty;
   }
-  return node && portableTypeRecipe(node)
-    ? api.printer.printNode(overflowLiteral(node)).trim()
-    : undefined;
+  if (!node) {
+    return;
+  }
+  const print = (n: ast.TypeNode) =>
+    portableTypeRecipe(n) && !(configured && addsImport(n))
+      ? api.printer.printNode(overflowLiteral(n)).trim()
+      : undefined;
+  const text = print(node);
+  if (!text) {
+    return;
+  }
+  const other = site && role === "callee" && detachedLiteralCallee(checker, t, node, site);
+  return { text, fallback: other ? print(other) : undefined };
 }
 interface Plan {
   readonly quoteStart: number;
@@ -718,6 +801,7 @@ interface Plan {
   readonly C?: Candidate;
   readonly I?: Candidate;
   readonly rootOnly?: QuoteContext["rootOnly"];
+  readonly runtime?: readonly ContextRuntimeValue[];
   readonly contextTarget: NonNullable<QuoteContext["contextTarget"]>;
   readonly observations: readonly {
     position?: number;
@@ -762,20 +846,32 @@ export function authorQuoteContexts(
     actual: Candidate["actual"],
     role: ConstructionRole = "payload",
     site?: ast.Node,
+    flags?: number,
   ): Candidate | undefined => {
-    const text = printCandidate(api, project.checker, t, site);
+    const printed = printCandidate(
+      api,
+      project.checker,
+      t,
+      role,
+      !!project.configured,
+      site,
+      flags,
+    );
     const at = site && contextPeerInsertion(site);
-    if (site && at === undefined) {
+    if (!printed || (site && at === undefined)) {
       return;
     }
-    if (!text) {
-      return;
-    }
-    let alias: string;
-    do {
-      alias = `$mprog$context${++serial}`;
-    } while (file.text.includes(alias) || reservedNames.has(alias));
-    return { text, actual, alias, role, at };
+    const spelling = (text: string): Candidate => {
+      let alias: string;
+      do {
+        alias = `$mprog$context${++serial}`;
+      } while (file.text.includes(alias) || reservedNames.has(alias));
+      return { text, actual, alias, role, at };
+    };
+    return {
+      ...spelling(printed.text),
+      alternative: printed.fallback ? spelling(printed.fallback) : undefined,
+    };
   };
   for (const quote of unit.projection.quotes) {
     for (const hole of quote.holes) {
@@ -874,6 +970,18 @@ export function authorQuoteContexts(
       undefined,
       payloadSite(types.I, call),
     );
+    const runtime = runtimeValues(
+      quoteOperand(call),
+      project.checker,
+      project.configured?.runtimeImport,
+      location,
+    );
+    if (I && runtime.length) {
+      const named = candidate(types.I, I.actual, I.role, call, NodeBuilderFlags.UseTypeOfFunction);
+      if (named && named.text !== I.text) {
+        I.alternative = named;
+      }
+    }
     const C =
       types.C &&
       candidate(
@@ -1011,6 +1119,7 @@ export function authorQuoteContexts(
       I,
       C,
       rootOnly,
+      runtime,
       contextTarget: types.contextTarget,
       statementSite,
       observations,
@@ -1022,19 +1131,18 @@ export function authorQuoteContexts(
   const edits = new Map<number, string>();
   const inserted = new Map<Candidate, { at: number; nameOffset: number; typeOffset: number }>();
   for (const p of plans) {
-    for (const candidate of [p.C, p.I, ...p.observations.flatMap((o) => o.candidates)]) {
-      if (candidate) {
-        const at = candidate.at ?? p.at;
-        const prior = edits.get(at) ?? "";
-        const head = "\nlet ";
-        const nameOffset = prior.length + head.length;
-        const typeOffset = nameOffset + candidate.alias.length + 3;
-        inserted.set(candidate, { at, nameOffset, typeOffset });
-        edits.set(
-          at,
-          `${prior}${head}${candidate.alias}!: ${candidate.text}; void ${candidate.alias};\n`,
-        );
-      }
+    const witnesses = [p.C, p.I, ...p.observations.flatMap((o) => o.candidates)];
+    for (const candidate of witnesses.flatMap(spellings)) {
+      const at = candidate.at ?? p.at;
+      const prior = edits.get(at) ?? "";
+      const head = "\nlet ";
+      const nameOffset = prior.length + head.length;
+      const typeOffset = nameOffset + candidate.alias.length + 3;
+      inserted.set(candidate, { at, nameOffset, typeOffset });
+      edits.set(
+        at,
+        `${prior}${head}${candidate.alias}!: ${candidate.text}; void ${candidate.alias};\n`,
+      );
     }
   }
   const ordered = [...edits].sort(([a], [b]) => a - b).map(([at, text]) => ({ at, text }));
@@ -1107,20 +1215,42 @@ export function authorQuoteContexts(
         p.dataStart === undefined && quote
           ? contextTypeHoles(peer.checker, f, unit.projection, quote, move)
           : undefined;
-      const verify = (w: Candidate, localOwner?: (d: ast.Node) => number | undefined) => {
-        const alias = insertedDeclaration(w);
-        if (
-          !alias?.type ||
-          diagnostics.some((d) => alias.getStart() <= d.pos && d.end <= alias.end)
-        ) {
-          return;
+      const verify = (primary: Candidate, localOwner?: (d: ast.Node) => number | undefined) => {
+        let hidden: ast.Node | undefined;
+        for (const w of spellings(primary)) {
+          const alias = insertedDeclaration(w);
+          if (
+            !alias?.type ||
+            diagnostics.some((d) => alias.getStart() <= d.pos && d.end <= alias.end)
+          ) {
+            continue;
+          }
+          const actual = w.actual(peer, call, move);
+          const rebound = peer.checker.getTypeFromTypeNode(alias.type);
+          if (
+            !actual ||
+            !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.role)
+          ) {
+            continue;
+          }
+          const recipe = certifyRecipe(
+            peer,
+            alias.type,
+            call,
+            localOwner,
+            (d) => {
+              hidden ??= d;
+            },
+            typeHole,
+            w === p.I?.alternative ? p.runtime : undefined,
+          );
+          if (recipe) {
+            return recipe;
+          }
         }
-        const actual = w.actual(peer, call, move);
-        const rebound = peer.checker.getTypeFromTypeNode(alias.type);
-        if (!actual || !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.role)) {
-          return;
+        if (hidden) {
+          inaccessible(hidden);
         }
-        return certifyRecipe(peer, alias.type, call, localOwner, inaccessible, typeHole);
       };
       const C = p.C && verify(p.C);
       const I = p.I && verify(p.I);
@@ -1293,19 +1423,24 @@ export function renderContextRecipe(
   recipe: ContextRecipe,
   slots: readonly { name: ContextSlot; recipe: TypeRecipe }[],
   owners: ReadonlyMap<number, string> = new Map(),
+  runtimeName?: (value: ContextRuntimeValue) => string | undefined,
 ): RenderedContextRecipe {
   let text = "";
   let pos = 0;
   const types: TypeOccurrence[] = [];
   const occurrences: CaptureOccurrence[] = [];
   const moves: { end: number; delta: number }[] = [];
-  for (const hole of [...recipe.slots, ...(recipe.locals ?? [])].sort(
-    (a, b) => a.start - b.start,
-  )) {
-    if ("owner" in hole) {
-      const name = owners.get(hole.owner);
+  for (const hole of [
+    ...recipe.slots,
+    ...(recipe.locals ?? []),
+    ...recipe.bindings.flatMap((b) =>
+      b.runtime ? [{ start: b.start, end: b.end, runtime: b.runtime }] : [],
+    ),
+  ].sort((a, b) => a.start - b.start)) {
+    if ("owner" in hole || "runtime" in hole) {
+      const name = "runtime" in hole ? runtimeName?.(hole.runtime) : owners.get(hole.owner);
       if (!name || hole.start < pos || hole.end <= hole.start || hole.end > recipe.text.length) {
-        throw new Error("Missing native generated observation owner");
+        throw new Error("Missing native generated observation or runtime query owner");
       }
       text += recipe.text.slice(pos, hole.start) + name;
       moves.push({ end: hole.end, delta: name.length - (hole.end - hole.start) });
@@ -1357,7 +1492,10 @@ export function verifyContextBindings(
   node: ast.TypeNode,
   bindings: readonly ContextBinding[],
   owners: ReadonlyMap<number, ast.Identifier> = new Map(),
-  verifyAmbientRoot?: (n: ast.Node, evidence: AmbientRootBinding) => boolean,
+  evidence: {
+    readonly ambientRoot?: (node: ast.Node, value: AmbientRootBinding) => boolean;
+    readonly runtime?: (node: ast.Node, value: ContextRuntimeValue) => boolean;
+  } = {},
 ): boolean {
   if (checker.getTypeFromTypeNode(node).isErrorType()) {
     return false;
@@ -1373,7 +1511,10 @@ export function verifyContextBindings(
         continue;
       }
       if (b.ambientRoot) {
-        return verifyAmbientRoot?.(n, b.ambientRoot) === true;
+        return evidence.ambientRoot?.(n, b.ambientRoot) === true;
+      }
+      if (b.runtime) {
+        return evidence.runtime?.(n, b.runtime) === true;
       }
       const declarations = symbolDeclarations({ checker, program }, n);
       if (b.localOwner !== undefined) {

@@ -834,6 +834,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
         contexts.push({
           start: context.start,
           end: text.length,
+          ...(meta.I?.bindings.some((b) => b.runtime)
+            ? {
+                runtimeValues: runtimeImports
+                  .filter((r) => r.start >= context.start && r.end <= text.length)
+                  .map((r) => ({ name: text.slice(r.start, r.end), ref: r.ref })),
+              }
+            : {}),
           meta,
           slots: slots.map(({ name, type }) => ({ name, recipe: recipe({ type, at: meta.at }) })),
           observed: context.observed,

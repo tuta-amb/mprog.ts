@@ -479,14 +479,9 @@ test("the genuine configured peer rejects changed bytes at the same ambient decl
       .type;
     assert.ok(probe);
     assert.equal(
-      verifyContextBindings(
-        p.checker,
-        p.program,
-        probe,
-        witness.bindings,
-        new Map(),
-        ambientRootVerifier({ author: session.base, retained: sources }, p),
-      ),
+      verifyContextBindings(p.checker, p.program, probe, witness.bindings, new Map(), {
+        ambientRoot: ambientRootVerifier({ author: session.base, retained: sources }, p),
+      }),
       expected,
     );
   }

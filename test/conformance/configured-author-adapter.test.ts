@@ -33,7 +33,7 @@ test("configured registry binds generic peers before return trivia with inherite
     exports: { ".": { types: "./index.d.ts" } },
   });
   f.write("node_modules/counts/index.d.ts", "export type Count=number;");
-  const key = f.write("src/ops.tmacro", source);
+  const path = f.write("src/ops.tmacro", source);
   const app = f.write(
     "src/app.ts",
     'import {identity,okay} from "./ops.tmacro" with {type:"macro"}; export const value=identity<number>(okay());',
@@ -50,7 +50,8 @@ test("configured registry binds generic peers before return trivia with inherite
   using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { program } = session.base;
   const receipt = observeConfiguredProject(session.base);
-  const canonical = requireSourceFile(program, key);
+  const canonical = requireSourceFile(program, path);
+  const key = canonical.fileName;
   const file = requireSourceFile(program, canonical.supplementalSourceFileNames?.[0] ?? "");
   const returns = file.statements
     .filter(ts.isFunctionDeclaration)
@@ -61,6 +62,7 @@ test("configured registry binds generic peers before return trivia with inherite
   assert.ok(ts.isBlock(body));
   assert.equal(returns[1].pos, body.statements[0].end);
   const { definitions } = discoverApplication(session);
+  assert.equal(definitions.get(key), source);
   let observed = false;
   using registry = createConfiguredMacroRegistry(
     {
@@ -96,7 +98,7 @@ test("configured registry binds generic peers before return trivia with inherite
     assert.deepEqual(codes, [2322]);
   }
   assert.deepEqual(observeConfiguredProject(session.base), receipt);
-  assert.equal(readFileSync(key, "utf8"), source);
+  assert.equal(readFileSync(path, "utf8"), source);
   ok(f.mprog("build", "-p", f.cfg));
   const out = tree(f.path("out"));
   assert.match(out["app.js"].toString(), /42/u);
@@ -118,7 +120,7 @@ test("ordinary native remapping recovers only the suppressed authored diagnostic
     " // @ts-ignore",
     ' return quote{"@ts-ignore"};}',
   ].join("\r\n");
-  const key = f.write("src/ops.tmacro", source);
+  const path = f.write("src/ops.tmacro", source);
   const app = f.write(
     "src/app.ts",
     'import {okay} from "./ops.tmacro" with {type:"macro"}; export const value=okay();',
@@ -126,7 +128,8 @@ test("ordinary native remapping recovers only the suppressed authored diagnostic
   f.write("tsconfig.json", config(["src/app.ts"]));
   using session = openConfiguredProject(f.cfg, [], "author-peers");
   const { program } = session.base;
-  const canonical = requireSourceFile(program, key);
+  const canonical = requireSourceFile(program, path);
+  const key = canonical.fileName;
   const impl = requireSourceFile(program, canonical.supplementalSourceFileNames?.[0] ?? "");
   const receipt = observeConfiguredProject(session.base);
   assert.deepEqual(program.getSemanticDiagnostics(), []);
@@ -143,6 +146,7 @@ test("ordinary native remapping recovers only the suppressed authored diagnostic
     message: "Property 'missing' does not exist on type '{}'.",
   });
   const { definitions } = discoverApplication(session);
+  assert.equal(definitions.get(key), source);
   using registry = createConfiguredMacroRegistry(session, definitions);
   assert.match(
     registry
@@ -152,7 +156,7 @@ test("ordinary native remapping recovers only the suppressed authored diagnostic
   );
   assert.deepEqual(program.getSemanticDiagnostics(), []);
   assert.deepEqual(observeConfiguredProject(session.base), receipt);
-  assert.equal(readFileSync(key, "utf8"), source);
+  assert.equal(readFileSync(path, "utf8"), source);
   using planner = openConfiguredProject(f.cfg, []);
   const plain = requireSourceFile(planner.base.program, impl.fileName);
   assert.throws(() => planner.recoverAuthorDiagnostics(plain), /not enabled/u);
@@ -197,7 +201,7 @@ test("one configured supplement certifies statement, instance, empty, lexical an
     'export function holes<T>():Quote<string>{const a=getTypeArg<T>(), b=getTypeArg<T>();return quote{((_x:~{a}|null,_y:~{b}|null)=>"ok")(null,null)}}',
     'export function kind<T>():Quote<string>{return quote{~{getTypeArg<T>().fields.find(f=>f.name==="x")?.kind ?? "missing"}};}',
   ].join("\n");
-  const key = f.write("src/ops.tmacro", source);
+  const path = f.write("src/ops.tmacro", source);
   f.write(
     "src/app.ts",
     'import {empty} from "./ops.tmacro" with {type:"macro"};export const result=empty();',
@@ -208,7 +212,9 @@ test("one configured supplement certifies statement, instance, empty, lexical an
   );
   using session = openConfiguredProject(f.cfg, [], "author-peers");
   const receipt = observeConfiguredProject(session.base);
+  const key = requireSourceFile(session.base.program, path).fileName;
   const { definitions } = discoverApplication(session);
+  assert.equal(definitions.get(key), source);
   const rows = new Map<number, QuoteContext>();
   using registry = createConfiguredMacroRegistry(
     {

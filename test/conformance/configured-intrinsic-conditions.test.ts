@@ -52,6 +52,50 @@ function project(t: TestContext, intrinsic: string, mapped = false) {
   const build = (...flags: string[]) => f.node(...flags, cli, "build", "-p", f.cfg);
   return { f, configure, output, marks, build };
 }
+test("a private typeof witness for a quoted imported field requires the actual native runtime condition", (t) => {
+  const { f, configure, output, marks, build } = project(t, "node-addons");
+  f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};const pick=()=>-99;export const answer=choose()+0*pick();',
+  );
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";export function choose():Quote<number>{const r=quote{({read:pick})};return quote{~{r}.read()};}',
+  );
+  configure("node-addons");
+  ok(f.native("--noEmit"));
+  ok(build());
+  assert.equal(marks(), "");
+  assert.equal(output(), "42");
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  const initialized = marks();
+  configure();
+  ok(f.native("--noEmit"));
+  rejected(
+    build(),
+    /condition.*(?:owner|declaration|depend)|(?:owner|declaration|depend).*condition/iu,
+  );
+  assert.equal(marks(), initialized);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+  ok(build("--no-addons"));
+  assert.equal(marks(), initialized);
+  assert.equal(output("--no-addons"), "13");
+  const seen = marks();
+  // Even on the mismatched route, a dropped quote must not leave a query or
+  // an otherwise-unused import. Executing the published application is inert.
+  f.write(
+    "src/drop.tmacro",
+    'import type {Quote} from "mprog.ts/meta";export function drop(_v:Quote<unknown>):Quote<number>{return quote{0};}',
+  );
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch as pick} from "edition";import {drop} from "./drop.tmacro" with {type:"macro"};export function choose():Quote<number>{void quote{({read:pick})};const r=quote{({read:pick})};return quote{drop(~{r})};}',
+  );
+  ok(build());
+  assert.doesNotMatch(readFileSync(f.path("out/app.mjs"), "utf8"), /edition|\$mprog\$runtime/u);
+  assert.equal(output(), "0");
+  assert.equal(marks(), seen);
+});
 test("node-addons cannot initialize a different typed ordinary build helper before admission", (t) => {
   const { f, configure, output, marks, build } = project(t, "node-addons");
   f.write(
@@ -196,6 +240,72 @@ function globalFacade(t: TestContext) {
   );
   return { f, marks, build, output };
 }
+test("a matching quoted global supplier keeps its native literal without evaluating the helper at build time", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  f.write(
+    "src/app.mts",
+    'import {choose} from "./make.tmacro" with {type:"macro"};type GlobalEdition=42;const branch=():GlobalEdition=>42;export const decoy=branch();export const answer=choose();',
+  );
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch} from "facade";export function choose():Quote<13>{return quote{branch()};}',
+  );
+  ok(f.native("--noEmit"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  assert.equal(marks(), "plain ");
+});
+
+test("an identical global literal from a different conditional file is not the same native owner", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  for (const extension of ["d.ts", "mjs"]) {
+    f.write(
+      `node_modules/edition/flagged.${extension}`,
+      readFileSync(f.path(`node_modules/edition/plain.${extension}`), "utf8"),
+    );
+  }
+  f.write(
+    "src/make.tmacro",
+    'import type {Quote} from "mprog.ts/meta";import {branch} from "facade";export function choose():Quote<13>{return quote{branch()};}',
+  );
+  ok(f.native("--noEmit"));
+  ok(f.native("--noEmit", "--customConditions", "node-addons"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  const before = marks();
+  const previous = tree(f.path("out"));
+  rejected(build(), /condition.*(?:owner|declaration|depend)/iu);
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
+});
+
+test("a nominal signature parameter stays unnameable without poisoning a discarded quote", (t) => {
+  const { f, marks, build, output } = globalFacade(t);
+  f.write(
+    "node_modules/facade/index.d.ts",
+    "declare class Private{private brand:undefined} export declare function branch(input?:Private):GlobalEdition;export declare function stable():13;",
+  );
+  const use = (demand: boolean) =>
+    f.write(
+      "src/make.tmacro",
+      `import type {Quote} from "mprog.ts/meta";import {branch,stable} from "facade";export function choose():Quote<13>{const q=quote{branch()};return ${demand ? "q" : "quote{stable()}"};}`,
+    );
+  use(false);
+  ok(f.native("--noEmit"));
+  ok(build("--no-addons"));
+  assert.equal(marks(), "");
+  assert.equal(output("--no-addons"), "13");
+  const before = marks();
+  const previous = tree(f.path("out"));
+  use(true);
+  ok(f.native("--noEmit"));
+  rejected(build("--no-addons"), /native construction type/u);
+  assert.equal(marks(), before);
+  assert.deepEqual(tree(f.path("out")), previous);
+});
+
 test("only the selected public declaration pays for a changed global type supplier", (t) => {
   const { f, marks, build, output } = globalFacade(t);
   const use = (name: string) =>
