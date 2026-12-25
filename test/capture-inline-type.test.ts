@@ -87,9 +87,8 @@ test("only the genuine checked inline argument can supply a caller callable witn
     undefined,
     "named syntax is not an inline callable",
   );
-  assert.equal(
-    inlineCallableType(checker, calls[4], 0),
-    undefined,
-    "actual return must equal native contextual/formal return",
-  );
+  const returning = inlineCallableType(checker, calls[4], 0);
+  assert.ok(returning);
+  assert.equal(returning.id, checker.getTypeAtLocation(calls[4].arguments[0]).id);
+  assert.notEqual(returning.id, checker.getContextualType(calls[4].arguments[0])?.id);
 });

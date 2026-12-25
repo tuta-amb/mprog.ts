@@ -3,7 +3,7 @@
  * No native AST/checker object survives the snapshot that produced evidence. */
 import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
-import { type Atom, inspectCapture } from "./capture-evidence.ts";
+import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
 import {
   type CapturedExpression,
   type CaptureOccurrence,
@@ -11,6 +11,7 @@ import {
   offsetRetainedContext,
   type RetainedQuoteContext,
 } from "./capture-types.ts";
+import { concreteSignature } from "./captured-callable.ts";
 
 export type { CapturedExpression, CaptureOccurrence } from "./capture-types.ts";
 export interface CaptureEdit {
@@ -34,7 +35,22 @@ interface Span {
   readonly receiverOrigin?: string;
 }
 
+function callableFacts(node: ts.Node, checker: Checker, anchor: (node: ts.Node) => Atom) {
+  const sig = concreteSignature(checker, checker.getTypeAtLocation(node));
+  const declaration = sig?.declaration?.resolve();
+  return sig && declaration
+    ? {
+        label: "original callable declaration and return",
+        atoms: [
+          anchor(declaration),
+          ...typeFacts(checker.getReturnTypeOfSignature(sig), checker, anchor),
+        ],
+      }
+    : undefined;
+}
+
 interface Site {
+  readonly callable?: true;
   readonly typeHole?: string;
   readonly query?: boolean;
   readonly start: number;
@@ -358,6 +374,7 @@ export class CaptureLedger {
     expression: ts.Node,
     checker: Checker,
     external: (declaration: ts.Node) => string | undefined,
+    callable = false,
   ): CapturedExpression | undefined {
     const start = expression.getStart();
     const source = expression.getSourceFile();
@@ -389,6 +406,19 @@ export class CaptureLedger {
       n.forEachChild((child) => walk(child, query));
     }
     walk(expression);
+    if (callable) {
+      const facts = callableFacts(expression, checker, anchor);
+      if (!facts) {
+        return;
+      }
+      sites.push({
+        start: 0,
+        end: expression.end - start,
+        kind: expression.kind,
+        callable: true,
+        ...facts,
+      });
+    }
     if (unavailable) {
       return;
     }
@@ -437,7 +467,11 @@ export class CaptureLedger {
         }
         return identity ?? "";
       };
-      const observed = node && inspectCapture(node, checker, anchor, site.query);
+      const observed =
+        node &&
+        (site.callable
+          ? callableFacts(node, checker, anchor)
+          : inspectCapture(node, checker, anchor, site.query));
       if (
         unavailable ||
         !observed ||

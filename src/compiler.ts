@@ -1040,6 +1040,17 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
             original,
             ledger,
             returnedOperand,
+            invocation: {
+              module: imp.module,
+              name: imp.name,
+              file: sourceFile,
+              start,
+              occurrences: rendering.occurrences.map((o) => ({
+                ...o,
+                start: o.start + base,
+                end: o.end + base,
+              })),
+            },
             anchor: trialAnchor,
           });
           const retained =
