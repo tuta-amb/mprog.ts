@@ -1850,8 +1850,12 @@ test("a return-only never result keeps the bottom type without pretending a valu
     "ops.tmacro": `${meta}export function wrong(make:Quote<()=>number>):Quote<never>{return quote{~{make}()} as unknown as Quote<never>;}`,
   }).build();
   assert.equal(bad.status, 1, bad.stdout);
-  assert.match(bad.stderr, /main\.ts\(\d+,\d+\): error TS(?:2345|2769):/u);
+  assert.match(
+    bad.stderr,
+    /^mprog: main\.ts:2:42: wrong: ops\.tmacro:\d+:\d+:.*error TS(?:2345|2769):/u,
+  );
   assert.match(bad.stderr, /type 'number' is not assignable to parameter of type 'never'/iu);
+  assert.doesNotMatch(bad.stderr, /\.staged-project/u);
 });
 
 test("an unwrapped standalone call must not lose a context-only never instantiation", (t) => {

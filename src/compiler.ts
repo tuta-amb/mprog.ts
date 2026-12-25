@@ -26,6 +26,7 @@ import { ConstantAdmissionError } from "./compiler-constants.ts";
 import {
   type CheckedContext,
   offsetContext,
+  privateContextDiagnostics,
   rebaseContext,
   trimNeverContext,
   verifyQuoteContexts,
@@ -1063,7 +1064,7 @@ export async function compileProject(options: CompilerOptions): Promise<CompileR
                   diagnostic.pos < trialResult.witness.end,
               );
             if (problems.length) {
-              throw new Error(formatDiagnostics(problems, trialProject.program).trim());
+              throw new Error(privateContextDiagnostics(problems, trialProject.program));
             }
             throw new Error(
               "The quote's inferred payload is not assignable to the declared macro result",

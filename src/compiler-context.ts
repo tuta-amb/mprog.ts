@@ -2,7 +2,7 @@
  * printed type alone certifies a quote's construction. Bind peers without
  * changing the real operand's contextual position. */
 import * as ast from "typescript/ast";
-import { formatDiagnostics, type Snapshot } from "typescript/sync";
+import { type Diagnostic, formatDiagnostics, type Program, type Snapshot } from "typescript/sync";
 import type { CaptureEdit, CaptureLedger } from "./capture.ts";
 import { offsetRetainedContext, type RetainedQuoteContext } from "./capture-types.ts";
 import { callAt, unsuppressedText } from "./compiler-proof.ts";
@@ -149,6 +149,20 @@ function typeAt(source: ast.SourceFile, range: Range) {
       return node;
     }
   }
+}
+
+/** Native diagnostics from private candidate bytes have no honest emitted
+ * source coordinate. Keep the actual TS code and native message; the caller's
+ * and enclosing authored quote's genuine locations are reported separately. */
+export function privateContextDiagnostics(errors: readonly Diagnostic[], program: Program): string {
+  return formatDiagnostics(
+    errors.map((diagnostic) => ({
+      ...diagnostic,
+      fileName: undefined,
+      startPosition: undefined,
+    })),
+    program,
+  ).trim();
 }
 
 function failed(context: ContextBoundary, reason: string): never {
@@ -325,7 +339,7 @@ export function verifyQuoteContexts(
             peerRanges.some((r) => r.start <= d.pos && d.pos < r.end))),
     );
     if (invalid.length) {
-      failed(boundary, formatDiagnostics(invalid, program).trim());
+      failed(boundary, privateContextDiagnostics(invalid, program));
     }
     const raw = expressionAt(file, rawRange);
     const whole = expressionAt(file, wholeRange);

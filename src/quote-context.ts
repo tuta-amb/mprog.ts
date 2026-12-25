@@ -10,6 +10,7 @@ import { visitEachChild } from "typescript/ast/visitor";
 import {
   API,
   type Checker,
+  flattenDiagnosticMessage,
   NodeBuilderFlags,
   type Program,
   SignatureKind,
@@ -17,6 +18,7 @@ import {
   type Type,
 } from "typescript/sync";
 import type { CaptureOccurrence } from "./capture-types.ts";
+import { unsuppressedText } from "./compiler-proof.ts";
 import { portableTypeRecipe, retainsConstructionIdentity } from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
@@ -586,6 +588,38 @@ export function authorQuoteContexts(
 ): ReadonlyMap<number, QuoteContext> {
   const result = new Map<number, QuoteContext>();
   const file = requireSourceFile(project.program, unit.path);
+  // A suppressed error-recovery type is not native witness evidence.
+  // Ask the real author checker once with only its actual directive trivia
+  // neutralized. Attribute a diagnostic to the raw quoted region, not a
+  // separate dormant fragment or ordinary build statement.
+  const recovery: { pos: number; code: number; message: string }[] = [];
+  const cleaned = unsuppressedText(file);
+  if (cleaned !== undefined) {
+    const edits: { start: number; end: number; text: string }[] = [];
+    for (let i = 0; i < cleaned.length; i++) {
+      if (cleaned[i] !== file.text[i]) {
+        edits.push({ start: i, end: i + 1, text: cleaned[i] });
+      }
+    }
+    using unsuppressed = project.reopen(
+      new Map([[unit.path, cleaned]]),
+      new Map([[unit.path, edits]]),
+    );
+    const checked = unsuppressed.program.getSourceFile(unit.path);
+    if (checked?.text === cleaned) {
+      const map = new SourceMap(unit.projection.spans);
+      for (const d of unsuppressed.program.getSemanticDiagnostics([unit.path])) {
+        const authored = d.fileName === unit.path && map.fromGenerated(d.pos);
+        if (authored) {
+          recovery.push({
+            pos: authored.start,
+            code: d.code,
+            message: flattenDiagnosticMessage(d, "\n"),
+          });
+        }
+      }
+    }
+  }
   const plans: Plan[] = [];
   const reservedNames = nativeIdentifierNames(file);
   using api = new API();
@@ -649,6 +683,23 @@ export function authorQuoteContexts(
     const lines = unit.source.slice(0, q.start).split(/\r\n|[\n\r\u2028\u2029]/u);
     const location = `${unit.key}:${lines.length}:${lines[lines.length - 1].length + 1}`;
     result.set(q.start, unavailable(location));
+    const error = recovery.find(
+      (d) =>
+        q.bodyStart <= d.pos &&
+        d.pos < q.bodyEnd &&
+        !q.holes.some((h) => h.start <= d.pos && d.pos < h.end),
+    );
+    if (error) {
+      const at = unit.source.slice(0, error.pos).split(/\r\n|[\n\r\u2028\u2029]/u);
+      result.set(
+        q.start,
+        unavailable(
+          `${unit.key}:${at.length}:${at[at.length - 1].length + 1}`,
+          `TS${error.code}: ${error.message}`,
+        ),
+      );
+      continue;
+    }
     const start = unit.projection.quoteSites.get(q.start);
     const call = start === undefined ? undefined : callAt(file, start);
     if (!call) {

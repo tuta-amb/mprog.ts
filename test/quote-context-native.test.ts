@@ -559,3 +559,23 @@ test("a native peer must bind the actual inserted declaration, not a same-named 
   ).values();
   assert.ok(row.unavailable, "a native type at another declaration is not the inserted witness");
 });
+test("demanded quote recovery reports its actual native unsuppressed diagnostic without poisoning unrelated quotes", () => {
+  const source = `${meta}export function recovery<T>():Quote<T>{return quote{({
+ // @ts-ignore
+ n:({}).missing
+ })} as unknown as Quote<T>;}
+ export function okay():Quote<number>{return quote{42}}`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  assert.deepEqual(
+    host.program.getSemanticDiagnostics().map((d) => d.code),
+    [],
+  );
+  const [bad, good] = authorQuoteContexts(host, host.root).values();
+  assert.match(bad.unavailable ?? "", /TS2339.*missing/u);
+  assert.match(bad.at, /ops\.tmacro:3:\d+/u);
+  assert.equal(good.unavailable, undefined);
+  assert.deepEqual(
+    host.program.getSemanticDiagnostics().map((d) => d.code),
+    [],
+  );
+});
