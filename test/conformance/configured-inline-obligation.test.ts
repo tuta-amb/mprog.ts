@@ -109,16 +109,30 @@ test("an erased, generic, or callable formal cannot retarget a captured inline r
   f.write("tsconfig.json", config(["src/main.mts"]));
   const meta = 'import type {Quote} from "mprog.ts/meta";';
   const names = formals.map((_, i) => `narrow${i}`);
+  const kept = formals.map((_, i) => `keep${i}`);
   f.write(
     "src/ops.tmacro",
     meta +
       formals
-        .map(
-          (formal, i) =>
-            `export function ${names[i]}${formal === "T" ? "<T>" : ""}(fn:Quote<${formal}>):Quote<()=>[]>{return fn as unknown as Quote<()=>[]>;}`,
-        )
+        .map((formal, i) => {
+          const signature = `${formal === "T" ? "<T>" : ""}(fn:Quote<${formal}>)`;
+          return `export function ${names[i]}${signature}:Quote<()=>[]>{return fn as unknown as Quote<()=>[]>;}
+export function ${kept[i]}${signature}:Quote<()=>never[]>{return fn as unknown as Quote<()=>never[]>;}`;
+        })
         .join("\n"),
   );
+  f.write(
+    "src/main.mts",
+    `import {${kept.join(",")}} from "./ops.tmacro" with {type:"macro"};
+${kept.map((name) => `export const ${name}Result = ${name}(()=>[])();`).join("\n")}`,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  const declarations = readFileSync(f.path("out/main.d.mts"), "utf8");
+  for (const name of kept) {
+    assert.ok(declarations.includes(`${name}Result: never[]`), declarations);
+  }
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
   for (const name of names) {
     f.write(
       "src/main.mts",
@@ -129,5 +143,47 @@ test("an erased, generic, or callable formal cannot retarget a captured inline r
       f.mprog("build", "-p", f.cfg),
       /not assignable|native construction context|inline callable/u,
     );
+    assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
   }
+});
+
+test("a saved erased callback cannot silently change array to tuple before a residual runs", (t) => {
+  const f = diskProject(t);
+  const meta = 'import type {Quote} from "mprog.ts/meta";';
+  f.write("tsconfig.json", config(["src/a.mts", "src/b.mts"]));
+  f.write(
+    "src/trip.tmacro",
+    `${meta}export function trip():Quote<number>{throw Error("RESIDUAL EXECUTED")}`,
+  );
+  f.write(
+    "src/ops.tmacro",
+    `${meta}
+let saved:Quote<unknown>|undefined;
+export function store(fn:Quote<unknown>):Quote<number>{saved=fn;return quote{42}}
+export function good():Quote<()=>never[]>{if(!saved)throw Error("missing");return saved as unknown as Quote<()=>never[]>;}
+export function bad():Quote<()=>[]>{if(!saved)throw Error("missing");return saved as unknown as Quote<()=>[]>;}`,
+  );
+  f.write(
+    "src/a.mts",
+    'import {store} from "./ops.tmacro" with {type:"macro"};export const stored=store(()=>[]);',
+  );
+  const app = (use: string) =>
+    `import {${use}} from "./ops.tmacro" with {type:"macro"};export const result=${use}()();`;
+  f.write("src/b.mts", app("good"));
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.match(readFileSync(f.path("out/b.d.mts"), "utf8"), /result: never\[\]/u);
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write(
+    "src/a.mts",
+    `import {trip} from "./trip.tmacro" with {type:"macro"};import {store} from "./ops.tmacro" with {type:"macro"};export const stored=store(()=>{trip();return []});`,
+  );
+  f.write("src/b.mts", app("bad"));
+  ok(f.native("--noEmit"));
+  const diagnostic = rejected(
+    f.mprog("build", "-p", f.cfg),
+    /not assignable|native construction context|inline callable/u,
+  );
+  assert.doesNotMatch(diagnostic, /RESIDUAL EXECUTED/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
 });
