@@ -19,7 +19,11 @@ import {
 } from "typescript/sync";
 import type { CaptureOccurrence } from "./capture-types.ts";
 import { unsuppressedText } from "./compiler-proof.ts";
-import { portableTypeRecipe, retainsConstructionIdentity } from "./compiler-result.ts";
+import {
+  type ConstructionRole,
+  portableTypeRecipe,
+  retainsConstructionIdentity,
+} from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
@@ -503,6 +507,27 @@ function residualReceiver(
   }
   return data;
 }
+// Only genuine native parameter and type-argument observations may compare
+// two intrinsic forms of never at the root. A quote payload, receiver, or
+// selected return value does not acquire that permission.
+function observationRole(
+  kind: ContextObservation["kind"],
+  data: Pick<ContextObservation, "parameterCount" | "typeArgumentCount" | "classConstruction">,
+  index: number,
+  count: number,
+): ConstructionRole {
+  if (kind === "parameter") {
+    return "inference";
+  }
+  if (kind !== "call" && kind !== "new") {
+    return "payload";
+  }
+  if (index < (data.parameterCount ?? 0) + (data.typeArgumentCount ?? 0)) {
+    return "inference";
+  }
+  return !data.classConstruction && index === count - 1 ? "callee" : "payload";
+}
+
 interface Candidate {
   readonly text: string;
   readonly actual: (
@@ -510,7 +535,7 @@ interface Candidate {
     call: ast.CallExpression,
     move: (n: number) => number,
   ) => Type | undefined;
-  readonly callable?: boolean;
+  readonly role: ConstructionRole;
   readonly at?: number;
   alias: string;
 }
@@ -627,7 +652,7 @@ export function authorQuoteContexts(
   const candidate = (
     t: Type,
     actual: Candidate["actual"],
-    callable = false,
+    role: ConstructionRole = "payload",
     site?: ast.Node,
   ): Candidate | undefined => {
     const text = printCandidate(api, project.checker, t, site);
@@ -642,7 +667,7 @@ export function authorQuoteContexts(
     do {
       alias = `$mprog$context${++serial}`;
     } while (file.text.includes(alias) || reservedNames.has(alias));
-    return { text, actual, alias, callable, at };
+    return { text, actual, alias, role, at };
   };
   for (const quote of unit.projection.quotes) {
     for (const hole of quote.holes) {
@@ -801,9 +826,7 @@ export function authorQuoteContexts(
                 }
                 return data.types[i];
               },
-              (kind === "call" || kind === "new") &&
-                !actual.classConstruction &&
-                i === actual.types.length - 1,
+              observationRole(kind, actual, i, actual.types.length),
               actual.node,
             ),
           );
@@ -957,10 +980,7 @@ export function authorQuoteContexts(
       }
       const actual = w.actual(peer, call, move);
       const rebound = peer.checker.getTypeFromTypeNode(alias.type);
-      if (
-        !actual ||
-        !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.callable)
-      ) {
+      if (!actual || !retainsConstructionIdentity(peer.checker, actual, rebound, call, w.role)) {
         return;
       }
       return certifyRecipe(peer, alias.type, call, localOwner, inaccessible);
@@ -1477,10 +1497,7 @@ export function verifyContextObservation(
     const expected = checker.getTypeFromTypeNode(peers[i]);
     // The actual function declaration can be a captured caller overload;
     // verify its native callable ABI including ordered generic binders.
-    const callable =
-      (observation.kind === "call" || observation.kind === "new") &&
-      !observation.classConstruction &&
-      i === peers.length - 1;
-    return retainsConstructionIdentity(checker, t, expected, data.node, callable);
+    const role = observationRole(observation.kind, data, i, peers.length);
+    return retainsConstructionIdentity(checker, t, expected, data.node, role);
   });
 }
