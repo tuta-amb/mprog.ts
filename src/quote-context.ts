@@ -91,6 +91,19 @@ function callAt(file: ast.SourceFile, at: number) {
     }
   }
 }
+function directCallArgument(call: ast.CallExpression) {
+  let operand: ast.Expression = call;
+  while (ast.isParenthesizedExpression(operand.parent)) {
+    operand = operand.parent;
+  }
+  const parent = operand.parent;
+  return ast.isCallExpression(parent) &&
+    parent.arguments.length === 1 &&
+    parent.arguments[0] === operand
+    ? parent
+    : undefined;
+}
+
 function quoteTypes(
   project: HostProject,
   call: ast.CallExpression,
@@ -134,17 +147,8 @@ function quoteTypes(
     // Only a genuine projected statement splice can supply this union.
     // The native statement helper accepts a Quote<unknown> alongside
     // Statements; its other arms do not contextually type the quote body.
-    let operand: ast.Expression = call;
-    while (ast.isParenthesizedExpression(operand.parent)) {
-      operand = operand.parent;
-    }
-    const parent = operand.parent;
-    if (
-      !ast.isCallExpression(parent) ||
-      parent.getStart() !== statementSite ||
-      parent.arguments.length !== 1 ||
-      parent.arguments[0] !== operand
-    ) {
+    const parent = directCallArgument(call);
+    if (!parent || parent.getStart() !== statementSite) {
       return;
     }
     const signature = c.getResolvedSignature(parent);
@@ -758,9 +762,18 @@ export function authorQuoteContexts(
       continue;
     }
     const at = contextPeerInsertion(call);
-    const statementHole = unit.projection.quotes
-      .flatMap((owner) => owner.holes)
-      .find((h) => h.category === "stmt" && h.bodyStart <= q.start && q.end <= h.bodyEnd);
+    const parent = directCallArgument(call);
+    const statementHole =
+      parent &&
+      unit.projection.quotes
+        .flatMap((owner) => owner.holes)
+        .find(
+          (h) =>
+            h.category === "stmt" &&
+            h.bodyStart <= q.start &&
+            q.end <= h.bodyEnd &&
+            unit.projection.holeSites.get(h.start) === parent.getStart(),
+        );
     const statementSite = statementHole && unit.projection.holeSites.get(statementHole.start);
     const types = quoteTypes(project, call, unit.projection.implementationEnd, statementSite);
     if (at === undefined || !types) {
