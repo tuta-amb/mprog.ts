@@ -17,10 +17,11 @@ import {
   SymbolFlags,
   type Type,
 } from "typescript/sync";
-import type { CaptureOccurrence } from "./capture-types.ts";
+import type { CaptureOccurrence, ContextSlot } from "./capture-types.ts";
 import { unsuppressedText } from "./compiler-proof.ts";
 import { portableTypeRecipe, retainsConstructionIdentity } from "./compiler-result.ts";
 import { checkMacroContract } from "./compiler-shim.ts";
+import { contextTypeHoles } from "./context-type-holes.ts";
 import type { HostProject, HostSource } from "./host-project.ts";
 import { verifyResidual } from "./host-residual.ts";
 import { receiverOwner } from "./lexical-owner.ts";
@@ -38,7 +39,7 @@ export interface ContextBinding {
 export interface ContextRecipe {
   readonly text: string;
   readonly bindings: readonly ContextBinding[];
-  readonly slots: readonly { start: number; end: number; name: string }[];
+  readonly slots: readonly { start: number; end: number; name: ContextSlot }[];
   readonly locals?: readonly { start: number; end: number; owner: number }[];
 }
 export interface ContextObservation {
@@ -67,6 +68,8 @@ export interface QuoteContext {
   readonly dataFresh?: boolean;
   readonly observations: readonly ContextObservation[];
   readonly slots: readonly string[];
+  /** Only these type holes also occur in a native construction witness. */
+  readonly typeSlots?: readonly number[];
   readonly unavailable?: string;
   /** A genuinely unnameable generated class may only use its exact C=P at root. */
   readonly rootOnly?: "class";
@@ -318,6 +321,7 @@ function certifyRecipe(
   site: ast.CallExpression,
   localOwner?: (declaration: ast.Node) => number | undefined,
   inaccessible?: (declaration: ast.Node) => void,
+  typeHole?: (reference: ast.TypeReferenceNode) => number | undefined,
 ): ContextRecipe | undefined {
   const c = project.checker;
   const start = node.getStart();
@@ -329,6 +333,13 @@ function certifyRecipe(
   function visit(n: ast.Node) {
     if (invalid) {
       return;
+    }
+    if (ast.isTypeReferenceNode(n)) {
+      const hole = typeHole?.(n);
+      if (hole !== undefined) {
+        slots.push({ start: n.getStart() - start, end: n.end - start, name: hole });
+        return; // Replace the complete authenticated extractor, not its name.
+      }
     }
     if (
       ast.isImportTypeNode(n) ||
@@ -947,6 +958,11 @@ export function authorQuoteContexts(
         result.set(p.quoteStart, unavailable(p.location, reason));
       }
     };
+    const quote = unit.projection.quotes.find((q) => q.start === p.quoteStart);
+    const typeHole =
+      p.dataStart === undefined && quote
+        ? contextTypeHoles(peer.checker, f, unit.projection, quote, move)
+        : undefined;
     const verify = (w: Candidate, localOwner?: (d: ast.Node) => number | undefined) => {
       const alias = insertedDeclaration(w);
       if (
@@ -963,7 +979,7 @@ export function authorQuoteContexts(
       ) {
         return;
       }
-      return certifyRecipe(peer, alias.type, call, localOwner, inaccessible);
+      return certifyRecipe(peer, alias.type, call, localOwner, inaccessible, typeHole);
     };
     const C = p.C && verify(p.C);
     const I = p.I && verify(p.I);
@@ -975,7 +991,9 @@ export function authorQuoteContexts(
           I,
           contextTarget: "data",
           dataFresh: p.dataFresh,
-          slots: [...new Set(I.slots.map((slot) => slot.name))],
+          slots: [
+            ...new Set(I.slots.map((slot) => slot.name).filter((s) => typeof s === "string")),
+          ],
           observations: [],
         });
       }
@@ -991,7 +1009,6 @@ export function authorQuoteContexts(
     }
     const observations: ContextObservation[] = [];
     const owners = new Map<string, number>();
-    const quote = unit.projection.quotes.find((q) => q.start === p.quoteStart);
     if (!quote) {
       continue;
     }
@@ -1093,13 +1110,16 @@ export function authorQuoteContexts(
       ...(I?.slots ?? []),
       ...observations.flatMap((o) => o.recipes?.flatMap((r) => r.slots) ?? []),
     ];
+    const names = [...new Set(witnesses.map((s) => s.name))];
+    const typeSlots = names.filter((s) => typeof s === "number");
     result.set(p.quoteStart, {
       at: p.location,
       C,
       I,
       rootOnly,
       contextTarget: p.contextTarget,
-      slots: [...new Set(witnesses.map((s) => s.name))],
+      slots: names.filter((s) => typeof s === "string"),
+      ...(typeSlots.length ? { typeSlots } : {}),
       observations,
     });
   }
@@ -1114,7 +1134,7 @@ export interface RenderedContextRecipe {
 }
 export function renderContextRecipe(
   recipe: ContextRecipe,
-  slots: readonly { name: string; recipe: TypeRecipe }[],
+  slots: readonly { name: ContextSlot; recipe: TypeRecipe }[],
   owners: ReadonlyMap<number, string> = new Map(),
 ): RenderedContextRecipe {
   let text = "";

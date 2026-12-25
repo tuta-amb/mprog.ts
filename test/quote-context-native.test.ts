@@ -579,3 +579,36 @@ test("demanded quote recovery reports its actual native unsuppressed diagnostic 
     [],
   );
 });
+
+test("selected TypeScript callable recipes bind equal carrier types to their own authored type holes", () => {
+  const source = `${meta}import {getTypeArg} from "mprog.ts/meta";export function row<T>():Quote<string>{const a=getTypeArg<T>(), b=getTypeArg<T>();return quote{((_x:~{a}|null,_y:~{b}|null)=>"ok")(null,null)}}`;
+  using host = openHostProject(hostSources(new Map([["ops.tmacro", source]])), "ops.tmacro");
+  const [row] = authorQuoteContexts(host, host.root).values();
+  assert.equal(row.unavailable, undefined);
+  assert.deepEqual(row.typeSlots, [0, 1]);
+  const selected = row.observations.find((o) => o.kind === "call")?.recipes?.at(-1);
+  assert.ok(selected);
+  assert.deepEqual(
+    selected.slots.map((s) => s.name),
+    [0, 1],
+  );
+  const rendered = renderContextRecipe(selected, [
+    { name: 0, recipe: { text: "number", origin: { scalar: "number" } } },
+    { name: 1, recipe: { text: "string", origin: { scalar: "string" } } },
+  ]);
+  assert.match(rendered.text, /_x:\s*\(number\)\s*\|\s*null/u);
+  assert.match(rendered.text, /_y:\s*\(string\)\s*\|\s*null/u);
+  assert.doesNotMatch(rendered.text, /__tmacro/u);
+
+  // Equal static carriers must not let a different authored ordinal supply a token.
+  const typeHoles = new Map(host.root.projection.typeHoles);
+  const [first, second] = typeHoles.keys();
+  const wrong = typeHoles.get(second);
+  assert.ok(wrong);
+  typeHoles.set(first, wrong);
+  const [damaged] = authorQuoteContexts(host, {
+    ...host.root,
+    projection: { ...host.root.projection, typeHoles },
+  }).values();
+  assert.ok(damaged.unavailable);
+});

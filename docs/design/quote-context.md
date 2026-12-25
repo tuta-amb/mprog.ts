@@ -159,6 +159,18 @@ Implicit native library identities also need proof (e.g. arrays/tuples),
 not a free-name scan. If an open type depends on an inaccessible host helper,
 or the lexical/substitution evidence cannot be established, fail closed.
 
+A reflected type splice is not interchangeable with a builder parameter of
+the same static type. In `((_x: ~{left}, _y: ~{right}) => ...)`, two live
+tokens can both be typed `Type<T>`. The author projection gives each type
+hole a private alias of the same native extraction helper. When TS prints a
+callable using that alias, first bind it to the exact generated declaration,
+relocated operand and use site. The regenerated peer must have the same
+native carrier and payload. Only then may the whole alias use become an
+ordinal slot in a recipe. If that proof is lost, do not pick a token by
+display text or static type equality. The alias is never emitted. The
+ordinary splice captures its token once in source order and shares its
+existing lease and reification with the construction witness.
+
 ### Quote instance and demand
 
 Store an immutable paired witness and native contextual observations on the
