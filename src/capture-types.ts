@@ -40,6 +40,9 @@ export interface RuntimeOccurrence {
   readonly end: number;
   readonly ref: import("./configured-runtime.ts").RuntimeReference;
 }
+/** A generic builder parameter has a native name; a type splice has only its
+ * quote-relative ordinal. These two kinds of slot cannot collide. */
+export type ContextSlot = string | number;
 /** A single surviving insertion of an authored expression quote. Native
  * frame tokens never leave the runtime. The caller gets only their recipes
  * and exact UTF-16 evidence ranges. Captured caller syntax has no such record. */
@@ -48,7 +51,7 @@ export interface QuoteContextOccurrence {
   readonly end: number;
   readonly meta: import("./quote-context.ts").QuoteContextMeta;
   readonly slots: readonly {
-    readonly name: string;
+    readonly name: ContextSlot;
     readonly recipe: import("./type-recipe.ts").TypeRecipe;
   }[];
   readonly observed: readonly {

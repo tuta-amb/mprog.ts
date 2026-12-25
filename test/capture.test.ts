@@ -414,3 +414,83 @@ test("only a real native inline function argument can receive a caller callable 
     assert.equal(ledger.capture("app.ts", arg, checker).inlineCallable, undefined);
   }
 });
+
+test("original capture authority distinguishes identical bytes, forged tokens and later copies", () => {
+  const text = prelude + "const fn=()=>42; mark(fn); mark(fn);";
+  using api = new API();
+  using snapshot = api.createSnapshot({
+    fileSystem: createProjectFileSystem([[name, text]]),
+    createPrograms: [
+      {
+        rootFiles: [name],
+        compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+      },
+    ],
+  });
+  const { program, checker } = firstProject(snapshot);
+  const file = requireSourceFile(program, name);
+  const ledger = new CaptureLedger();
+  ledger.verify("app.ts", file, checker);
+  const offset = text.lastIndexOf("fn");
+  const token = ledger.capture("app.ts", ts.getTokenAtPosition(file, offset), checker);
+  const matches = (at: number, capture = token) =>
+    ledger.matchesOriginal(capture, "app.ts", at, at + 2);
+  assert.ok(matches(offset));
+  assert.equal(matches(offset, { ...token }), false);
+  assert.equal(matches(text.indexOf("mark(fn)") + 5), false);
+  ledger.apply("app.ts", [
+    {
+      start: offset,
+      end: offset + 2,
+      text: "fn",
+      occurrences: [{ start: 0, end: 2, capture: token }],
+    },
+  ]);
+  assert.equal(ledger.origin("app.ts", offset).offset, offset);
+  assert.equal(matches(offset), false);
+});
+
+test("a callable peer receipt distinguishes changed returns and same-shaped signature owners", () => {
+  const text =
+    prelude +
+    "const left=()=>42; const peer=()=>42; const fn=left; mark(fn); const generic=<T>(v:T)=>v; mark(generic);";
+  using api = new API();
+  const snap = (source: string) =>
+    api.createSnapshot({
+      fileSystem: createProjectFileSystem([[name, source]]),
+      createPrograms: [
+        {
+          rootFiles: [name],
+          compilerOptions: { strict: true, module: ModuleKind.ESNext, types: [] },
+        },
+      ],
+    });
+  using before = snap(text);
+  const original = firstProject(before);
+  const base = requireSourceFile(original.program, name);
+  const ledger = new CaptureLedger();
+  ledger.verify("app.ts", base, original.checker);
+  const offset = text.indexOf("mark(fn)") + 5;
+  const operand = ts.getTokenAtPosition(base, offset);
+  const anchor = (node: ts.Node) => ledger.declarationId(node);
+  const receipt = ledger.capturePeer(operand, original.checker, anchor, true);
+  const plain = ledger.capturePeer(operand, original.checker, anchor);
+  assert.ok(receipt && plain);
+  assert.equal(ledger.matchesOriginal(receipt, "app.ts", offset, offset + 2), false);
+  const use = { capture: receipt, start: offset, end: offset + 2 };
+  assert.equal(ledger.verifyPeer(use, base, original.checker, anchor), true);
+  for (const source of [text.replace("()=>42", "()=>''"), text.replace("fn=left", "fn=peer")]) {
+    using changed = snap(source);
+    const native = firstProject(changed);
+    assert.deepEqual(native.program.getSemanticDiagnostics(), []);
+    const file = requireSourceFile(native.program, name);
+    assert.equal(
+      ledger.verifyPeer({ ...use, capture: plain }, file, native.checker, anchor),
+      true,
+      "the variable binding is still the same, so only the genuine callable proof distinguishes it",
+    );
+    assert.equal(ledger.verifyPeer(use, file, native.checker, anchor), false);
+  }
+  const generic = ts.getTokenAtPosition(base, text.indexOf("mark(generic)") + 5);
+  assert.equal(ledger.capturePeer(generic, original.checker, anchor, true), undefined);
+});

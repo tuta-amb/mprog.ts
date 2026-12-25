@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SourceMap, type SourceMapPayload } from "node:module";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   config,
   type DiskProject,
@@ -135,5 +135,122 @@ export function row():Quote<{extra:string}>{const q:Quote<{extra:number;read():n
     /not assignable|construction context/u,
   );
   assert.doesNotMatch(diagnostic, /RESIDUAL EXECUTED/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+});
+
+test("configured native class construction preserves parameter-property owners only for the direct public result", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.mts"]));
+  f.write(
+    "src/main.mts",
+    'import {make} from "./ops.tmacro" with {type:"macro"};export const instance=make();export const result=Reflect.get(instance,"total");',
+  );
+  f.write(
+    "src/ops.tmacro",
+    `${meta}export function make():Quote<object>{
+    return quote{new (class{total:number;constructor(public x:number,private bonus=x+2){this.total=this.x+this.bonus}})(20)};
+  }`,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.equal(evaluate(f, "out/main.mjs"), 42);
+  const consumer = f.write(
+    "client/use.mts",
+    [
+      'import {instance} from "../out/main.mjs";',
+      "export const value: object = instance;",
+      "// @ts-expect-error The generated class surface is not the public ABI.",
+      "instance.total;",
+    ].join("\n"),
+  );
+  ok(
+    f.node(
+      fileURLToPath(new URL("./bin/tsc", import.meta.resolve("typescript/package.json"))),
+      "--ignoreConfig",
+      "--noEmit",
+      "--strict",
+      "--module",
+      "nodenext",
+      consumer,
+    ),
+  );
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write(
+    "src/trip.tmacro",
+    `${meta}export function trip():Quote<number>{throw Error("RESIDUAL EXECUTED")}`,
+  );
+  f.write(
+    "src/ops.tmacro",
+    `${meta}import {trip} from "./trip.tmacro" with {type:"macro"};
+export function make():Quote<object>{const q:Quote<object>=quote{new (class{sentinel=trip();constructor(private readonly tag:number){}})(21)};return quote{({nested:~{q}})}}`,
+  );
+  ok(f.native("--noEmit"));
+  const message = rejected(
+    f.mprog("build", "-p", f.cfg),
+    /unnameable native class.*original returned quote/u,
+  );
+  assert.doesNotMatch(message, /RESIDUAL EXECUTED/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+});
+
+test("configured callback covariance follows only the actual captured formal across an aliased marked import", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/main.mts"], { paths: { "@ops": ["./src/ops.tmacro"] } }));
+  f.write(
+    "src/ops.tmacro",
+    `${meta}
+export function discard(fn:Quote<()=>void>):Quote<void>{return quote{void (~{fn}())}}
+export function run(fn:Quote<()=>void>):Quote<void>{return quote{~{fn}()}}
+export function swap(a:Quote<()=>void>,b:Quote<()=>void>):Quote<void>{a=b;return quote{void ~{a}()}}
+`,
+  );
+  const start =
+    'import {discard as consume,run,swap} from "@ops" with {type:"macro"};const xs:number[]=[];function append(){return xs.push(2)}';
+  f.write(
+    "src/main.mts",
+    start +
+      `
+consume(()=>xs.push(1)); consume(append); try { run(()=>{throw Error("expected")}); } catch {xs.push(3)} export const result=xs;`,
+  );
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.deepEqual(evaluate(f, "out/main.mjs"), [1, 2, 3]);
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write("src/main.mts", start + "swap(append,append);export const result=xs;");
+  ok(f.native("--noEmit"));
+  rejected(f.mprog("build", "-p", f.cfg), /native call observation changed/u);
+  assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
+});
+
+test("a saved callable cannot rebind its original inferred parameter to a same-shaped local declaration on replay", (t) => {
+  const f = diskProject(t);
+  f.write("tsconfig.json", config(["src/types.d.mts", "src/a.mts", "src/b.mts"]));
+  f.write("src/types.d.mts", "export {};declare global{interface Packet{n:number}}");
+  f.write(
+    "src/ops.tmacro",
+    `${meta}
+let held:Quote<(p:Packet)=>number>|undefined;
+export function store(fn:Quote<(p:Packet)=>number>):Quote<number>{held=fn;return quote{0}}
+export function replay():Quote<unknown>{if(!held)throw Error("missing");return held}
+`,
+  );
+  f.write(
+    "src/a.mts",
+    'import {store} from "./ops.tmacro" with {type:"macro"};export const held=store(p=>p.n);',
+  );
+  const receive =
+    'import {replay} from "./ops.tmacro" with {type:"macro"};const callback=replay();export const result=typeof callback==="function"?callback({n:42}):-1;';
+  f.write("src/b.mts", receive);
+  ok(f.native("--noEmit"));
+  ok(f.mprog("build", "-p", f.cfg));
+  assert.equal(evaluate(f, "out/b.mjs"), 42);
+  const before = [tree(f.path("out")), tree(f.path(".mprog"))];
+  f.write("src/b.mts", "interface Packet{n:number}\n" + receive);
+  ok(f.native("--noEmit"));
+  const msg = rejected(
+    f.mprog("build", "-p", f.cfg),
+    /cannot reify this type splice|native declaration bindings|contextual type of parameter/u,
+  );
+  assert.match(msg, /a\.mts/u);
   assert.deepEqual([tree(f.path("out")), tree(f.path(".mprog"))], before);
 });

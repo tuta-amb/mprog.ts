@@ -8,6 +8,7 @@ import type { Quote as Expression, Identifier, Statements, Type } from "mprog.ts
 import {
   type CapturedExpression,
   type CaptureOccurrence,
+  type ContextSlot,
   offsetRetainedContext,
   type QuoteContextOccurrence,
   type RenderedExpression,
@@ -84,7 +85,7 @@ function printed(b: Binding) {
  * immutable context and reflection tokens are shared across both copies. */
 interface ContextWitness {
   readonly meta: QuoteContextMeta;
-  readonly slots: readonly { readonly name: string; readonly type: Type }[];
+  readonly slots: readonly { readonly name: ContextSlot; readonly type: Type }[];
 }
 type ContextPiece =
   | { readonly contextStart: ContextWitness }
@@ -263,17 +264,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
     const refs = new Set<Binding>();
     const parts: Piece[] = [];
     function startContext(context: QuoteContextMeta) {
-      parts.push({
-        contextStart: {
-          meta: context,
-          // Borrow the actual lexical frame, not its display names. Merely
-          // constructing/promoting a fragment never reifies these tokens.
-          slots: context.unavailable
-            ? []
-            : context.slots.map((name) => ({ name, type: reflection.getTypeArg(name) })),
-        },
-      });
+      // Borrow generic tokens immediately. Fill explicit type slots only when
+      // their original thunk runs; neither operation reifies a type recipe.
+      const slots: { name: ContextSlot; type: Type }[] = context.unavailable
+        ? []
+        : context.slots.map((name) => ({ name, type: reflection.getTypeArg(name) }));
+      parts.push({ contextStart: { meta: context, slots } });
+      return slots;
     }
+    let rootSlots: ReturnType<typeof startContext> | undefined;
+    const typeSlots = meta.context?.typeSlots && new Set(meta.context.typeSlots);
     if (meta.context) {
       if (kind !== "expr") {
         throw new Error("Only expression quotes may carry construction context");
@@ -291,7 +291,16 @@ export function createRuntime(options: RuntimeOptions = {}) {
       ) {
         throw new Error("Invalid construction-context observation range");
       }
-      startContext(meta.context);
+      if (
+        typeSlots &&
+        (typeSlots.size !== meta.context.typeSlots?.length ||
+          [...typeSlots].some(
+            (i) => !Number.isInteger(i) || i < 0 || i >= holes.length || categories?.[i] !== "type",
+          ))
+      ) {
+        throw new Error("Invalid construction-context type hole");
+      }
+      rootSlots = startContext(meta.context);
     }
     for (const decl of meta.owners?.declarations ?? []) {
       const stamp = {
@@ -572,6 +581,9 @@ export function createRuntime(options: RuntimeOptions = {}) {
         case "type": {
           if (!isTypeWitness(value)) {
             throw new Error("A type splice expects a reflected type token");
+          }
+          if (typeSlots?.has(i)) {
+            rootSlots?.push({ name: i, type: value });
           }
           parts.push("(", { type: value, at: site?.at ?? "type hole" }, ")");
           break;

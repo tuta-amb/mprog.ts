@@ -159,6 +159,18 @@ Implicit native library identities also need proof (e.g. arrays/tuples),
 not a free-name scan. If an open type depends on an inaccessible host helper,
 or the lexical/substitution evidence cannot be established, fail closed.
 
+A reflected type splice is not interchangeable with a builder parameter of
+the same static type. In `((_x: ~{left}, _y: ~{right}) => ...)`, two live
+tokens can both be typed `Type<T>`. The author projection gives each type
+hole a private alias of the same native extraction helper. When TS prints a
+callable using that alias, first bind it to the exact generated declaration,
+relocated operand and use site. The regenerated peer must have the same
+native carrier and payload. Only then may the whole alias use become an
+ordinal slot in a recipe. If that proof is lost, do not pick a token by
+display text or static type equality. The alias is never emitted. The
+ordinary splice captures its token once in source order and shares its
+existing lease and reification with the construction witness.
+
 ### Quote instance and demand
 
 Store an immutable paired witness and native contextual observations on the
@@ -261,6 +273,27 @@ code. The surrounding native call, dangling-else/statement boundaries,
 receiver and evaluation order remain unchanged. Verify stock native
 reachable and unreachable branch controls, wrong original argument ordinal,
 changed callable types and actual runtime effects.
+
+## Direct captured callable return covariance
+
+For an ordinary captured callable, exact native callee preservation remains
+the default. One narrowly certified alternative permits a covariant native
+return when the actual original syntax-formal and its exact pre-edit caller
+argument are authenticated. Require concrete single native signatures with
+the same inputs, receiver, selected native declaration and type arguments;
+preserve the actual caller callable instead of manufacturing a wrapper.
+The native assignment from the actual callable to the formal is necessary,
+but is not itself permission to change a selected call.
+
+A native direct `void` operand on both sides may discard the selected return
+(the normal TypeScript void-assignment rule); an arbitrary expression
+statement, callee, or enclosing comma expression is not that operand.
+Other selected-return changes must be native covariant. Reassignment,
+forwarding from another macro invocation, stale captures, same-spelling
+other argument slots, or ambiguous, generic and overloaded receivers do not
+gain this exception. Captured syntax retains its authentic lexical owner and
+the original occurrence is checked against the capture ledger before
+expansion; every emitted copy has its own provenance.
 
 ## Initial implementation scope and release gates
 
