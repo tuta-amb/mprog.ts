@@ -272,7 +272,7 @@ export function verifyQuoteContexts(
     }
     const append = (recipe: ContextRecipe, key: string, point = at): PeerType => {
       const rendered = renderContextRecipe(recipe, slots, ownerNames, (value) => {
-        const field = raw && runtimeField(raw, value.property);
+        const field = raw && runtimeField(raw, value.property, "rendered");
         return field &&
           context.runtimeValues?.some(
             (v) => v.name === field.text && sameRuntimeValue(v.ref, value.ref),

@@ -11,7 +11,18 @@ export interface ContextRuntimeValue {
   readonly ref: RuntimeReference;
 }
 
-function field(property: ast.ObjectLiteralElementLike) {
+type FieldPhase = "source" | "rendered";
+
+function loweredProto(name: ast.PropertyName, phase: FieldPhase) {
+  return (
+    phase === "rendered" &&
+    ast.isComputedPropertyName(name) &&
+    ast.isStringLiteral(name.expression) &&
+    name.expression.text === "__proto__"
+  );
+}
+
+function field(property: ast.ObjectLiteralElementLike, phase: FieldPhase = "source") {
   if (
     ast.isShorthandPropertyAssignment(property) &&
     ast.isIdentifier(property.name) &&
@@ -19,15 +30,22 @@ function field(property: ast.ObjectLiteralElementLike) {
   ) {
     return { name: property.name.text, value: property.name };
   }
-  if (ast.isPropertyAssignment(property) && ast.isIdentifier(property.name)) {
+  if (ast.isPropertyAssignment(property)) {
+    // A source colon-form __proto__ is a prototype setter, not an own
+    // data field. Only the renderer lowers a shorthand into the computed
+    // literal to preserve its own-key semantics after the value is renamed.
+    const name = ast.isIdentifier(property.name) ? property.name.text : undefined;
+    if (name === "__proto__" || (!name && !loweredProto(property.name, phase))) {
+      return;
+    }
     const value = unwrap(property.initializer);
     if (ast.isIdentifier(value)) {
-      return { name: property.name.text, value };
+      return { name: name ?? "__proto__", value };
     }
   }
 }
 
-export function runtimeField(raw: ast.Expression, name: string) {
+export function runtimeField(raw: ast.Expression, name: string, phase: FieldPhase = "source") {
   const object = unwrap(raw);
   if (!ast.isObjectLiteralExpression(object)) {
     return;
@@ -36,7 +54,10 @@ export function runtimeField(raw: ast.Expression, name: string) {
   // private query names a particular own data field, not an object shape.
   if (
     object.properties.some(
-      (p) => ast.isSpreadAssignment(p) || !p.name || ast.isComputedPropertyName(p.name),
+      (p) =>
+        ast.isSpreadAssignment(p) ||
+        !p.name ||
+        (ast.isComputedPropertyName(p.name) && !loweredProto(p.name, phase)),
     )
   ) {
     return;
@@ -45,10 +66,10 @@ export function runtimeField(raw: ast.Expression, name: string) {
     (p) =>
       !ast.isSpreadAssignment(p) &&
       p.name &&
-      (ast.isIdentifier(p.name) || ast.isStringLiteral(p.name)) &&
-      p.name.text === name,
+      (((ast.isIdentifier(p.name) || ast.isStringLiteral(p.name)) && p.name.text === name) ||
+        (name === "__proto__" && loweredProto(p.name, phase))),
   );
-  return keys.length === 1 ? field(keys[0])?.value : undefined;
+  return keys.length === 1 ? field(keys[0], phase)?.value : undefined;
 }
 
 function binding(checker: Checker, id: ast.Identifier) {
@@ -161,7 +182,7 @@ export function callerRuntimeQuery(
   if (!ast.isIdentifier(name) || !ast.isTypeQueryNode(query) || query.exprName !== name) {
     return false;
   }
-  const use = runtimeField(raw, value.property);
+  const use = runtimeField(raw, value.property, "rendered");
   const symbol = use && binding(project.checker, use);
   const d = symbol?.declarations.length === 1 && symbol.declarations[0].resolve();
   if (

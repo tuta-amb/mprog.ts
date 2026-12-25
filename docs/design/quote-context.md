@@ -247,8 +247,10 @@ already required by that *copy* of the raw field. A shadow, sibling alias or
 different runtime target cannot supply the proof. This does not make a new
 import live: the emitted record stays bare, and a discarded one adds no edge.
 An ambiguous field (spread/computed key) or unsupported import cannot grant
-this named witness. The normal native runtime condition and output checks
-still apply to every surviving edge.
+this named witness. The renderer writes an authenticated `__proto__`
+shorthand as `["__proto__"]: alias` to keep it an own data property;
+the source colon-form setter is not such a field. The normal native runtime
+condition and output checks still apply to every surviving edge.
 
 If no candidate both preserves all original contextual observations and
 satisfies the actual native proof, reject there with the contextual-witness

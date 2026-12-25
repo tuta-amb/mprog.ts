@@ -17,7 +17,7 @@ test("a carried field's private type query cannot borrow a second alias, another
   const app = f.write(
     "src/app.mts",
     String.raw`import {pick as p, pick as sibling} from "./a.mjs";import {pick as other} from "./b.mjs";
-const record={re\u0061d:p}, overwritten={...record, read:p};
+const record={re\u0061d:p}, overwritten={...record, read:p}, lowered={["__proto__"]:p}, setter={__proto__:p}, computed={["read"]:p};
 type First={read:typeof p}; type Other={read:typeof other}; type Sibling={read:typeof sibling};`,
   );
   f.write("tsconfig.json", config(["src/app.mts"]));
@@ -31,8 +31,15 @@ type First={read:typeof p}; type Other={read:typeof other}; type Sibling={read:t
     });
     const raw = file.statements.find(ast.isVariableStatement);
     assert.ok(raw);
-    const [record, overwritten] = raw.declarationList.declarations.map((d) => d.initializer);
-    assert.ok(record && overwritten);
+    const [record, overwritten, lowered, setter, computed] = raw.declarationList.declarations.map(
+      (d) => d.initializer,
+    );
+    assert.ok(record && overwritten && lowered && setter && computed);
+    assert.equal(runtimeField(lowered, "__proto__"), undefined);
+    assert.equal(runtimeField(lowered, "__proto__", "rendered")?.text, "p");
+    assert.equal(runtimeField(setter, "__proto__"), undefined);
+    assert.equal(runtimeField(setter, "__proto__", "rendered"), undefined);
+    assert.equal(runtimeField(computed, "read", "rendered"), undefined);
     assert.equal(runtimeField(record, "read")?.text, "p");
     assert.equal(runtimeField(overwritten, "read"), undefined);
     const owners = items.map((i) => ({ property: "read", ref: runtimeReference(p, i, "test") }));
@@ -49,6 +56,7 @@ type First={read:typeof p}; type Other={read:typeof other}; type Sibling={read:t
           ast.isIdentifier(field.type.exprName),
       );
       const n = field.type.exprName;
+      assert.equal(authorRuntimeQuery(p.checker, record, type, n, []), undefined);
       assert.equal(
         authorRuntimeQuery(p.checker, record, type, n, [right]),
         index === 0 ? right : undefined,
