@@ -282,6 +282,14 @@ receiver and evaluation order remain unchanged. Verify stock native
 reachable and unreachable branch controls, wrong original argument ordinal,
 changed callable types and actual runtime effects.
 
+A function literal inside a larger captured expression is not itself a direct
+argument and does not receive an erased wrapper. Preserve its own native
+inferred return and type predicate by its original source range, just as for
+its contextual parameters and selected overloads. When the surrounding
+conditional, comma expression or invocation moves, recheck those observations
+at each surviving insertion. A matching runtime value is not evidence for a
+changed native signature; discarded syntax still imposes no surviving proof.
+
 ## Direct captured callable return covariance
 
 For an ordinary captured callable, exact native callee preservation remains

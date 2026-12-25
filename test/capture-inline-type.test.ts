@@ -145,6 +145,6 @@ test("only the genuine checked inline argument can supply a caller callable witn
   assert.equal(
     captureInlineType(invalid.expression, 0, wrong.getText(), open, anchor, ledger, firstProject),
     undefined,
-    "an erroneous original application may not mint a native receipt",
+    "an invalid callback slot cannot mint a native receipt",
   );
 });

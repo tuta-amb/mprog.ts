@@ -1,7 +1,13 @@
 import * as ast from "typescript/ast";
 import { type Checker, type Program, SymbolFlags, type Type } from "typescript/sync";
 import type { CaptureLedger } from "./capture.ts";
-import { type Atom, inspectCapture, typeFacts } from "./capture-evidence.ts";
+import {
+  type Atom,
+  inspectCapture,
+  signatureResultFacts,
+  typeFacts,
+  UnprovedCaptureType,
+} from "./capture-evidence.ts";
 import type { CallableUse } from "./compiler-callable.ts";
 import { namedTypeSite, PublishedFragments, type ReadPublication } from "./compiler-published.ts";
 import { type Consumer, isConsumer, NativeSelections } from "./compiler-selection.ts";
@@ -101,7 +107,7 @@ export class NativeObservations {
     { readonly label: string; readonly atoms: string; readonly selection?: string }
   >();
   readonly #baselines = new Set<string>();
-  readonly #unreadReturns = new Set<string>();
+  readonly #skippedReturns = new Set<string>();
   readonly #erased = new Map<string, string>();
   readonly selections: NativeSelections;
   readonly #ledger: CaptureLedger;
@@ -238,21 +244,14 @@ export class NativeObservations {
       };
     }
     const signature = checker.getSignatureFromDeclaration(n);
-    const predicate = checker.getTypePredicateOfSignature(signature);
-    const atoms = typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor);
-    if (predicate) {
-      atoms.push("predicate", String(predicate.kind), String(predicate.parameterIndex));
-      if (predicate.type) {
-        atoms.push(...typeFacts(predicate.type, checker, anchor));
-      }
-    }
+    const atoms = signatureResultFacts(signature, checker, anchor);
     return { label: "inferred return type or narrowing", atoms };
   }
   #observe(file: string, node: Observed, checker: Checker, mode: "record" | "repeat" | "final") {
     const key = this.#ledger.declarationId(node, position(node));
     const expected = this.#seen.get(key);
     if (
-      this.#unreadReturns.has(key) ||
+      this.#skippedReturns.has(key) ||
       (mode === "record" && expected) ||
       (mode === "final" && !expected)
     ) {
@@ -282,6 +281,7 @@ export class NativeObservations {
     scope: { readonly start: number; readonly end: number } | undefined,
     published: ReadPublication,
     program: Program,
+    isSyntax: (call: ast.CallExpression, index: number) => boolean,
   ) {
     const originals = [...calls];
     if (!originals.length) {
@@ -291,6 +291,9 @@ export class NativeObservations {
     if (!scope && !this.#baselines.has(file)) {
       this.#baselines.add(file);
       const macroCalls = new Set<ast.Node>(originals);
+      const syntax = new Set<ast.Node>(
+        originals.flatMap((call) => call.arguments.filter((_arg, i) => isSyntax(call, i))),
+      );
       const visible = published(originals[0].getSourceFile(), exports);
       if (!visible) {
         const at = this.#ledger.origin(file, originals[0].getStart());
@@ -319,7 +322,7 @@ export class NativeObservations {
       // and all other native facts in its body are still visited normally.
       let unread: ReadonlyMap<number, number> | undefined;
       const source = originals[0].getSourceFile();
-      const visit = (node: ast.Node) => {
+      const visit = (node: ast.Node, suspended = false) => {
         if (inferredFunction(node)) {
           const name = functionBinding(node);
           if (
@@ -339,14 +342,27 @@ export class NativeObservations {
                 .getSymbolAtLocation(name)
                 ?.declarations.some((d) => d.resolve() === name.parent)
             ) {
-              this.#unreadReturns.add(this.#ledger.declarationId(node, position(node)));
+              this.#skippedReturns.add(this.#ledger.declarationId(node, position(node)));
             }
           }
-          this.#observe(file, node, checker, "record");
+          try {
+            this.#observe(file, node, checker, "record");
+          } catch (error) {
+            // The captured syntax ledger, not this whole-file scan, demands
+            // an unprovable literal return if that exact syntax is ever emitted.
+            if (
+              !(error instanceof UnprovedCaptureType) ||
+              !suspended ||
+              !(ast.isArrowFunction(node) || ast.isFunctionExpression(node))
+            ) {
+              throw error;
+            }
+            this.#skippedReturns.add(this.#ledger.declarationId(node, position(node)));
+          }
         } else if (isConsumer(node) || ast.isExportAssignment(node)) {
           this.#observe(file, node, checker, "record");
         }
-        node.forEachChild(visit);
+        node.forEachChild((child) => visit(child, suspended || syntax.has(child)));
       };
       visit(source);
     }

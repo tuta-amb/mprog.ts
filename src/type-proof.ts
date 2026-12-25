@@ -207,7 +207,11 @@ function withApplicationPeer<T>(
 /** A builder can retain a quote from one application and replay it in
  * another file or another macro. Verify the portable type against its
  * actual original callback now. The receipt is only binding evidence:
- * each use must additionally prove the raw and outward native type. */
+ * each use must additionally prove the raw and outward native type.
+ *
+ * The caller has completed unsuppressed native preflight of the entire
+ * application. This helper reauthenticates the actual callback slot and its
+ * native peer; a recovered signature is not a substitute for that preflight. */
 export function captureInlineType(
   call: ast.CallExpression,
   index: number,
