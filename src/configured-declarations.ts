@@ -74,7 +74,19 @@ function consumerOptions(application: Project): RawCompilerOptions {
     allowImportingTsExtensions: o.allowImportingTsExtensions,
     // No paths, rootDirs, custom typeRoots, mapper or original config. These
     // authoring conveniences must not lend an unshipped source to a consumer.
-    strict: true,
+    // These settings can change native types even when all owners match.
+    strict: o.strict,
+    noImplicitAny: o.noImplicitAny,
+    noImplicitThis: o.noImplicitThis,
+    strictBindCallApply: o.strictBindCallApply,
+    strictBuiltinIteratorReturn: o.strictBuiltinIteratorReturn,
+    strictFunctionTypes: o.strictFunctionTypes,
+    strictNullChecks: o.strictNullChecks,
+    strictPropertyInitialization: o.strictPropertyInitialization,
+    useUnknownInCatchVariables: o.useUnknownInCatchVariables,
+    exactOptionalPropertyTypes: o.exactOptionalPropertyTypes,
+    noUncheckedIndexedAccess: o.noUncheckedIndexedAccess,
+    noPropertyAccessFromIndexSignature: o.noPropertyAccessFromIndexSignature,
     noEmit: true,
     noCheck: false,
     skipLibCheck: false,
@@ -101,9 +113,7 @@ function physicalKey(program: Program, name: string) {
   }
 }
 
-/** Prove emitted declaration closure only when a configured ordinary edge
- * selected a mapped signature. The caller has already checked the actual JS
- * loader edge and will publish the same native emit if this proof succeeds. */
+/** Check prospective declarations before publishing a configured macro build. */
 export function verifyStandaloneDeclarations(
   application: Project,
   emit: EmitOutput,
@@ -198,25 +208,52 @@ export function verifyStandaloneDeclarations(
   const retired = mask.forRoots(roots).filter((name) => !emitted.has(nativeKey(author, name)));
   using api = new API({ cwd: application.currentDirectory, runExternalCode: false, fs: mask.fs });
   const compilerOptions = consumerOptions(application);
-  function open(overlays: ReadonlyMap<string, string> = new Map()) {
+  function open(rootFiles: string[], overlays: ReadonlyMap<string, string> = new Map()) {
     const files = new Map<string, string>(entries);
     for (const [name, text] of overlays) {
       files.set(name, text);
     }
     return api.createSnapshot({
-      createPrograms: [{ rootFiles: roots, compilerOptions }],
+      createPrograms: [{ rootFiles, compilerOptions }],
       fileSystem: createFileSystemLayer([...files], { removedPaths: retired }),
     });
   }
-  function inspect(snapshot: ReturnType<typeof open>) {
+  function declaration(program: Program, name: string) {
+    const sf = program.getSourceFile(name);
+    if (!sf?.isDeclarationFile || nativeKey(program, sf.fileName) !== nativeKey(program, name)) {
+      refuse(`the emitted declaration ${name} was not loaded at its native output path`);
+    }
+    return sf;
+  }
+  function entryGroups() {
+    if (roots.length === 1) {
+      return [roots];
+    }
+    // Only classify here. Sibling roots can silently supply globals that a
+    // real import of a single emitted module would never load.
+    using classification = open(roots);
+    const program = classification.operation.createdPrograms[0];
+    const groups: string[][] = [];
+    const scripts: string[] = [];
+    for (const name of roots) {
+      if (ts.isExternalModule(declaration(program, name))) {
+        groups.push([name]);
+      } else {
+        scripts.push(name);
+      }
+    }
+    if (scripts.length) {
+      groups.push(scripts);
+    }
+    return groups;
+  }
+  function inspect(snapshot: ReturnType<typeof open>, rootFiles: string[]) {
     const program = snapshot.operation.createdPrograms[0];
     const unsuppressed = new Map<string, string>();
     const producers = new Map<string, ts.SourceFile>();
-    for (const name of roots) {
-      const sf = program.getSourceFile(name);
-      if (!sf?.isDeclarationFile || nativeKey(program, sf.fileName) !== nativeKey(program, name)) {
-        refuse(`the emitted declaration ${name} was not loaded at its native output path`);
-      }
+    const loaded: string[] = [];
+    for (const name of rootFiles) {
+      declaration(program, name);
     }
     for (const name of program.getSourceFileNames()) {
       const metadata = program.getSourceFileMetadata(name);
@@ -231,7 +268,9 @@ export function verifyStandaloneDeclarations(
         refuse(`the public declaration graph depends on compiler-owned ${sf.fileName}`);
       }
       if (emitted.has(nativeKey(author, sf.fileName))) {
-        if (!sf.isDeclarationFile && sf.scriptKind !== ts.ScriptKind.JSON) {
+        if (sf.isDeclarationFile) {
+          loaded.push(sf.fileName);
+        } else if (sf.scriptKind !== ts.ScriptKind.JSON) {
           refuse(`the public declaration graph substitutes non-declaration output ${sf.fileName}`);
         }
       } else if (
@@ -430,15 +469,18 @@ export function verifyStandaloneDeclarations(
     if (!consumer) {
       refuse("missing native declaration consumer");
     }
-    verifyPublicOwners(application, consumer, roots, producers, refuse);
+    // Producer-backed declarations are visited directly by the owner proof.
+    // Include every one in this native closure, even behind a re-export.
+    verifyPublicOwners(application, consumer, loaded, producers, refuse);
     return unsuppressed;
   }
-  using initial = open();
-  const directives = inspect(initial);
-  if (directives.size) {
-    // Do not let a directive in a declaration (including a transitive ordinary
-    // dependency) certify an invalid public API. Only this proof view changes.
-    using proof = open(directives);
-    inspect(proof);
+  for (const rootFiles of entryGroups()) {
+    using initial = open(rootFiles);
+    const directives = inspect(initial, rootFiles);
+    if (directives.size) {
+      // Neutralize directives throughout this closure in the proof view only.
+      using proof = open(rootFiles, directives);
+      inspect(proof, rootFiles);
+    }
   }
 }

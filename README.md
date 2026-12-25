@@ -53,11 +53,14 @@ Enable the installed `.tmacro` mapper in the project’s `tsconfig.json`:
 { "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }] }
 ```
 
-Use a dedicated output directory inside the config’s directory. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds currently give diagnostics rather than partial output. The [native source-map design](docs/design/source-maps.md) covers transformed publications; validation-only builds and expansion still work with map options, and declaration-only builds ignore JavaScript map options. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
+Use a dedicated output directory inside the config’s directory, with no dot-prefixed path components below it. A successful build records ownership in `.mprog/` beside the config and `.mprog-owner` under the output root. Later builds retire only their own unchanged products. Keep both records with local build outputs, and don’t write unrelated source into that directory. This profile checks one leaf project; `noCheck`, project references, composite/incremental builds currently give diagnostics rather than partial output. The [native source-map design](docs/design/source-maps.md) covers transformed publications; validation-only builds and expansion still work with map options, and declaration-only builds ignore JavaScript map options. Ordinary TypeScript source maps pass through unchanged. See [native project design and limits](docs/design/native-project.md) for graph and runtime-link constraints.
 
 When a publishing build involves macros, its emitted declarations must also work for
 an ordinary TypeScript consumer, without the mapper or author-only `paths`. Prefer a
 real exported package subpath or a relative import that reaches the emitted declaration.
+Each emitted external module is checked on its own, including helpers behind a
+barrel. Link global declarations it needs through a side-effect import or a
+preserved reference. Standalone global scripts are checked as an explicit bundle.
 Public types that use a global or an ambient module must keep the same physical
 declarations downstream. For example, a custom `typeRoots` directory can supply
 a different definition of a global than the consumer’s `@types` package. A changed
