@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import {
   cp,
@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -197,6 +197,74 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
       await writeFile(check, 'import {answer} from "./out/main.mjs"; const ok:number=answer;');
       const native = join(consumer, "node_modules/typescript/bin/tsc");
       node([native, "--ignoreConfig", "--module", "nodenext", "--strict", "--noEmit", check], work);
+
+      // The native mapper's hypothetical declaration output must see the
+      // same package scope in both spellings of the very same Windows root.
+      // Use an actual 8.3 directory, not a case-folded or fabricated alias.
+      const physical = realpathSync.native(configured);
+      const directories = new Set([configured, physical]);
+      if (process.platform === "win32") {
+        const shortWork = execFileSync(
+          "cmd.exe",
+          ["/d", "/c", "chcp 65001 >nul && for %I in (.) do @echo %~sI"],
+          { cwd: work, encoding: "utf8" },
+        ).trim();
+        const short = join(shortWork, basename(consumer), basename(configured));
+        assert.equal(realpathSync.native(short), physical);
+        directories.add(short);
+        if (process.env.GITHUB_ACTIONS) {
+          assert.ok(directories.size > 1, "Windows runner must supply a real 8.3 spelling");
+        }
+      }
+      const generation = async () => {
+        const names = [
+          "out/main.mjs",
+          "out/main.d.mts",
+          "out/.mprog-owner",
+          ...(await readdir(join(configured, ".mprog"))).sort().map((name) => ".mprog/" + name),
+        ];
+        return Promise.all(
+          names.map(async (name) => [name, await readFile(join(configured, name))]),
+        );
+      };
+      const previous = await generation();
+      for (const directory of directories) {
+        if (process.platform === "win32") {
+          node([bin, "build", "-p", directory], work);
+          node([bin, "build", join(directory, "main.mts")], work);
+        }
+        assert.deepEqual(await generation(), previous);
+      }
+
+      // A genuine CJS/ESM declaration-output mismatch is not an alias
+      // problem. The short-spelled native graph used to miss this error,
+      // even though the same long-spelled graph correctly diagnosed it.
+      const manifest = join(consumer, "node_modules/fixture-dual-ordinary/package.json");
+      const original = await readFile(manifest, "utf8");
+      try {
+        await writeFile(manifest, JSON.stringify({ ...JSON.parse(original), type: "commonjs" }));
+        const rejected = (args) => {
+          const p = spawnSync(process.execPath, args, {
+            cwd: work,
+            encoding: "utf8",
+            timeout: 120_000,
+            windowsHide: true,
+          });
+          assert.ifError(p.error);
+          assert.equal(p.signal, null);
+          assert.notEqual(p.status, 0, p.stdout + p.stderr);
+          assert.match(p.stdout + p.stderr, /TS18125/u);
+          assert.doesNotMatch(p.stdout + p.stderr, /the ordinary import ran its type owner/u);
+        };
+        rejected([native, "-p", join(physical, "tsconfig.json"), "--runExternalCode", "--noEmit"]);
+        for (const directory of directories) {
+          rejected([bin, "build", "-p", directory]);
+          rejected([bin, "build", join(directory, "main.mts")]);
+          assert.deepEqual(await generation(), previous);
+        }
+      } finally {
+        await writeFile(manifest, original);
+      }
     },
   );
 
