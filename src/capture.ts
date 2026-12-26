@@ -70,6 +70,7 @@ function callableFacts(
 
 interface Site {
   readonly scalarBase?: readonly string[];
+  readonly queryLocal?: true;
   readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
@@ -273,7 +274,7 @@ export class CaptureLedger {
     const sites: Site[] = [];
     const shapes: Site[] = [];
     const prior = this.#file(file).sites.filter(
-      (s) => s.array && start <= s.start && s.end <= expression.end,
+      (s) => (s.array || s.queryLocal) && start <= s.start && s.end <= expression.end,
     );
     const local = new Map<string, Atom>();
     const id = (d: ts.Node) => this.declarationId(d);
@@ -302,7 +303,15 @@ export class CaptureLedger {
       }
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
-      const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
+      // A recapture of an already checked local query may contain only the
+      // query, not its declaration. Preserve that original scope below.
+      const priorLocalQuery =
+        ts.isTypeQueryNode(node) &&
+        prior.some(
+          (site) => site.queryLocal && site.start === node.getStart() && site.end === node.end,
+        );
+      const facts =
+        !priorLocalQuery && node !== directInline && inspectCapture(node, checker, anchor, query);
       const deferred = capturedReturnSite(node) || ts.isTypeQueryNode(node);
       if (deferred) {
         node.forEachChild(walk); // Report existing lexical/parameter facts before selected types.
@@ -328,7 +337,8 @@ export class CaptureLedger {
     walk(expression);
     sites.push(...shapes);
     // A later syntax capture may impose additional obligations. It cannot
-    // replace the original one with an intervening wider inferred type.
+    // replace the original one with an intervening wider inferred type or
+    // lose the exact scope of an already authenticated local query.
     for (const site of prior) {
       const rebind = (a: Atom) => (typeof a === "string" ? (local.get(a) ?? a) : a);
       sites.push({
@@ -630,7 +640,7 @@ export class CaptureLedger {
         node &&
         (site.callable
           ? callableFacts(node, checker, anchor)
-          : inspectCapture(node, checker, anchor, site.query));
+          : inspectCapture(node, checker, anchor, site.query, site.queryLocal));
       if (unavailable || !matchesFacts(site, observed)) {
         return false;
       }
@@ -689,7 +699,8 @@ export class CaptureLedger {
         continue;
       }
       const observed =
-        node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
+        node &&
+        inspectCapture(node, checker, (d) => this.declarationId(d), site.query, site.queryLocal);
       if (!matchesFacts(site, observed)) {
         const loc = this.origin(file, site.start);
         const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
