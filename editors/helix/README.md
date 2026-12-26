@@ -29,6 +29,10 @@ server to install.
    mode after `target.fi`, and press `Ctrl-x` for completion. Select `fields` with
    `Tab`, then press `Enter`. No build or macro evaluation is required after an edit.
 
+Stock TypeScript auto-import may omit `with { type: "macro" }`; add it when
+intending a macro call and leave ordinary runtime imports unmarked
+(`mprog check` diagnoses unmarked compile-only dependencies).
+
 `hx --health typescript` and `hx --health tsx` should list `mprog-typescript`
 resolving to `node`, plus their working Tree-sitter parser and highlight
 queries. That's not proof of a running mapper: use `gd` above to check it end to end. If it fails, run
@@ -71,13 +75,16 @@ npm install --save-dev --save-exact typescript@7.1.2 "../mprog.ts/mprog.ts-0.1.0
 
 Copy or merge `node_modules/mprog.ts/editors/helix/languages.toml` into that
 workspace's `.helix/languages.toml`, following the same trust step. For a new
-ES module project, set `"type": "module"` in `package.json` and use:
+ES module project, set `"type": "module"` in `package.json`. The following
+configuration is for editor checks only: `noEmit: true` also prevents
+`mprog build` from writing application output. For a buildable project, use
+the [new-project quickstart](../../README.md#start-a-new-project) instead.
 
 ```json
 {
   "compilerOptions": { "strict": true, "target": "es2023", "module": "nodenext", "noEmit": true },
   "contentMappers": [{ "package": "mprog.ts", "extensions": [".tmacro"] }],
-  "include": ["**/*.ts", "**/*.tsx", "**/*.tmacro"]
+  "include": ["**/*.ts", "**/*.mts", "**/*.cts", "**/*.tsx", "**/*.tmacro"]
 }
 ```
 

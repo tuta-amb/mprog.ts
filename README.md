@@ -211,6 +211,20 @@ it from its siblings: enumeration order and a matching display name are not proo
 If a hole cannot be reified, give the macro an accessible caller type rather than
 pasting the display string.
 
+For the [example validator](examples/validator/macros.tmacro)'s simple `Person`
+type name, you can allocate a hygienic function name before constructing its quote:
+
+```ts
+const name = Reflect.freshIdentifier("validate" + target.name);
+```
+
+Use `function ~{name}(input: unknown): asserts input is ~{target}[]` as the
+header of the existing quoted function, keeping its complete validation body.
+A string alone is data, not a binding. Reuse the identifier token if you need
+to refer to that binding. Reflected display names are not always valid
+identifiers: supply a valid, non-keyword hint. Hygiene may also change the
+emitted spelling (for example, `validatePerson$macro1`).
+
 ## Development
 
 The compiler lives in `src/`. [`types/meta.d.ts`](types/meta.d.ts) declares the `mprog.ts/meta` API. Run `npm run check:example` to build the mapper and type-check the [validator](examples/validator/main.ts) with native TypeScript. To edit it, open the **repository root**, not just `examples/validator/`, so the mapper is inside the workspace. Choose the [Helix setup](editors/helix/README.md) or [VS Code setup](editors/vscode/README.md).

@@ -37,13 +37,19 @@ For a standalone project, install the tarball there and use the package name
    {
      "compilerOptions": {"strict":true,"module":"esnext","moduleResolution":"bundler","noEmit":true},
      "contentMappers":[{"package":"mprog.ts","extensions":[".tmacro"]}],
-     "include":["**/*.ts","**/*.tmacro"]
+     "include":["**/*.ts","**/*.mts","**/*.cts","**/*.tsx","**/*.tmacro"]
    }
    ```
+
+   If your application uses JSX, retain its compatible native `jsx` option.
 4. Trust the workspace **only if you trust its dependencies**; configured content
    mapper packages are executable programs. Keep `js/ts.contentMappers.enabled`
    enabled. Open a `.tmacro` in the configured project and use **Ctrl+Space**
    (or **Trigger Suggest**) after a typed object and dot.
+
+Stock TypeScript auto-import may omit `with { type: "macro" }`; add it when
+intending a macro call and leave ordinary runtime imports unmarked
+(`mprog check` diagnoses unmarked compile-only dependencies).
 
 Syntax highlighting works without trust. This extension opts into configured
 projects only. For a loose file without a tsconfig, semantic features will not
