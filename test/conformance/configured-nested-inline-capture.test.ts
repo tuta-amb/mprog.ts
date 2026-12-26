@@ -34,7 +34,7 @@ test("a nested return retarget cannot invoke its surviving residual before rejec
   );
 });
 
-test("a nested inferred record cannot acquire a literal return member when recaptured", async () => {
+test("a captured primitive property cannot acquire a narrower literal when a nested inferred return moves", async () => {
   await assert.rejects(
     compileProject({
       entry: "main.ts",
@@ -42,6 +42,20 @@ test("a nested inferred record cannot acquire a literal return member when recap
         "ops.tmacro": `${meta}export function retarget(fn:Quote<()=>unknown>):Quote<()=>{n:0}>{return fn as Quote<()=>{n:0}>}`,
         "main.ts":
           'import {retarget} from "./ops.tmacro" with {type:"macro"};export const fn=retarget((void 0,()=>({n:0})));',
+      },
+    }),
+    /main\.ts:1:98: Captured primitive property's inferred native type changed when moved/u,
+  );
+});
+
+test("a nested inferred record from an identifier retains its own native signature return", async () => {
+  await assert.rejects(
+    compileProject({
+      entry: "main.ts",
+      files: {
+        "ops.tmacro": `${meta}export function retarget(fn:Quote<()=>unknown>):Quote<()=>{n:0}>{return fn as Quote<()=>{n:0}>}`,
+        "main.ts":
+          'import {retarget} from "./ops.tmacro" with {type:"macro"};const one=0;export const fn=retarget((void 0,()=>({n:one})));',
       },
     }),
     /nested function's inferred return or narrowing/i,

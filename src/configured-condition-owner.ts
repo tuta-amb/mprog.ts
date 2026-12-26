@@ -15,12 +15,17 @@ function moduleName(n: ts.Node): n is ts.StringLiteralLikeNode {
 }
 
 export function dependencies(p: Project, sf: ts.SourceFile) {
-  const edges: { offset: number; identity: string; checked: string | undefined }[] = [];
+  const edges: {
+    offset: number;
+    identity: string;
+    checked: string | undefined;
+    target: string | undefined;
+  }[] = [];
   const add = (offset: number, name: string, resolution: unknown, target: string | undefined) => {
     // A package ID may redirect the checker even when the resolver's physical path
     // is unchanged. Comparing only one of these can certify the wrong declaration.
     const checked = target ? p.program.getSourceFile(target)?.fileName : undefined;
-    edges.push({ offset, identity: JSON.stringify([name, resolution, checked]), checked });
+    edges.push({ offset, identity: JSON.stringify([name, resolution, checked]), checked, target });
   };
   for (const spec of sf.imports) {
     if (moduleName(spec)) {

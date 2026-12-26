@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { basename } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ast from "typescript/ast";
@@ -285,8 +286,9 @@ test("two genuine retained package declarations cannot authorize a different nat
     "src/types.d.mts",
     'import type {Payload} from "both";export {};declare global{interface Packet{body:Payload}}',
   );
-  const a = f.write("node_modules/both/a.d.mts", "export interface Payload{n:number}");
-  const b = f.write("node_modules/both/b.d.mts", "export interface Payload{n:number}");
+  const payload = "export interface Payload{n:number}";
+  f.write("node_modules/both/a.d.mts", payload);
+  f.write("node_modules/both/b.d.mts", payload);
   const manifest = (chosen: string) => ({
     name: "both",
     version: "1.0.0",
@@ -302,25 +304,45 @@ test("two genuine retained package declarations cannot authorize a different nat
   using session = openConfiguredProject(f.cfg, []);
   const original = session.base;
   const { sources } = discoverApplication(session);
-  const nativeA = requireSourceFile(original.program, a).fileName;
-  const nativeB = requireSourceFile(original.program, b).fileName;
-  assert.ok(sources.has(nativeA) && sources.has(nativeB));
   const name = (p: typeof original) => {
     const node = requireSourceFile(p.program, main).statements.find(ast.isVariableStatement)
       ?.declarationList.declarations[0].type;
     assert.ok(node && ast.isTypeReferenceNode(node) && ast.isIdentifier(node.typeName));
     return node.typeName;
   };
-  const owner = (p: typeof original) => {
-    const imp = requireSourceFile(p.program, root).statements.find(ast.isImportDeclaration);
+  // A package resolution can select a different physical path spelling on
+  // Windows. Identify both owners from the actual native imported aliases,
+  // not from the Node path that wrote the fixture.
+  const owner = (p: typeof original, importer: string, specifier: string) => {
+    const imp = requireSourceFile(p.program, importer).statements.find(
+      (s): s is ast.ImportDeclaration =>
+        ast.isImportDeclaration(s) &&
+        ast.isStringLiteral(s.moduleSpecifier) &&
+        s.moduleSpecifier.text === specifier,
+    );
     const named = imp?.importClause?.namedBindings;
-    assert.ok(named && ast.isNamedImports(named));
+    assert.ok(named && ast.isNamedImports(named) && named.elements.length === 1);
     const symbol = p.checker.getSymbolAtLocation(named.elements[0].name);
     assert.ok(symbol && symbol.flags & SymbolFlags.Alias);
-    return p.checker.getAliasedSymbol(symbol).declarations[0].resolve()?.getSourceFile().fileName;
+    const declarations = p.checker.getAliasedSymbol(symbol).declarations;
+    assert.equal(declarations.length, 1);
+    const declaration = declarations[0].resolve();
+    assert.ok(declaration && ast.isInterfaceDeclaration(declaration));
+    assert.equal(declaration.name.text, "Payload");
+    const file = declaration.getSourceFile();
+    assert.equal(requireSourceFile(p.program, file.fileName), file);
+    assert.ok(p.program.getSourceFileMetadata(file.fileName));
+    return file.fileName;
   };
   assert.deepEqual(original.program.getSemanticDiagnostics(), []);
-  assert.equal(owner(original), nativeA);
+  const nativeA = owner(original, main, "both/a");
+  const nativeB = owner(original, main, "both/b");
+  assert.notEqual(nativeA, nativeB);
+  assert.equal(basename(nativeA), "a.d.mts");
+  assert.equal(basename(nativeB), "b.d.mts");
+  assert.equal(sources.get(nativeA), payload);
+  assert.equal(sources.get(nativeB), payload);
+  assert.equal(owner(original, root, "both"), nativeA);
   const binding = ambientRootBinding(original, name(original));
   assert.ok(binding);
   assert.equal(
@@ -333,8 +355,12 @@ test("two genuine retained package declarations cannot authorize a different nat
   using changed = openConfiguredProject(f.cfg, []);
   const peer = changed.base;
   assert.deepEqual(peer.program.getSemanticDiagnostics(), []);
-  assert.equal(owner(peer), requireSourceFile(peer.program, b).fileName);
-  assert.notEqual(owner(peer), owner(original));
+  const selectedA = owner(peer, main, "both/a");
+  const selectedB = owner(peer, main, "both/b");
+  assert.equal(selectedA, nativeA);
+  assert.equal(selectedB, nativeB);
+  assert.equal(owner(peer, root, "both"), selectedB);
+  assert.notEqual(owner(peer, root, "both"), owner(original, root, "both"));
   assert.deepEqual(ambientRootBinding(peer, name(peer)), binding);
   for (const path of [nativeA, nativeB]) {
     assert.equal(

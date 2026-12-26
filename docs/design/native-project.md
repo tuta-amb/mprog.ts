@@ -128,3 +128,15 @@ Release evidence must name the tested config profile and actual hosted OS result
 - Switching from `dist1` to `dist2`, or to `noEmit` without `outDir`, made a broad include discover yesterday's declaration and private ambient type. Masking the prior generation matched the physical clean tree's TS2304 while preserving an unrelated declaration in another `dist1` directory.
 
 Private lexical type witnesses use [configured authoring peers](./native-author-peer.md).
+For a private application array witness, reopen the actual selected project
+in its current stage. A stock native type printer may name a type through an
+import-type occurrence, including a different NodeNext import/require
+condition from the original checked reference. Allow that extra native
+occurrence only inside the inserted type annotation, with an already
+selected physical resolver target and checked owner. Preserve the original
+native source/config membership, bytes of untouched inputs, original
+resolved dependency occurrences, and ordered ambient contributors. If a
+batch would introduce new source authority, retry its independent
+annotations without it; an unnameable discarded argument must not prevent
+an otherwise valid sibling proof. Neither the private type annotation nor
+its import occurrence enters application output or source maps.

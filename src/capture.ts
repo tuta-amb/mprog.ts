@@ -5,6 +5,8 @@ import * as ts from "typescript/ast";
 import type { Checker } from "typescript/sync";
 import {
   type Atom,
+  arrayFacts,
+  assignmentPattern,
   type CaptureFacts,
   capturedReturnSite,
   inspectCapture,
@@ -17,6 +19,14 @@ import {
   offsetRetainedContext,
   type RetainedQuoteContext,
 } from "./capture-types.ts";
+import {
+  type ArrayCheck,
+  type ArrayProof,
+  checkArrays,
+  type OpenPeer,
+  type SelectArrayPeer,
+  sameAtom,
+} from "./captured-array.ts";
 import { concreteSignature } from "./captured-callable.ts";
 
 import { appendOriginRun, type MapProvenance, type OriginRun } from "./source-map-provenance.ts";
@@ -66,6 +76,8 @@ interface Site {
   readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
+  readonly array?: ArrayProof;
+  readonly opaque?: true;
   readonly query?: boolean;
   readonly start: number;
   readonly end: number;
@@ -80,13 +92,7 @@ function matchesFacts(expected: Site, observed: CaptureFacts | undefined | false
     return false;
   }
   const match = (atoms: readonly Atom[]) =>
-    observed.atoms.length === atoms.length &&
-    observed.atoms.every((a, i) => {
-      const b = atoms[i];
-      return typeof a === "string" || typeof b === "string"
-        ? a === b
-        : a.relative === b.relative && a.kind === b.kind;
-    });
+    observed.atoms.length === atoms.length && observed.atoms.every((a, i) => sameAtom(a, atoms[i]));
   return match(expected.atoms) || (!!expected.scalarBase && match(expected.scalarBase));
 }
 
@@ -298,6 +304,11 @@ export class CaptureLedger {
     });
     const sites: Site[] = [];
     const shapes: Site[] = [];
+    const prior = this.#file(file).sites.filter(
+      (s) => s.array && start <= s.start && s.end <= expression.end,
+    );
+    const local = new Map<string, Atom>();
+    const id = (d: ts.Node) => this.declarationId(d);
     const anchor = (node: ts.Node): Atom => {
       if (
         node.getSourceFile() === expression.getSourceFile() &&
@@ -309,12 +320,24 @@ export class CaptureLedger {
       return this.declarationId(node);
     };
     function walk(node: ts.Node): void {
+      if (prior.length) {
+        local.set(id(node), { kind: node.kind, relative: node.getStart() - start });
+      }
+      if (!query && ts.isArrayLiteralExpression(node) && !assignmentPattern(node)) {
+        shapes.push({
+          start: node.getStart() - start,
+          end: node.end - start,
+          kind: node.kind,
+          array: { bindings: [] },
+          ...arrayFacts(node, checker, anchor),
+        });
+      }
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
       const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
-      const deferred = capturedReturnSite(node);
+      const deferred = capturedReturnSite(node) || ts.isTypeQueryNode(node);
       if (deferred) {
-        node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
+        node.forEachChild(walk); // Report existing lexical/parameter facts before selected types.
       }
       if (facts) {
         // Keep a binding, selected signature or return diagnostic ahead of
@@ -336,8 +359,71 @@ export class CaptureLedger {
     }
     walk(expression);
     sites.push(...shapes);
+    // A later syntax capture may impose additional obligations. It cannot
+    // replace the original one with an intervening wider inferred type.
+    for (const site of prior) {
+      const rebind = (a: Atom) => (typeof a === "string" ? (local.get(a) ?? a) : a);
+      sites.push({
+        ...site,
+        start: site.start - start,
+        end: site.end - start,
+        atoms: site.atoms.map(rebind),
+        array: site.array && { ...site.array, bindings: site.array.bindings.map(rebind) },
+      });
+    }
     this.#caps.set(token, { sites, spans: slice(this.#file(file).spans, start, expression.end) });
     return token;
+  }
+
+  /** Certify directly from the preflight argument, before any edited result
+   * can influence its contextual type. Only current argument tokens qualify. */
+  certifyArrays(
+    file: string,
+    call: ts.CallExpression,
+    captures: ReadonlyMap<number, CapturedExpression>,
+    checker: Checker,
+    open: OpenPeer,
+    print: (node: ts.TypeNode) => string,
+    select?: SelectArrayPeer,
+  ) {
+    const checks: ArrayCheck[] = [];
+    const source = call.getSourceFile();
+    for (const [index, token] of captures) {
+      const argument = call.arguments[index];
+      if (
+        !argument ||
+        this.#names.get(source.fileName) !== file ||
+        token.text !== argument.getText() ||
+        !this.matchesOriginal(token, file, argument.getStart(), argument.end)
+      ) {
+        continue;
+      }
+      const start = argument.getStart();
+      for (const site of this.#caps.get(token)?.sites ?? []) {
+        if (!site.array || site.array.retained || site.array.receipt || site.unavailable) {
+          continue;
+        }
+        const node = ts.getTokenAtPosition(source, start + site.start).parent;
+        if (
+          !ts.isArrayLiteralExpression(node) ||
+          node.getStart() !== start + site.start ||
+          node.end !== start + site.end
+        ) {
+          continue;
+        }
+        checks.push({
+          node,
+          proof: site.array,
+          donor: { call, index },
+          atoms: site.atoms,
+          anchor: (d, pos) =>
+            d.getSourceFile().fileName === source.fileName && pos >= start && pos < argument.end
+              ? { relative: pos - start, kind: d.kind }
+              : this.declarationId(d, pos),
+        });
+      }
+    }
+    checkArrays(this, source, checker, checks, open, print, select);
   }
 
   /** The checked macro argument is still present in this ledger while the
@@ -434,15 +520,20 @@ export class CaptureLedger {
     state.spans = spans;
     state.sites = state.sites.flatMap((site) => shifted(site, ordered) ?? []);
     for (const { site, base } of added) {
+      const bind = (atom: Atom) =>
+        typeof atom === "string"
+          ? atom
+          : `${atom.kind}/${this.identity(file, base + atom.relative)}`;
       state.sites.push({
         ...site,
+        array: site.array && {
+          ...site.array,
+          retained: true,
+          bindings: site.array.bindings.map(bind),
+        },
         start: base + site.start,
         end: base + site.end,
-        atoms: site.atoms.map((atom) =>
-          typeof atom === "string"
-            ? atom
-            : atom.kind + "/" + this.identity(file, base + atom.relative),
-        ),
+        atoms: site.atoms.map(bind),
       });
     }
   }
@@ -548,6 +639,26 @@ export class CaptureLedger {
         }
         return identity ?? "";
       };
+      if (site.array) {
+        const facts =
+          node &&
+          ts.isArrayLiteralExpression(node) &&
+          !assignmentPattern(node) &&
+          arrayFacts(node, checker, anchor);
+        if (
+          !facts ||
+          unavailable ||
+          site.opaque ||
+          facts.opaque ||
+          facts.unavailable ||
+          site.unavailable ||
+          facts.atoms.length !== site.atoms.length ||
+          facts.atoms.some((a, i) => !sameAtom(a, site.atoms[i]))
+        ) {
+          return false;
+        }
+        continue;
+      }
       const observed =
         node &&
         (site.callable
@@ -560,7 +671,13 @@ export class CaptureLedger {
     return true;
   }
 
-  verify(file: string, source: ts.SourceFile, checker: Checker): void {
+  verify(
+    file: string,
+    source: ts.SourceFile,
+    checker: Checker,
+    open?: OpenPeer,
+    select?: SelectArrayPeer,
+  ): void {
     this.#names.set(source.fileName, file);
     if (!this.#files.has(file)) {
       this.#files.set(file, {
@@ -579,6 +696,7 @@ export class CaptureLedger {
         ],
       });
     }
+    const changed: ArrayCheck[] = [];
     for (const site of this.#file(file).sites) {
       let node: ts.Node | undefined = ts.getTokenAtPosition(source, site.start);
       // get()("a") has two CallExpressions of the same kind and start. Ascend
@@ -588,6 +706,26 @@ export class CaptureLedger {
         (node.kind !== site.kind || node.getStart() !== site.start || node.end !== site.end)
       ) {
         node = node.parent;
+      }
+      if (site.array && node && ts.isArrayLiteralExpression(node) && !assignmentPattern(node)) {
+        const facts = arrayFacts(node, checker, (d) => this.declarationId(d));
+        if (
+          !site.opaque &&
+          !facts.opaque &&
+          !site.unavailable &&
+          !facts.unavailable &&
+          facts.atoms.length === site.atoms.length &&
+          facts.atoms.every((a, i) => a === site.atoms[i])
+        ) {
+          continue;
+        }
+        changed.push({
+          node,
+          proof: site.array,
+          atoms: facts.atoms,
+          anchor: (d, pos) => this.declarationId(d, pos),
+        });
+        continue;
       }
       const observed =
         node && inspectCapture(node, checker, (d) => this.declarationId(d), site.query);
@@ -601,6 +739,18 @@ export class CaptureLedger {
         }
         throw new Error(
           `${loc.file}:${loc.line}:${loc.column}: ${hole}Captured ${site.label} changed when moved; bind it explicitly or keep the original lexical context.`,
+        );
+      }
+    }
+    if (changed.length) {
+      const verified = open && checkArrays(this, source, checker, changed, open, undefined, select);
+      for (const check of changed) {
+        if (verified?.has(check)) {
+          continue;
+        }
+        const loc = this.origin(file, check.node.getStart());
+        throw new Error(
+          `${loc.file}:${loc.line}:${loc.column}: Captured array construction changed when moved; bind it explicitly or keep the original lexical context.`,
         );
       }
     }

@@ -19,6 +19,7 @@ import {
 } from "typescript/sync";
 import { type CaptureEdit, CaptureLedger } from "./capture.ts";
 import type { RenderedExpression } from "./capture-types.ts";
+import type { SelectArrayPeer } from "./captured-array.ts";
 import {
   type CallableUse,
   erasedCallableDeclarations,
@@ -58,6 +59,7 @@ import type {
   PreparedMacroModule,
   ReflectedType,
 } from "./compiler-types.ts";
+import { retainsOrdinaryPeerInputs } from "./configured-author-peer.ts";
 import { ConfiguredImports, unusedMarkedImports } from "./configured-links.ts";
 import {
   type ConfiguredSession,
@@ -581,8 +583,22 @@ export async function compileProject(
         continue;
       }
     }
+    const selectArrayPeer =
+      (source: ast.SourceFile): SelectArrayPeer =>
+      (snapshot, move, inserted) => {
+        const peer = select(snapshot);
+        return !native || retainsOrdinaryPeerInputs(project, peer, source, move, inserted)
+          ? peer
+          : undefined;
+      };
     for (const { file, parsed } of live) {
-      ledger.verify(file, parsed, checker);
+      ledger.verify(
+        file,
+        parsed,
+        checker,
+        (text) => checkedOverlay(new Map([[parsed.fileName, text]])),
+        selectArrayPeer(parsed),
+      );
     }
     if (objectSurface) {
       const { file, start, end } = objectSurface;
@@ -1025,6 +1041,15 @@ export async function compileProject(
         );
         call = ready.call;
         const { node, imp } = call;
+        ledger.certifyArrays(
+          p.file,
+          node,
+          ready.captures,
+          checker,
+          (text) => checkedOverlay(new Map([[node.getSourceFile().fileName, text]])),
+          (n) => api.printer.printNode(n),
+          selectArrayPeer(node.getSourceFile()),
+        );
         const depth = ledger.depth(p.file, node.getStart()) + 1;
         if (depth > budget) {
           throw new Error(`Macro expansion exceeded ${budget} rounds (cycle or expansion budget)`);

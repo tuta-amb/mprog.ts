@@ -18,8 +18,9 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
         shard: [1, 2]
     runs-on: ${{ matrix.os }}
-    # Hosted Windows needs headroom for the larger native shard and packed gates.
-    timeout-minutes: 40
+    # The configured Windows native shard already approaches 35 minutes.
+    # Leave room for the larger proof corpus and installed-package gates.
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash

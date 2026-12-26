@@ -52,6 +52,118 @@ function metadata(p: Project, f: ts.SourceFile) {
     p.program.getSourceFileMetadata(f.fileName),
   ];
 }
+/** A private ordinary-source annotation may name a type through a native
+ * import occurrence. It must not introduce a new selected (or physically
+ * redirected) source, or retarget the actual stage's original import graph.
+ * Unlike an author supplement, the edited bytes are checked directly by
+ * the ordinary peer's caller. */
+export function retainsOrdinaryPeerInputs(
+  base: Project,
+  peer: Project,
+  source: ts.SourceFile,
+  move: (position: number) => number,
+  inserted: (start: number, end: number) => boolean,
+): boolean {
+  const names = new Set<string>(base.program.getSourceFileNames());
+  const afterNames = peer.program.getSourceFileNames();
+  const configs = base.program.getConfigFileNames();
+  if (
+    !base.configFileName ||
+    base.program.getSourceFile(source.fileName) !== source ||
+    source.contentMapper ||
+    source.canonicalSourceFileName ||
+    source.virtualFileName ||
+    source.supplementalSourceFileNames?.length ||
+    source.text !== source.originalText ||
+    peer.configFileName !== base.configFileName ||
+    !isDeepStrictEqual(peer.parsedCommandLine.options, base.parsedCommandLine.options) ||
+    !isDeepStrictEqual(peer.program.getRootFileNames(), base.program.getRootFileNames()) ||
+    !isDeepStrictEqual(peer.program.getConfigFileNames(), configs) ||
+    configs.some(
+      (n) =>
+        peer.program.getConfigSourceFile(n)?.text !== base.program.getConfigSourceFile(n)?.text,
+    ) ||
+    names.size !== afterNames.length ||
+    afterNames.some((n) => !names.has(n)) ||
+    !isDeepStrictEqual(ambientContributors(peer), ambientContributors(base))
+  ) {
+    return false;
+  }
+  const physical = new Set<string>();
+  const extra: ReturnType<typeof dependencies> = [];
+  for (const name of names) {
+    const f = base.program.getSourceFile(name);
+    const next = peer.program.getSourceFile(name);
+    if (
+      !f ||
+      !next ||
+      f.fileName !== next.fileName ||
+      f.path !== next.path ||
+      !isDeepStrictEqual(metadata(base, f), metadata(peer, next))
+    ) {
+      return false;
+    }
+    const before = dependencies(base, f);
+    const after = dependencies(peer, next);
+    for (const { target, checked } of before) {
+      if (target && checked) {
+        physical.add(JSON.stringify([target, checked]));
+      }
+    }
+    if (f !== source) {
+      if (
+        f.text !== next.text ||
+        f.originalText !== next.originalText ||
+        !isDeepStrictEqual(mapping(f), mapping(next)) ||
+        !isDeepStrictEqual(before, after)
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (next.text !== next.originalText) {
+      return false;
+    }
+    const retained = new Set<(typeof after)[number]>();
+    for (const edge of before) {
+      const actual = after.find(
+        (e) => !retained.has(e) && e.offset === move(edge.offset) && e.identity === edge.identity,
+      );
+      if (!actual) {
+        return false;
+      }
+      retained.add(actual);
+    }
+    for (const e of after) {
+      if (retained.has(e)) {
+        continue;
+      }
+      const spec = next.imports.find((n) => n.getStart() === e.offset);
+      const literal = spec?.parent;
+      if (
+        !spec ||
+        !(ts.isStringLiteral(spec) || ts.isNoSubstitutionTemplateLiteral(spec)) ||
+        !literal ||
+        !ts.isLiteralTypeNode(literal) ||
+        literal.literal !== spec ||
+        !ts.isImportTypeNode(literal.parent) ||
+        literal.parent.argument !== literal ||
+        !inserted(literal.parent.getStart(), literal.parent.end)
+      ) {
+        return false;
+      }
+      extra.push(e);
+    }
+  }
+  return extra.every(
+    (e) =>
+      !!e.checked &&
+      !!e.target &&
+      names.has(e.checked) &&
+      (e.target === e.checked || physical.has(JSON.stringify([e.target, e.checked]))),
+  );
+}
+
 function verifyGraph(
   base: Project,
   peer: Project,
