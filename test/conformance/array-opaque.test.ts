@@ -44,21 +44,49 @@ if(x.kind==="a"){console.log(stash(()=>{type Alias={v:typeof x};const a={v:x} as
   assert.match(built.stderr, /main\.ts:4:\d+: Captured .*type query.*changed when moved/iu);
 });
 
-test("copying a record, callable or scoped generic array with the same evidence is valid", (t) => {
+test("a saved native owner and closed record array remain valid", (t) => {
   const app = buildFixture(t, {
     ...owners,
     "ops.tmacro": `${saved}
-export function id(v:Quote<unknown>):Quote<unknown>{return v}
-export function drop(v:Quote<unknown>):Quote<number>{return quote{11}}`,
-    "main.ts": `${imports.replace("stash,replay", "stash,replay,id,drop")}
-const outside=()=>8;function declared(){return 9}
+export function id(v:Quote<unknown>):Quote<unknown>{return v}`,
+    "main.ts": `${imports.replace("stash,replay", "stash,replay,id")}
 let x:A|B=new A();if(x.kind==="a"){
  console.log(stash([{v:x}]));console.log((replay() as {v:A}[])[0]?.v.kind);
  console.log((id([{n:2}]) as {n:number}[])[0]?.n, (id([{}]) as object[]).length);
+}`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "7\na\n2 1");
+  assert.doesNotMatch(readFileSync(join(app.root, "dist/main.js"), "utf8"), /arrayPeer/u);
+});
+
+test("genuine inline and named callable arrays preserve their native evidence", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": `import type {Quote} from "mprog.ts/meta";export function id(v:Quote<unknown>):Quote<unknown>{return v}`,
+    "main.ts": `import {id} from "./ops.tmacro" with {type:"macro"};
+const outside=()=>8;function declared(){return 9}
+{
  console.log((id([()=>3]) as (()=>number)[])[0]?.(), (id([{fn:()=>4}]) as {fn:()=>number}[])[0]?.fn());
  console.log((id([outside,declared]) as (()=>number)[]).map(f=>f()).join(" "));
  const local=(n:number)=>n+10;function localNamed(n:number){return n+12}
  console.log((id([local,localNamed]) as ((n:number)=>number)[]).map(f=>f(0)).join(" "));
+}`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "3 4\n8 9\n10 12");
+  assert.doesNotMatch(readFileSync(join(app.root, "dist/main.js"), "utf8"), /arrayPeer/u);
+});
+
+test("scoped generic record arrays and copied aliases retain authentic evidence", (t) => {
+  const app = buildFixture(t, {
+    ...owners,
+    "ops.tmacro": `import type {Quote} from "mprog.ts/meta";
+export function id(v:Quote<unknown>):Quote<unknown>{return v}
+export function drop(v:Quote<unknown>):Quote<number>{return quote{11}}`,
+    "main.ts": `${imports.replace("stash,replay", "id,drop")}
+let x:A|B=new A();if(x.kind==="a"){
  const a=id(<T,>(v:T)=>[{v}]) as <T>(v:T)=>{v:T}[];
  const b=id(<T,>(v:T)=>[{inner:{v}}]) as <T>(v:T)=>{inner:{v:T}}[];
  const c=id(<T,>(v:T)=>{return [{v}]}) as <T>(v:T)=>{v:T}[];
@@ -69,7 +97,7 @@ let x:A|B=new A();if(x.kind==="a"){
   });
   const built = app.build();
   assert.equal(built.status, 0, built.stderr);
-  assert.equal(app.app().stdout.trim(), "7\na\n2 1\n3 4\n8 9\n10 12\n5 6 7 1\n11");
+  assert.equal(app.app().stdout.trim(), "5 6 7 1\n11");
   assert.doesNotMatch(readFileSync(join(app.root, "dist/main.js"), "utf8"), /arrayPeer/u);
 });
 
