@@ -74,6 +74,7 @@ interface Site {
   readonly callable?: true;
   readonly typeHole?: string;
   readonly array?: ArrayProof;
+  readonly opaque?: true;
   readonly query?: boolean;
   readonly start: number;
   readonly end: number;
@@ -302,9 +303,9 @@ export class CaptureLedger {
       // The direct literal's own retained receipt already certifies its
       // outward type. Nested functions have no such erased value boundary.
       const facts = node !== directInline && inspectCapture(node, checker, anchor, query);
-      const deferred = capturedReturnSite(node);
+      const deferred = capturedReturnSite(node) || ts.isTypeQueryNode(node);
       if (deferred) {
-        node.forEachChild(walk); // Report existing lexical/parameter facts before their inferred return.
+        node.forEachChild(walk); // Report existing lexical/parameter facts before selected types.
       }
       if (facts) {
         // Keep a binding, selected signature or return diagnostic ahead of
@@ -614,6 +615,8 @@ export class CaptureLedger {
         if (
           !facts ||
           unavailable ||
+          site.opaque ||
+          facts.opaque ||
           facts.unavailable ||
           site.unavailable ||
           facts.atoms.length !== site.atoms.length ||
@@ -668,6 +671,8 @@ export class CaptureLedger {
       if (site.array && node && ts.isArrayLiteralExpression(node) && !assignmentPattern(node)) {
         const facts = arrayFacts(node, checker, (d) => this.declarationId(d));
         if (
+          !site.opaque &&
+          !facts.opaque &&
           !site.unavailable &&
           !facts.unavailable &&
           facts.atoms.length === site.atoms.length &&

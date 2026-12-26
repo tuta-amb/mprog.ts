@@ -4,12 +4,15 @@ import * as ts from "typescript/ast";
 import {
   type Checker,
   type Symbol as NativeSymbol,
+  ObjectFlags,
   type Signature,
+  SignatureKind,
   SymbolFlags,
   type Type,
   TypeFlags,
   TypeFormatFlags,
 } from "typescript/sync";
+import { concreteSignature } from "./captured-callable.ts";
 import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
@@ -155,7 +158,12 @@ function unprovedCycle(d: ts.TypeAliasDeclaration): never {
 /** Native displays distinguish instantiations; record actual declarations and
  * substitutions as well. Never unfold an infinite polymorphic tuple as if it
  * were a disk-full of distinct authored argument lists. */
-export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] {
+export function typeFacts(
+  type: Type,
+  checker: Checker,
+  anchor: Anchor,
+  extra?: (type: Type) => Atom[],
+): Atom[] {
   const seen = new Set<Type>();
   const expanded = new Map<NativeSymbol, number>();
   const equations = new Map<NativeSymbol, Atom[] | undefined>();
@@ -198,6 +206,10 @@ export function typeFacts(type: Type, checker: Checker, anchor: Anchor): Atom[] 
     const symbol = t.getSymbol();
     if (symbol) {
       atoms.push("symbol", ...symbolFacts(symbol, anchor));
+    }
+    const additional = extra?.(t);
+    if (additional?.length) {
+      atoms.push("selected member binders", ...additional);
     }
     seen.add(t);
     const args = t.getAliasTypeArguments();
@@ -403,11 +415,138 @@ export function capturedReturnSite(
   );
 }
 
+function structuralObject(t: Type) {
+  return (
+    t.isObjectType() &&
+    !t.isTypeReference() &&
+    !!(t.objectFlags & (ObjectFlags.Anonymous | ObjectFlags.Mapped | ObjectFlags.ReverseMapped))
+  );
+}
+
+/** Exact existing native facts suffice for a closed anonymous data surface
+ * or an actual named callable with closed native signature leaves. Collect
+ * only actual declaration owners; primitive leaves have none.
+ * Other structural members need the separately certified directional peer.
+ * This is a bounded completeness test, not a description of arbitrary types. */
+function closedMemberBindings(type: Type, checker: Checker, anchor: Anchor): Atom[] | undefined {
+  const bindings: Atom[] = [];
+  const active = new Set<Type>();
+  let remaining = 256;
+  function closed(t: Type, path: readonly string[], dataSurface = true): boolean {
+    if (--remaining < 0 || t.isErrorType() || t.getAliasSymbol()) {
+      return false;
+    }
+    if (t.isTypeParameter()) {
+      const declarations = t.getSymbol()?.declarations;
+      const d = declarations?.length === 1 && declarations[0].resolve();
+      if (!d || !ts.isTypeParameterDeclaration(d) || checker.getTypeAtLocation(d).id !== t.id) {
+        return false;
+      }
+      bindings.push(JSON.stringify(path), anchor(d));
+      return true;
+    }
+    if (t.isUnionType() || t.isIntersectionType()) {
+      return t.getTypes().every((part, i) => closed(part, [...path, `slot:${i}`], dataSurface));
+    }
+    if (
+      !t.getSymbol() &&
+      !(t.flags & (TypeFlags.EnumLike | TypeFlags.UniqueESSymbol)) &&
+      (!!(t.flags & TypeFlags.Intrinsic) || t.isLiteralType())
+    ) {
+      return true;
+    }
+    if (
+      !dataSurface ||
+      !structuralObject(t) ||
+      !t.isObjectType() ||
+      !(t.objectFlags & ObjectFlags.Anonymous) ||
+      active.has(t) ||
+      checker.getIndexInfosOfType(t).length ||
+      checker.getSignaturesOfType(t, SignatureKind.Construct).length
+    ) {
+      return false;
+    }
+    const owners = t.getSymbol()?.declarations;
+    const properties = checker.getPropertiesOfType(t);
+    if (checker.getSignaturesOfType(t, SignatureKind.Call).length) {
+      // Stock printing may detach an ordinary local named function. Only its
+      // exact, simple native signature can certify unchanged owner evidence.
+      const sig = path.length || properties.length ? undefined : concreteSignature(checker, t);
+      const d = sig?.declaration?.resolve();
+      if (
+        !sig ||
+        !d ||
+        sig.getThisParameter() ||
+        !(
+          (ts.isFunctionDeclaration(d) && d.name) ||
+          ((ts.isArrowFunction(d) || ts.isFunctionExpression(d)) &&
+            ts.isVariableDeclaration(d.parent) &&
+            ts.isIdentifier(d.parent.name) &&
+            d.parent.initializer === d)
+        ) ||
+        owners?.length !== 1 ||
+        owners[0].resolve() !== d ||
+        checker.getTypeAtLocation(d).id !== t.id
+      ) {
+        return false;
+      }
+      bindings.push("named callable", anchor(d));
+      return (
+        sig.getParameters().every((p, i) => {
+          const parameter = p.declarations.length === 1 && p.declarations[0].resolve();
+          return (
+            !!parameter &&
+            ts.isParameterDeclaration(parameter) &&
+            parameter.parent === d &&
+            closed(checker.getParameterType(sig, i), [`parameter:${i}`], false)
+          );
+        }) && closed(checker.getReturnTypeOfSignature(sig), ["return"], false)
+      );
+    }
+    active.add(t);
+    try {
+      return properties.every((member) => {
+        const d = member.declarations.length === 1 && member.declarations[0].resolve();
+        if (
+          !d ||
+          !(
+            ts.isPropertyAssignment(d) ||
+            ts.isShorthandPropertyAssignment(d) ||
+            ts.isPropertySignatureDeclaration(d)
+          ) ||
+          ts.isComputedPropertyName(d.name) ||
+          !owners?.some((owner) => owner.resolve() === d.parent)
+        ) {
+          return false;
+        }
+        const value = checker.getTypeOfPropertyOfType(t, member.name);
+        return !!value && closed(value, [...path, `member:${member.name}`]);
+      });
+    } finally {
+      active.delete(t);
+    }
+  }
+  return closed(type, []) ? bindings : undefined;
+}
+
 export function arrayFacts(n: ts.ArrayLiteralExpression, c: Checker, anchor: (d: ts.Node) => Atom) {
-  return latentFacts("array construction", () => {
+  let opaque = false;
+  const facts = latentFacts("array construction", () => {
     const t = c.getTypeAtLocation(n);
-    return t.isErrorType() ? undefined : typeFacts(t, c, anchor);
+    return t.isErrorType()
+      ? undefined
+      : typeFacts(t, c, anchor, (part) => {
+          if (structuralObject(part)) {
+            const bindings = closedMemberBindings(part, c, anchor);
+            if (bindings) {
+              return bindings;
+            }
+            opaque = true;
+          }
+          return [];
+        });
   });
+  return { ...facts, ...(opaque ? { opaque: true as const } : {}) };
 }
 
 /** The native AST represents assignment patterns as literal expressions.
@@ -500,6 +639,15 @@ export function inspectCapture(
       return { label: "implicit native array/tuple owner", atoms };
     }
     return { label: "implicit native array/tuple owner", atoms: ["unresolved"] };
+  }
+  if (ts.isTypeQueryNode(n)) {
+    // The value binding may remain the very same declaration even when the
+    // checker selects a different flow-sensitive type for an authored query.
+    // Preserve that native selection as well as its ordinary child bindings.
+    return latentFacts("native type query", () => {
+      const type = checker.getTypeFromTypeNode(n);
+      return type.isErrorType() ? undefined : typeFacts(type, checker, anchor);
+    });
   }
   if (ts.isImportTypeNode(n)) {
     return {

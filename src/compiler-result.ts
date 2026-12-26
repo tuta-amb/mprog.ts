@@ -163,11 +163,12 @@ function checkTypeBindings(
         ) {
           return true;
         }
-        // A lambda authored inside this call has no external declaration to
-        // rebind. Check its actual native signature below; a same-shaped
+        // A lambda inside this actual call or array construction has no
+        // external declaration to rebind. Check its native signature below; a same-shaped
         // function or method from a different scope is not an inline lambda.
         if (
-          ast.isCallExpression(site) &&
+          (ast.isCallExpression(site) ||
+            (construction === "inference" && ast.isArrayLiteralExpression(site))) &&
           (d.kind === ast.SyntaxKind.ArrowFunction || d.kind === ast.SyntaxKind.FunctionExpression)
         ) {
           for (let node: ast.Node | undefined = d.resolve(); node; node = node.parent) {

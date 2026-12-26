@@ -296,6 +296,22 @@ does not satisfy that shape obligation. This is not element-type identity:
 `(1|2)[]` may widen to `number[]`, and already fixed tuples may widen to
 arrays. Other native assignment, binding and selected-overload checks remain.
 
+A surviving constructed array must also retain its actual donor type in the
+native direction: a wider element type may not be inferred as a narrower one
+just because another expression masks the change in the overall result. Use
+the original argument's authenticated native annotation in a private check,
+then compare that type to the actual receiving literal by native assignment.
+Copies and recaptures cannot replace earlier obligations with a later wider
+one. Equal native displays cannot prove unchanged anonymous member owners;
+closed plain data surfaces may additionally preserve exact native type
+parameter owners, as may an actual named callable with a closed native
+signature. Other opaque member types require the native directional proof. An authored type query preserves its native selected type as well as
+its value-space binding. A demanded unnameable proof is diagnosed, while a
+discarded array never forces it. For example, a block-bodied generic function
+can give the private native proof a lexical statement scope not available in
+an otherwise opaque concise body. Neither the proof declarations nor their
+bytes enter emitted application source or maps. Native assignment patterns
+are not constructed arrays.
 
 Likewise, a directly authored primitive literal property in a captured object
 can acquire an unintended narrower native property type when the object moves.

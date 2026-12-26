@@ -40,7 +40,7 @@ function insertion(n: ts.Node) {
   }
 }
 
-/** Bind unaliased types in the actual lexical scopes in one private revision.
+/** Bind unaliased annotations in actual lexical scopes, batched by native spelling.
  * Donors are certified before the result witness can recontextualize them.
  * No probe is added to the source ledger or the emitted application. */
 export function checkArrays(
@@ -50,6 +50,61 @@ export function checkArrays(
   checks: readonly ArrayCheck[],
   open: OpenPeer,
   print?: (node: ts.TypeNode) => string,
+): Set<ArrayCheck> {
+  if (!print) {
+    return checkArrayBatch(ledger, source, checker, checks, open);
+  }
+  const printer = print;
+  function spellings(candidates: readonly ArrayCheck[], flags: NodeBuilderFlags) {
+    const result = new Map<ArrayCheck, string>();
+    for (const check of candidates) {
+      const node = checker.typeToTypeNode(checker.getTypeAtLocation(check.node), check.node, flags);
+      if (node && portableTypeRecipe(node)) {
+        const spelling = printer(node).trim();
+        if (spelling) {
+          result.set(check, spelling);
+        }
+      }
+    }
+    return result;
+  }
+  // A lexical native print can preserve a transitive import that the alias
+  // variant names incorrectly. Conversely, that variant can name an actual
+  // local alias or value that the default detached structurally. Certify at
+  // most two stock spellings; never replace a previously authenticated one.
+  const normal = spellings(checks, NodeBuilderFlags.NoTruncation);
+  const valid = checkArrayBatch(ledger, source, checker, checks, open, normal);
+  const preferred = spellings(
+    checks.filter((check) => !check.proof.receipt),
+    NodeBuilderFlags.NoTruncation |
+      NodeBuilderFlags.UseAliasDefinedOutsideCurrentScope |
+      NodeBuilderFlags.UseTypeOfFunction,
+  );
+  for (const [check, spelling] of preferred) {
+    if (normal.get(check) === spelling) {
+      preferred.delete(check);
+    }
+  }
+  for (const check of checkArrayBatch(
+    ledger,
+    source,
+    checker,
+    [...preferred.keys()],
+    open,
+    preferred,
+  )) {
+    valid.add(check);
+  }
+  return valid;
+}
+
+function checkArrayBatch(
+  ledger: CaptureLedger,
+  source: ts.SourceFile,
+  checker: Checker,
+  checks: readonly ArrayCheck[],
+  open: OpenPeer,
+  candidates?: ReadonlyMap<ArrayCheck, string>,
 ): Set<ArrayCheck> {
   const valid = new Set<ArrayCheck>();
   if (!checks.length) {
@@ -64,15 +119,7 @@ export function checkArrays(
       if (at === undefined) {
         return [];
       }
-      let spelling = check.proof.receipt?.text;
-      if (print) {
-        const candidate = checker.typeToTypeNode(
-          checker.getTypeAtLocation(check.node),
-          check.node,
-          NodeBuilderFlags.NoTruncation,
-        );
-        spelling = candidate && portableTypeRecipe(candidate) ? print(candidate).trim() : undefined;
-      }
+      const spelling = candidates ? candidates.get(check) : check.proof.receipt?.text;
       if (!spelling) {
         return [];
       }
@@ -119,11 +166,17 @@ export function checkArrays(
     ...program.getSyntacticDiagnostics([source.fileName]),
     ...program.getSemanticDiagnostics([source.fileName]),
   ];
-  const move = (p: number) => plans.reduce((pos, x) => pos + (x.at <= p ? x.insert.length : 0), p);
+  // A following statement can begin at the exact end of an array when its
+  // semicolon is omitted. An insertion there is outside the half-open node.
+  const move = (p: number, rightEdge = false) =>
+    plans.reduce(
+      (pos, x) => pos + (x.at < p || (!rightEdge && x.at === p) ? x.insert.length : 0),
+      p,
+    );
   for (const { check, start, offset, length, insert } of plans) {
     const { node, proof, anchor, atoms } = check;
     const from = move(node.getStart());
-    const to = move(node.end);
+    const to = move(node.end, true);
     if (
       errors.some(
         (d) =>
@@ -182,13 +235,16 @@ export function checkArrays(
     ) {
       continue;
     }
-    if (print) {
+    if (candidates) {
       const donor = check.donor;
       if (!donor) {
         continue;
       }
       const before = checker.getResolvedSignature(donor.call);
-      const call = callAt(file, { start: move(donor.call.getStart()), end: move(donor.call.end) });
+      const call = callAt(file, {
+        start: move(donor.call.getStart()),
+        end: move(donor.call.end, true),
+      });
       const arg = call?.arguments[donor.index];
       const bound = call && c.getResolvedSignature(call);
       if (
@@ -209,13 +265,16 @@ export function checkArrays(
       ) {
         continue;
       }
+      const bindings: Atom[] = [];
       const receipt = ledger.capturePeer(peer, c, (d) => {
         const key = inverse(d);
-        const idx = proof.bindings.findIndex((x) => sameAtom(x, key));
-        return String(idx < 0 ? proof.bindings.push(key) - 1 : idx);
+        const idx = bindings.findIndex((x) => sameAtom(x, key));
+        return String(idx < 0 ? bindings.push(key) - 1 : idx);
       });
       if (receipt && !synthetic) {
+        proof.bindings = bindings;
         proof.receipt = receipt;
+        valid.add(check);
       }
     } else if (
       proof.receipt &&
