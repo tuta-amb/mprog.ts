@@ -79,3 +79,44 @@ for (const used of [false, true]) {
     }
   });
 }
+
+test("a saved query keeps the native member owner of a same-displayed instantiated record before residual effects", (t) => {
+  const prelude = `import {Packet as A} from "./a.ts";import {Packet as B} from "./b.ts";
+import {stash,replay,sample} from "./ops.tmacro" with {type:"macro"};
+function wrap<T>(v:T){return {v}}
+type Mixed=ReturnType<typeof wrap<A>>|ReturnType<typeof wrap<B>>;
+function choose():Mixed{return wrap(new A())}
+const x=choose();
+function first(v:Mixed):v is ReturnType<typeof wrap<A>>{return v.v instanceof A}
+`;
+  const stash = "console.log(stash(()=>{type Selected=typeof x;return sample<Selected>()}));";
+  const replay = "console.log((replay() as ()=>string)());";
+  // The two actual selected native record types share the declaration of
+  // wrap's object literal, have no alias arguments, and both display
+  // {v: Packet}. Their selected v types belong to different private classes.
+  const f = buildFixture(t, {
+    "a.ts": 'export class Packet{private a=1;kind:"A"="A"}',
+    "b.ts": 'export class Packet{private b=1;kind:"B"="B"}',
+    "ops.tmacro": `${saved}
+      import {getTypeArg} from "mprog.ts/meta";
+      export function sample<T>():Quote<string>{
+        const kind=getTypeArg<T>().fields.find(f=>f.name==="v")?.type.fields.find(f=>f.name==="kind")?.type.value;
+        console.error("QUERY_SAMPLE:"+kind);
+        return quote{~{String(kind)}};
+      }
+    `,
+    "main.ts": `${prelude}if(first(x)){${stash}${replay}}`,
+  });
+  const first = f.build();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stderr + first.stdout, /QUERY_SAMPLE:A/u);
+  assert.equal(f.app().stdout.trim(), "7\nA");
+  const output = join(f.root, "dist/main.js");
+  const previous = readFileSync(output);
+  writeFileSync(join(f.root, "main.ts"), `${prelude}if(first(x)){${stash}}else{${replay}}`);
+  const moved = f.build();
+  assert.doesNotMatch(moved.stdout + moved.stderr, /QUERY_SAMPLE:/u);
+  assert.equal(moved.status, 1, moved.stdout);
+  assert.match(moved.stderr, /main\.ts:8:\d+: Captured .*type query.*changed when moved/iu);
+  assert.deepEqual(readFileSync(output), previous);
+});
