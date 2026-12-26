@@ -94,7 +94,7 @@ if(process.argv[2]==="inspect") {
     return r;
   }
   const packed=(dir,label,dest)=>JSON.parse(runN([npm,"pack","--json","--offline","--ignore-scripts","--pack-destination",dest],dir,label,true).stdout)[0].filename;
-  const install=(artifact,label,save=false)=>runN([npm,"install","--offline","--omit=dev","--ignore-scripts","--no-audit","--no-fund",...(save?[]:["--no-save"]),join(work,artifact)],consumer,label,true);
+  const install=(artifact,label,save=false)=>runN([npm,"install","--omit=dev","--ignore-scripts","--no-audit","--no-fund",...(save?[]:["--offline","--no-save"]),join(work,artifact)],consumer,label,true);
   try {
     mkdirSync(consumer);mkdirSync(project);mkdirSync(lib);
     write(join(consumer,"package.json"),{name:"mprog-consumer",type:"module",private:true});
