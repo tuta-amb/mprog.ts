@@ -66,16 +66,19 @@ test("genuine inline and named callable arrays preserve their native evidence", 
     "ops.tmacro": `import type {Quote} from "mprog.ts/meta";export function id(v:Quote<unknown>):Quote<unknown>{return v}`,
     "main.ts": `import {id} from "./ops.tmacro" with {type:"macro"};
 const outside=()=>8;function declared(){return 9}
+class Nominal{private brand=0;kind="nominal"}
+const nominal=()=>new Nominal();
 {
  console.log((id([()=>3]) as (()=>number)[])[0]?.(), (id([{fn:()=>4}]) as {fn:()=>number}[])[0]?.fn());
  console.log((id([outside,declared]) as (()=>number)[]).map(f=>f()).join(" "));
+ console.log((id([nominal]) as (()=>Nominal)[])[0]?.().kind);
  const local=(n:number)=>n+10;function localNamed(n:number){return n+12}
  console.log((id([local,localNamed]) as ((n:number)=>number)[]).map(f=>f(0)).join(" "));
 }`,
   });
   const built = app.build();
   assert.equal(built.status, 0, built.stderr);
-  assert.equal(app.app().stdout.trim(), "3 4\n8 9\n10 12");
+  assert.equal(app.app().stdout.trim(), "3 4\n8 9\nnominal\n10 12");
   assert.doesNotMatch(readFileSync(join(app.root, "dist/main.js"), "utf8"), /arrayPeer/u);
 });
 
@@ -132,7 +135,7 @@ test("a named callable array does not conceal a changed nominal return owner", (
     "ops.tmacro": saved,
     "main.ts": `${imports}
 let x:A|B=Math.random()>0?new A():new B();
-if(x.kind==="a"){console.log(stash(()=>{function read(){return x};[read]}))}else{console.log(replay())}`,
+if(x.kind==="a"){console.log(stash(()=>{const state=x;function read(){return state};[read]}))}else{console.log(replay())}`,
   });
   const built = app.build();
   assert.equal(built.status, 1, built.stdout);

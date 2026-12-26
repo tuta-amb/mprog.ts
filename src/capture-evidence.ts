@@ -22,6 +22,8 @@ export type CaptureFacts = {
   label: string;
   atoms: Atom[];
   unavailable?: true;
+  /** Native callable owners that were local to the original query capture. */
+  queryLocal?: readonly Atom[];
   /** Only a native primitive property may widen to its intrinsic scalar base. */
   scalarBase?: readonly string[];
 };
@@ -162,7 +164,7 @@ export function typeFacts(
   type: Type,
   checker: Checker,
   anchor: Anchor,
-  extra?: (type: Type) => Atom[],
+  extra?: (type: Type, selected: boolean, read: (type: Type) => Atom[]) => Atom[],
 ): Atom[] {
   const seen = new Set<Type>();
   const expanded = new Map<NativeSymbol, number>();
@@ -170,8 +172,18 @@ export function typeFacts(
   // A depth limit alone misses branching substitutions (e.g. Pair<T,T>).
   // Charge visited nodes only inside a repeated, as-yet unproven projection.
   let frontier: { readonly owner: ts.TypeAliasDeclaration; remaining: number } | undefined;
-  function visit(t: Type): Atom[] {
+  function visit(t: Type, selected = false): Atom[] {
     if (seen.has(t)) {
+      if (selected) {
+        // A repeated native named alias already has its constructor and
+        // arguments authenticated by the enclosing visit. An anonymous
+        // cycle has no such durable owner and cannot certify itself.
+        const alias = t.getAliasSymbol();
+        if (!alias?.declarations.length) {
+          throw new UnprovedCaptureType("Cannot certify a recursive selected native type");
+        }
+        return ["recursive", "alias", ...symbolFacts(alias, anchor)];
+      }
       return ["recursive"];
     }
     const parent = frontier;
@@ -207,13 +219,13 @@ export function typeFacts(
     if (symbol) {
       atoms.push("symbol", ...symbolFacts(symbol, anchor));
     }
-    const additional = extra?.(t);
+    seen.add(t);
+    const additional = extra?.(t, selected, (member) => visit(member, true));
     if (additional?.length) {
       atoms.push("selected member binders", ...additional);
     }
-    seen.add(t);
     const args = t.getAliasTypeArguments();
-    const supplied = args.map((a) => visit(a));
+    const supplied = args.map((a) => visit(a, selected));
     for (const proof of supplied) {
       atoms.push("(", ...proof, ")");
     }
@@ -244,10 +256,10 @@ export function typeFacts(
         }
         let proof: Atom[];
         if (!alias) {
-          proof = visit(a);
+          proof = visit(a, selected);
         } else {
           expanded.set(alias, depth + 1);
-          proof = visit(a);
+          proof = visit(a, selected);
           if (depth) {
             expanded.set(alias, depth);
           } else {
@@ -279,13 +291,14 @@ export function signatureResultFacts(
   signature: Signature,
   checker: Checker,
   anchor: Anchor,
+  read = (type: Type) => typeFacts(type, checker, anchor),
 ): Atom[] {
   const predicate = checker.getTypePredicateOfSignature(signature);
-  const atoms = typeFacts(checker.getReturnTypeOfSignature(signature), checker, anchor);
+  const atoms = read(checker.getReturnTypeOfSignature(signature));
   if (predicate) {
     atoms.push("predicate", String(predicate.kind), String(predicate.parameterIndex));
     if (predicate.type) {
-      atoms.push(...typeFacts(predicate.type, checker, anchor));
+      atoms.push(...read(predicate.type));
     }
   }
   return atoms;
@@ -421,6 +434,182 @@ function structuralObject(t: Type) {
     !t.isTypeReference() &&
     !!(t.objectFlags & (ObjectFlags.Anonymous | ObjectFlags.Mapped | ObjectFlags.ReverseMapped))
   );
+}
+
+/** A native query can select two instantiated anonymous records or callable
+ * values with the same declaration and display. Follow only actual selected
+ * data/signature types of those surfaces, not members of arbitrary nominal
+ * classes, namespaces or declarationless globals. */
+function queryFacts(
+  type: Type,
+  checker: Checker,
+  site: ts.TypeQueryNode,
+  anchor: Anchor,
+  prior?: readonly Atom[],
+): CaptureFacts {
+  const local: Atom[] = [];
+  const seenLocal = new Set<number>();
+  const same = (a: Atom, b: Atom) =>
+    typeof a === "string" || typeof b === "string"
+      ? a === b
+      : a.relative === b.relative && a.kind === b.kind;
+  function localOwner(d: ts.Node): boolean {
+    const owner = anchor(d);
+    if (prior) {
+      const index = prior.findIndex((a) => same(a, owner));
+      if (index < 0) {
+        return false;
+      }
+      seenLocal.add(index);
+      return true;
+    }
+    if (typeof owner === "string") {
+      return false;
+    }
+    if (!local.some((a) => same(a, owner))) {
+      local.push(owner);
+    }
+    return true;
+  }
+  let remaining = 256;
+  function unavailable(): never {
+    throw new UnprovedCaptureType("Cannot certify selected native type query owners");
+  }
+  function charge() {
+    if (--remaining < 0) {
+      unavailable();
+    }
+  }
+  const facts = latentFacts("native type query", () => {
+    if (type.isErrorType()) {
+      return;
+    }
+    const atoms = typeFacts(type, checker, anchor, (part, selected, read) => {
+      if (selected) {
+        charge();
+        if (part.isErrorType()) {
+          unavailable();
+        }
+      }
+      if (!structuralObject(part) || !part.isObjectType() || part.getAliasSymbol()) {
+        return [];
+      }
+      const declarations = part.getSymbol()?.declarations;
+      const owner = declarations?.length === 1 && declarations[0].resolve();
+      const record =
+        !!owner && (ts.isObjectLiteralExpression(owner) || ts.isTypeLiteralNode(owner));
+      const functionOwner = !!owner && ts.isFunctionLike(owner);
+      // Discover actual relative callable owners only on initial capture. A
+      // receiver must encounter every previously authenticated owner, including
+      // a local constituent of a union, not infer a fresh scope from its bytes.
+      const localCallable = functionOwner && localOwner(owner);
+      const callable =
+        functionOwner &&
+        (localCallable || selected || !!(part.objectFlags & ObjectFlags.Instantiated));
+      if (!record && !callable) {
+        return [];
+      }
+      if (!owner) {
+        unavailable();
+      }
+      charge();
+      const atoms: Atom[] = [];
+      function checkedRead(value: Type): Atom[] {
+        charge();
+        if (value.isErrorType()) {
+          unavailable();
+        }
+        return read(value);
+      }
+      function add(label: string, value: Type) {
+        atoms.push(label, ...checkedRead(value));
+      }
+      if (record) {
+        // A selected member may actually have come from an underlying spread
+        // declaration. The native selected symbol, not source property spelling,
+        // gives its authority.
+        for (const member of checker.getPropertiesOfType(part)) {
+          const value = checker.getTypeOfPropertyOfType(part, member.name);
+          if (
+            !value ||
+            !member.declarations.length ||
+            checker.getPropertyOfType(part, member.name)?.id !== member.id ||
+            checker.getTypeOfSymbolAtLocation(member, site).id !== value.id
+          ) {
+            unavailable();
+          }
+          atoms.push("member", member.name, ...symbolFacts(member, anchor));
+          add("selected type", value);
+        }
+        if (checker.getIndexInfosOfType(part).length) {
+          unavailable();
+        }
+      }
+      const calls = checker.getSignaturesOfType(part, SignatureKind.Call);
+      if (checker.getSignaturesOfType(part, SignatureKind.Construct).length || calls.length > 1) {
+        unavailable();
+      }
+      if (calls.length) {
+        const sig = calls[0];
+        const declaration = sig.declaration?.resolve();
+        if (
+          !declaration ||
+          !ts.isFunctionLike(declaration) ||
+          checker.isUnknownSignature(sig) ||
+          (record ? declaration.parent !== owner : declaration !== owner)
+        ) {
+          unavailable();
+        }
+        atoms.push("selected callable", anchor(declaration));
+        for (const [i, param] of sig.getParameters().entries()) {
+          const d = param.declarations.length === 1 && param.declarations[0].resolve();
+          if (!d || !ts.isParameterDeclaration(d) || d.parent !== declaration) {
+            unavailable();
+          }
+          atoms.push("parameter", String(i), anchor(d));
+          add("selected input", checker.getParameterType(sig, i));
+        }
+        const receiver = sig.getThisParameter();
+        if (receiver) {
+          const d = receiver.declarations.length === 1 && receiver.declarations[0].resolve();
+          if (!d || !ts.isParameterDeclaration(d) || d.parent !== declaration) {
+            unavailable();
+          }
+          atoms.push("receiver", anchor(d));
+          add("selected this", checker.getTypeOfSymbolAtLocation(receiver, site));
+        }
+        for (const parameter of sig.getTypeParameters()) {
+          const declarations = parameter.getSymbol()?.declarations;
+          const d = declarations?.length === 1 && declarations[0].resolve();
+          if (!d || !ts.isTypeParameterDeclaration(d) || d.parent !== declaration) {
+            unavailable();
+          }
+          add("type parameter", parameter);
+          const constraint = parameter.getConstraint();
+          const fallback = parameter.getDefault();
+          if (constraint) {
+            add("constraint", constraint);
+          }
+          if (fallback) {
+            add("default", fallback);
+          }
+        }
+        for (const argument of sig.getTypeArguments()) {
+          add("type argument", argument);
+        }
+        atoms.push("result", ...signatureResultFacts(sig, checker, anchor, checkedRead));
+      } else if (callable) {
+        unavailable();
+      }
+      return atoms;
+    });
+    if (prior && seenLocal.size !== prior.length) {
+      unavailable();
+    }
+    return atoms;
+  });
+  const owners = prior ?? local;
+  return { ...facts, ...(owners.length ? { queryLocal: owners } : {}) };
 }
 
 /** Exact existing native facts suffice for a closed anonymous data surface
@@ -584,6 +773,7 @@ export function inspectCapture(
   checker: Checker,
   anchor: Anchor,
   typeQuery = false,
+  queryLocal?: readonly Atom[],
 ): CaptureFacts | undefined {
   const owner = (node: ts.Node | undefined): CaptureFacts => ({
     label: `owner of '${n.getText()}'`,
@@ -644,10 +834,7 @@ export function inspectCapture(
     // The value binding may remain the very same declaration even when the
     // checker selects a different flow-sensitive type for an authored query.
     // Preserve that native selection as well as its ordinary child bindings.
-    return latentFacts("native type query", () => {
-      const type = checker.getTypeFromTypeNode(n);
-      return type.isErrorType() ? undefined : typeFacts(type, checker, anchor);
-    });
+    return queryFacts(checker.getTypeFromTypeNode(n), checker, n, anchor, queryLocal);
   }
   if (ts.isImportTypeNode(n)) {
     return {
