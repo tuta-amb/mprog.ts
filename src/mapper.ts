@@ -2,6 +2,7 @@
  * TypeScript 7.1 content mapper. This process sees *text*, never a capability
  * to invoke a macro. In particular do not use the executable module loader here.
  */
+import { appendFileSync } from "node:fs";
 import { SpanMapFeature, SpanMapKind } from "typescript/ast";
 import {
   createMessageConnection,
@@ -211,7 +212,14 @@ export function serveMapper(): void {
       if (config === undefined) {
         throw new ResponseError(ErrorCodes.InvalidParams, "Project not open");
       }
-      return privateTransform(key, config, params.fileName, params.content, transformMacro);
+      const result = privateTransform(key, config, params.fileName, params.content, transformMacro);
+      if (process.env.MPROG_PROBE_MAPPER_TRACE) {
+        appendFileSync(process.env.MPROG_PROBE_MAPPER_TRACE, JSON.stringify({
+          ...params, content: undefined, config, cwd: process.cwd(), extension: result.extension,
+          supplemental: result.supplemental?.map((s) => s.extension),
+        }) + "\n");
+      }
+      return result;
     },
   );
   server.onRequest("closeProject", (params: { projectHandle: string }) => {
