@@ -5,6 +5,7 @@ import {
   runConfiguredBuild,
   runConfiguredPlan,
 } from "./build-worker.ts";
+import { nativeInputSpelling } from "./project-ownership.ts";
 import {
   checkProjectOutputRoot,
   publishProjectOutputs,
@@ -24,8 +25,8 @@ type ConfiguredCommand = Command &
     | { readonly project?: undefined; readonly entry: string }
   );
 
-/** The selected lexical config is pinned once. All authoritative native work
- * afterward uses its ownership mask, including membership of a positional file. */
+/** Discover or select the lexical config first. All subsequent native work
+ * uses one pinned spelling and ownership mask, including positional membership. */
 export async function runConfigured(
   request: ConfiguredCommand,
   signal: AbortSignal,
@@ -44,7 +45,7 @@ export async function runConfigured(
   }
   const controls = () => ({ signal, timeoutMs: remaining(), totalTimeoutMs: budget });
   remaining();
-  const entry = request.entry && resolve(request.entry);
+  const requestedEntry = request.entry && resolve(request.entry);
   function selectExplicit(path: string) {
     const lexical = resolve(path);
     return statSync(lexical).isDirectory() ? join(lexical, "tsconfig.json") : lexical;
@@ -54,8 +55,35 @@ export async function runConfigured(
       ? selectExplicit(request.project)
       : await discoverConfiguredProject(resolve(request.entry), controls());
   const owner = readProjectOwnership(selected);
+  // TS7's native output-path arithmetic is lexical, but module resolution
+  // can expand genuine Windows 8.3 names. Mixed spellings can choose the
+  // wrong declaration package format. Pin only proven plain OS aliases,
+  // never other lexical project contexts. Keep the original owner for
+  // publication and its independent physical-path guard.
+  const config = nativeInputSpelling(owner.config);
+  if (config !== owner.config && config !== owner.identity) {
+    throw new Error(
+      `The selected config changed while pinning its Windows spelling: ${owner.config}`,
+    );
+  }
+  const entry =
+    requestedEntry && config === owner.identity
+      ? nativeInputSpelling(requestedEntry)
+      : requestedEntry;
+  if (
+    request.project === undefined &&
+    entry &&
+    (entry !== requestedEntry || config !== owner.config)
+  ) {
+    const pinned = await discoverConfiguredProject(entry, controls());
+    if (nativeInputSpelling(pinned) !== config) {
+      throw new Error(
+        `The native default project changed while pinning the Windows input spelling: ${selected}`,
+      );
+    }
+  }
   const admission = {
-    config: owner.config,
+    config,
     entry,
     build: request.command === "build",
     removedPaths: owner.removedPaths,
@@ -77,7 +105,7 @@ export async function runConfigured(
     initial.kind === "expansion"
       ? await runConfiguredBuild(
           {
-            config: owner.config,
+            config,
             removedPaths: owner.removedPaths,
             expectedRevision: initial.revision,
             maxRounds: request.maxRounds,

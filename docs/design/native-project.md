@@ -140,3 +140,24 @@ batch would introduce new source authority, retry its independent
 annotations without it; an unnameable discarded argument must not prevent
 an otherwise valid sibling proof. Neither the private type annotation nor
 its import occurrence enters application output or source maps.
+
+### Windows native input spellings
+
+The configured CLI first selects the actual lexical config (including the
+native default project for a positional file). On Windows, the OS may use a
+short directory name for that path while TypeScript resolves an external
+package to its long name. TS7 then computes a different hypothetical
+declaration-output package scope. Both a false module-format error and a
+missing real error were reproduced through stock TypeScript on Windows.
+
+Before the authoritative project, pin an equivalent expanded OS spelling
+only when each differing ancestor has the same native filesystem entry
+identity and is not a link. If a positional spelling changes, verify the
+native default project again against the same selected config. Keep the
+original ownership record and its separate publication check, and use one
+native spelling consistently for planning, workers, and revalidation.
+This does not rewrite compiler options, imports, actual links, or package
+resolution; intentionally mixed absolute spellings still undergo the
+native project's own checks. A genuine incompatible module format remains
+a native diagnostic. The content mapper still returns ordinary `.ts`
+rather than forcing ESM or CommonJS.

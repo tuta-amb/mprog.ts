@@ -48,6 +48,23 @@ function plainSpelling(selected: string, physical: string): boolean {
   return true;
 }
 
+/** A Windows OS alias and its expanded spelling name the same native input
+ * only when every differing directory entry is identical and not a link.
+ * Keep true lexical aliases (including file symlinks and junctions).
+ * Missing inputs remain for the native project's ordinary diagnostics. */
+export function nativeInputSpelling(path: string): string {
+  const lexical = resolve(path);
+  if (process.platform !== "win32") {
+    return lexical;
+  }
+  const input = stat(lexical);
+  if (!input || input.isSymbolicLink()) {
+    return lexical;
+  }
+  const physical = realpathSync.native(lexical);
+  return plainSpelling(lexical, physical) ? physical : lexical;
+}
+
 // Native emit can name a tree which has not been created yet. Resolve only
 // its existing prefix and retain the missing suffix exactly as requested.
 export function physicalPath(path: string, kind: "input" | "output"): string {
@@ -171,9 +188,11 @@ function parse(bytes: Buffer, owner: string): Receipt {
   return r as Receipt;
 }
 export interface ProjectOwnership {
-  /** The native project's lexical config path; changing this can change extends and roots. */
+  /** Keep the selected lexical config for the publication guard, even if
+   * native input spelling pins an independently verified Windows alias. */
   readonly config: string;
-  /** Physical identity used only for ownership, never as the native config path. */
+  /** Physical ownership identity, not by itself permission to change a
+   * native project context (e.g. through a directory or config-file link). */
   readonly identity: string;
   readonly dir: string;
   readonly owner: string;
