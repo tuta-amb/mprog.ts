@@ -315,8 +315,10 @@ selected member declaration and native member type, following nested
 anonymous data surfaces and genuine callable signatures within a bounded
 observation. A native instantiated callable, or a callable declared within
 the original captured syntax, also preserves its actual selected native
-signature. The latter obligation survives recapturing only the query, with
-the original local declaration outside that smaller fragment. Named alias
+signature. Retain the actual local callable owners encountered in the query's
+native type, including constituents of a union. Those obligations survive
+recapturing only the query, with the original local declarations outside
+that smaller fragment. Named alias
 recursion keeps its existing native evidence; unprovable anonymous cycles,
 index surfaces or ambiguous callable signatures may be unavailable. Do not
 enumerate arbitrary nominal/library objects or declarationless global

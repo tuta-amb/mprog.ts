@@ -228,3 +228,35 @@ test("residual forwarding of a smaller local query fragment retains its original
   assert.equal(built.status, 0, built.stderr);
   assert.equal(app.app().stdout.trim(), "7\na");
 });
+
+for (const moved of [false, true]) {
+  test(`${moved ? "a moved" : "an unchanged"} union of local callable queries keeps every original owner`, (t) => {
+    const prefix = `${imports}
+      function wrap<T>(v:T){return {v}}
+      type Mixed=ReturnType<typeof wrap<A>>|ReturnType<typeof wrap<B>>;
+      const x:Mixed=${moved ? "Math.random()>0?wrap(new A()):wrap(new B())" : "wrap(new A())"};
+      const flag=Math.random()>0;
+      function first(v:Mixed):v is ReturnType<typeof wrap<A>>{return v.v instanceof A}
+      if(first(x)){console.log(stash(()=>{const state=x;
+        function read(n:number){void n;return state.v}
+        function other(s:string){void s;return state.v}
+        const callable=flag?read:other;type Selected=typeof callable;
+        void(0 as unknown as Selected);
+      }))`;
+    const app = buildFixture(t, {
+      ...owners,
+      "ops.tmacro": saved,
+      "main.ts":
+        prefix + (moved ? "}else{console.log(guardedReplay())}" : ";console.log(typeof replay())}"),
+    });
+    const built = app.build();
+    if (moved) {
+      assert.equal(built.status, 1, built.stdout);
+      assert.doesNotMatch(built.stdout + built.stderr, /TYPE_QUERY_TRIP/u);
+      assert.match(built.stderr, /Captured .*type query.*changed when moved/iu);
+    } else {
+      assert.equal(built.status, 0, built.stderr);
+      assert.equal(app.app().stdout.trim(), "7\nfunction");
+    }
+  });
+}

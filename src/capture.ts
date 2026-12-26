@@ -70,7 +70,7 @@ function callableFacts(
 
 interface Site {
   readonly scalarBase?: readonly string[];
-  readonly queryLocal?: true;
+  readonly queryLocal?: readonly Atom[];
   readonly unavailable?: true;
   readonly callable?: true;
   readonly typeHole?: string;
@@ -346,6 +346,7 @@ export class CaptureLedger {
         start: site.start - start,
         end: site.end - start,
         atoms: site.atoms.map(rebind),
+        queryLocal: site.queryLocal?.map(rebind),
         array: site.array && { ...site.array, bindings: site.array.bindings.map(rebind) },
       });
     }
@@ -503,6 +504,7 @@ export class CaptureLedger {
           : `${atom.kind}/${this.identity(file, base + atom.relative)}`;
       state.sites.push({
         ...site,
+        queryLocal: site.queryLocal?.map(bind),
         array: site.array && {
           ...site.array,
           retained: true,
@@ -640,7 +642,7 @@ export class CaptureLedger {
         node &&
         (site.callable
           ? callableFacts(node, checker, anchor)
-          : inspectCapture(node, checker, anchor, site.query, site.queryLocal));
+          : inspectCapture(node, checker, anchor, site.query, site.queryLocal ?? []));
       if (unavailable || !matchesFacts(site, observed)) {
         return false;
       }
@@ -700,7 +702,13 @@ export class CaptureLedger {
       }
       const observed =
         node &&
-        inspectCapture(node, checker, (d) => this.declarationId(d), site.query, site.queryLocal);
+        inspectCapture(
+          node,
+          checker,
+          (d) => this.declarationId(d),
+          site.query,
+          site.queryLocal ?? [],
+        );
       if (!matchesFacts(site, observed)) {
         const loc = this.origin(file, site.start);
         const hole = site.typeHole ? site.typeHole + ": type splice: " : "";
