@@ -3,13 +3,27 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import * as ast from "typescript/ast";
-import { NodeBuilderFlags } from "typescript/sync";
+import { type Checker, NodeBuilderFlags, type Type } from "typescript/sync";
 import { retainsOrdinaryPeerInputs } from "../../src/configured-author-peer.ts";
 import { dependencies } from "../../src/configured-condition-owner.ts";
 import { openConfiguredProject } from "../../src/configured-native.ts";
+import { nativeInputSpelling } from "../../src/project-ownership.ts";
 import { config, diskProject, ok, rejected, tree } from "../support/configured-project.ts";
 
 const meta = 'import type {Quote} from "mprog.ts/meta";';
+
+function packetOwner(checker: Checker, array: Type) {
+  assert.ok(array.isTypeReference() && checker.isArrayType(array));
+  const [element] = checker.getTypeArguments(array);
+  assert.ok(element);
+  const value = checker.getTypeOfPropertyOfType(element, "v");
+  const declarations = value?.getSymbol()?.declarations;
+  assert.equal(declarations?.length, 1);
+  const declaration = declarations?.[0].resolve();
+  assert.ok(declaration && ast.isClassDeclaration(declaration));
+  return declaration.getSourceFile();
+}
+
 for (const mode of ["require", "import"] as const) {
   test(`configured private array proof cannot select a new conditional native owner (${mode})`, (t) => {
     const f = diskProject(t);
@@ -61,19 +75,27 @@ for (const mode of ["require", "import"] as const) {
     f.write("node_modules/edition/import.mjs", 'export class Packet{#b="b";edition="import"}');
     ok(f.native("--noEmit"));
     {
-      using session = openConfiguredProject(f.cfg, []);
+      // Use the same physically verified input spellings as the actual CLI.
+      // Keep the CLI/native fixture calls using the original user paths.
+      using session = openConfiguredProject(nativeInputSpelling(f.cfg), []);
       const base = session.base;
-      const sf = base.program.getSourceFile(entry);
+      const sf = base.program.getSourceFile(nativeInputSpelling(entry));
       assert.ok(sf);
+      assert.equal(base.program.getSourceFile(sf.fileName), sf);
+      assert.ok(base.program.getRootFileNames().includes(sf.fileName));
       const statement = sf.statements.find(ast.isVariableStatement);
       assert.ok(statement);
       const node = statement.declarationList.declarations[0].initializer;
       assert.ok(node && ast.isArrayLiteralExpression(node));
-      const printer = base.checker.typeToTypeNode(
-        base.checker.getTypeAtLocation(node),
-        node,
-        NodeBuilderFlags.NoTruncation,
+      const actual = base.checker.getTypeAtLocation(node);
+      const originalOwner = base.program.getSourceFile(
+        nativeInputSpelling(
+          f.path(`node_modules/edition/${cjs ? "require.d.cts" : "import.d.mts"}`),
+        ),
       );
+      assert.ok(originalOwner);
+      assert.equal(packetOwner(base.checker, actual), originalOwner);
+      const printer = base.checker.typeToTypeNode(actual, node, NodeBuilderFlags.NoTruncation);
       assert.ok(printer);
       // Native TS7.1.2 prints this without resolution-mode in both projects.
       const spelling = session.api.printer.printNode(printer).trim();
@@ -81,7 +103,23 @@ for (const mode of ["require", "import"] as const) {
       const overlay = sf.text + `\nlet proof!: ${spelling};void proof;`;
       using nativePeer = session.open([[sf.fileName, overlay]]);
       const peer = session.select(nativePeer);
-      assert.equal(peer.program.getSourceFile(sf.fileName)?.text, overlay);
+      const checked = peer.program.getSourceFile(sf.fileName);
+      assert.equal(checked?.text, overlay);
+      const declaration = checked?.statements.findLast(ast.isVariableStatement)?.declarationList
+        .declarations[0];
+      assert.ok(
+        declaration?.type &&
+          ast.isIdentifier(declaration.name) &&
+          declaration.name.text === "proof",
+      );
+      const importedOwner = peer.program.getSourceFile(
+        nativeInputSpelling(f.path("node_modules/edition/import.d.mts")),
+      );
+      assert.ok(importedOwner);
+      assert.equal(
+        packetOwner(peer.checker, peer.checker.getTypeFromTypeNode(declaration.type)),
+        importedOwner,
+      );
       const edition = (project: typeof base) =>
         project.program
           .getSourceFileNames()
