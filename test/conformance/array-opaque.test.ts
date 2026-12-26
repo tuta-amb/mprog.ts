@@ -51,10 +51,14 @@ test("copying a record, callable or scoped generic array with the same evidence 
 export function id(v:Quote<unknown>):Quote<unknown>{return v}
 export function drop(v:Quote<unknown>):Quote<number>{return quote{11}}`,
     "main.ts": `${imports.replace("stash,replay", "stash,replay,id,drop")}
+const outside=()=>8;function declared(){return 9}
 let x:A|B=new A();if(x.kind==="a"){
  console.log(stash([{v:x}]));console.log((replay() as {v:A}[])[0]?.v.kind);
  console.log((id([{n:2}]) as {n:number}[])[0]?.n, (id([{}]) as object[]).length);
  console.log((id([()=>3]) as (()=>number)[])[0]?.(), (id([{fn:()=>4}]) as {fn:()=>number}[])[0]?.fn());
+ console.log((id([outside,declared]) as (()=>number)[]).map(f=>f()).join(" "));
+ const local=(n:number)=>n+10;function localNamed(n:number){return n+12}
+ console.log((id([local,localNamed]) as ((n:number)=>number)[]).map(f=>f(0)).join(" "));
  const a=id(<T,>(v:T)=>[{v}]) as <T>(v:T)=>{v:T}[];
  const b=id(<T,>(v:T)=>[{inner:{v}}]) as <T>(v:T)=>{inner:{v:T}}[];
  const c=id(<T,>(v:T)=>{return [{v}]}) as <T>(v:T)=>{v:T}[];
@@ -65,7 +69,7 @@ let x:A|B=new A();if(x.kind==="a"){
   });
   const built = app.build();
   assert.equal(built.status, 0, built.stderr);
-  assert.equal(app.app().stdout.trim(), "7\na\n2 1\n3 4\n5 6 7 1\n11");
+  assert.equal(app.app().stdout.trim(), "7\na\n2 1\n3 4\n8 9\n10 12\n5 6 7 1\n11");
   assert.doesNotMatch(readFileSync(join(app.root, "dist/main.js"), "utf8"), /arrayPeer/u);
 });
 
@@ -92,4 +96,30 @@ if(x.kind==="a"){console.log(stash([{v:x}]))}else{console.log(replayWithResidual
   assert.match(built.stderr, /Captured array construction changed when moved/u);
   assert.doesNotMatch(built.stderr + built.stdout, /ARRAY_PROOF_TRIP/u);
   assert.deepEqual(readFileSync(output), bytes);
+});
+
+test("a named callable array does not conceal a changed nominal return owner", (t) => {
+  const app = buildFixture(t, {
+    ...owners,
+    "ops.tmacro": saved,
+    "main.ts": `${imports}
+let x:A|B=Math.random()>0?new A():new B();
+if(x.kind==="a"){console.log(stash(()=>{function read(){return x};[read]}))}else{console.log(replay())}`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 1, built.stdout);
+  assert.match(built.stderr, /Captured array construction changed when moved/u);
+});
+
+test("adjacent statements without semicolons keep half-open private array bounds", (t) => {
+  const app = buildFixture(t, {
+    "ops.tmacro": `import type {Quote} from "mprog.ts/meta";export function id(v:Quote<unknown>):Quote<unknown>{return v}`,
+    "main.ts": `import {id} from "./ops.tmacro" with {type:"macro"};class Packet{private x=0};const packet=new Packet();
+const fn=id(()=>{const first=[{v:packet}]
+const second=[1]
+return first.length+second.length}) as ()=>number;console.log(fn());`,
+  });
+  const built = app.build();
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(app.app().stdout.trim(), "2");
 });

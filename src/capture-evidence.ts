@@ -12,6 +12,7 @@ import {
   TypeFlags,
   TypeFormatFlags,
 } from "typescript/sync";
+import { concreteSignature } from "./captured-callable.ts";
 import { lexicalPrivateMember, receiverOwner } from "./lexical-owner.ts";
 
 export type Atom = string | { readonly relative: number; readonly kind: ts.SyntaxKind };
@@ -336,15 +337,16 @@ function structuralObject(t: Type) {
   );
 }
 
-/** Exact existing native facts suffice for a closed anonymous data surface.
- * Collect only actual free type-parameter owners; primitive leaves have none.
+/** Exact existing native facts suffice for a closed anonymous data surface
+ * or an actual named callable with closed native signature leaves. Collect
+ * only actual declaration owners; primitive leaves have none.
  * Other structural members need the separately certified directional peer.
  * This is a bounded completeness test, not a description of arbitrary types. */
 function closedMemberBindings(type: Type, checker: Checker, anchor: Anchor): Atom[] | undefined {
   const bindings: Atom[] = [];
   const active = new Set<Type>();
   let remaining = 256;
-  function closed(t: Type, path: readonly string[]): boolean {
+  function closed(t: Type, path: readonly string[], dataSurface = true): boolean {
     if (--remaining < 0 || t.isErrorType() || t.getAliasSymbol()) {
       return false;
     }
@@ -358,7 +360,7 @@ function closedMemberBindings(type: Type, checker: Checker, anchor: Anchor): Ato
       return true;
     }
     if (t.isUnionType() || t.isIntersectionType()) {
-      return t.getTypes().every((part, i) => closed(part, [...path, `slot:${i}`]));
+      return t.getTypes().every((part, i) => closed(part, [...path, `slot:${i}`], dataSurface));
     }
     if (
       !t.getSymbol() &&
@@ -368,20 +370,56 @@ function closedMemberBindings(type: Type, checker: Checker, anchor: Anchor): Ato
       return true;
     }
     if (
+      !dataSurface ||
       !structuralObject(t) ||
       !t.isObjectType() ||
       !(t.objectFlags & ObjectFlags.Anonymous) ||
       active.has(t) ||
       checker.getIndexInfosOfType(t).length ||
-      checker.getSignaturesOfType(t, SignatureKind.Call).length ||
       checker.getSignaturesOfType(t, SignatureKind.Construct).length
     ) {
       return false;
     }
+    const owners = t.getSymbol()?.declarations;
+    const properties = checker.getPropertiesOfType(t);
+    if (checker.getSignaturesOfType(t, SignatureKind.Call).length) {
+      // Stock printing may detach an ordinary local named function. Only its
+      // exact, simple native signature can certify unchanged owner evidence.
+      const sig = path.length || properties.length ? undefined : concreteSignature(checker, t);
+      const d = sig?.declaration?.resolve();
+      if (
+        !sig ||
+        !d ||
+        sig.getThisParameter() ||
+        !(
+          (ts.isFunctionDeclaration(d) && d.name) ||
+          ((ts.isArrowFunction(d) || ts.isFunctionExpression(d)) &&
+            ts.isVariableDeclaration(d.parent) &&
+            ts.isIdentifier(d.parent.name) &&
+            d.parent.initializer === d)
+        ) ||
+        owners?.length !== 1 ||
+        owners[0].resolve() !== d ||
+        checker.getTypeAtLocation(d).id !== t.id
+      ) {
+        return false;
+      }
+      bindings.push("named callable", anchor(d));
+      return (
+        sig.getParameters().every((p, i) => {
+          const parameter = p.declarations.length === 1 && p.declarations[0].resolve();
+          return (
+            !!parameter &&
+            ts.isParameterDeclaration(parameter) &&
+            parameter.parent === d &&
+            closed(checker.getParameterType(sig, i), [`parameter:${i}`], false)
+          );
+        }) && closed(checker.getReturnTypeOfSignature(sig), ["return"], false)
+      );
+    }
     active.add(t);
     try {
-      const owners = t.getSymbol()?.declarations;
-      return checker.getPropertiesOfType(t).every((member) => {
+      return properties.every((member) => {
         const d = member.declarations.length === 1 && member.declarations[0].resolve();
         if (
           !d ||
