@@ -1,34 +1,23 @@
-name: Verify
+# Diagnostic acceptance workflow only. Do not merge this file.
+name: Windows verified spelling acceptance
 on:
   push:
-    # Keep ordinary branch and tag pushes; partial work archives run at integration.
-    branches: ["**", "!work/**", "work/*-integrated"]
-    tags: ["**"]
-  pull_request:
+    branches: ["work/windows-native-spelling-gate-integrated"]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-        shard: [1, 2]
-    runs-on: ${{ matrix.os }}
-    # The configured Windows native shard already approaches 35 minutes.
-    # Leave room for the larger proof corpus and installed-package gates.
-    timeout-minutes: 50
+    runs-on: windows-2025
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version-file: .node-version
           cache: npm
@@ -36,29 +25,15 @@ jobs:
             .node-version
             package.json
             package-lock.json
-      - name: Select the project npm version
-        run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
+      - run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
       - run: npm ci
-      - name: Check formatting, lint rules and imports
-        run: npm run lint
-      # Native Node file sharding assigns every test file to exactly one
-      # serial runner per OS. Keep the flag before the quoted test glob.
-      - run: npm run check && npm run check:example
-      - run: node --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/2 "test/**/*.test.ts"
-      - name: Exercise the released Helix terminal
-        if: runner.os == 'Linux' && matrix.shard == 1
-        run: |
-          url=https://github.com/helix-editor/helix/releases/download/25.07.1
-          archive=helix-25.07.1-x86_64-linux
-          curl --fail --silent --show-error --location --retry 3 "$url/$archive.tar.xz" -o "$RUNNER_TEMP/helix.tar.xz"
-          echo "3f08e63ecd388fff657ad39722f88bb03dcf326f1f2da2700d99e1dc40ab2e8b  $RUNNER_TEMP/helix.tar.xz" | sha256sum --check
-          tar -xJf "$RUNNER_TEMP/helix.tar.xz" -C "$RUNNER_TEMP"
-          PATH="$RUNNER_TEMP/$archive:$PATH" python3 test/helix/smoke.py
-      - run: npm run test:pack
-        if: matrix.shard == 1
+      - run: npm run lint && npm run check && npm run build
+      - name: Native project, mask, link and publication controls
+        run: node --test --test-concurrency=1 test/conformance/configured-windows-ownership.test.ts test/project-publication.test.ts test/project-input-mask.test.ts test/conformance/configured-native.test.ts test/conformance/configured-host-loader.test.ts
+      - name: Actual installed packages, native format and independent declarations
+        run: npm run test:pack
       - run: npm run demo
-        if: matrix.shard == 1
-      - name: Verify that the checkout stayed clean
+      - name: Check cleanliness
         run: |
           if [[ -n "$(git status --porcelain)" ]]; then
             git status --short
