@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -150,7 +150,11 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
         join(library, "signature.tmacro"),
         'import type {Quote} from "mprog.ts/meta"; throw Error("the ordinary import ran its type owner"); export function answer():Quote<number>{return quote {0};}',
       );
-      await writeFile(join(library, "actual.mjs"), "export function answer(){ return 73; }");
+      const runtimeInit = join(work, "dual-runtime-initialized");
+      await writeFile(
+        join(library, "actual.mjs"),
+        `import {appendFileSync} from "node:fs";appendFileSync(${JSON.stringify(runtimeInit)},${JSON.stringify("runtime\n")});export function answer(){return 73;}`,
+      );
       const [artifact] = JSON.parse(
         npm(
           ["pack", "--json", "--offline", "--ignore-scripts", "--pack-destination", work],
@@ -178,6 +182,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
       current.contentMappers = [{ package: "mprog.ts", extensions: [".tmacro"] }];
       await writeFile(cfg, JSON.stringify(current));
       node([bin, "build", source], work);
+      assert.equal(existsSync(runtimeInit), false);
       assert.match(
         await readFile(join(configured, "out/main.mjs"), "utf8"),
         /from "fixture-dual-ordinary"/u,
@@ -193,6 +198,8 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
         ).trim(),
         "73",
       );
+      const initialized = await readFile(runtimeInit, "utf8");
+      assert.equal(initialized, "runtime\n");
       const check = join(configured, "consumer.mts");
       await writeFile(check, 'import {answer} from "./out/main.mjs"; const ok:number=answer;');
       const native = join(consumer, "node_modules/typescript/bin/tsc");
@@ -213,7 +220,20 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
         assert.equal(realpathSync.native(short), physical);
         directories.add(short);
         if (process.env.GITHUB_ACTIONS) {
-          assert.ok(directories.size > 1, "Windows runner must supply a real 8.3 spelling");
+          assert.notEqual(
+            relative(physical, short),
+            "",
+            "Windows runner must supply a real 8.3 spelling",
+          );
+        }
+        for (const [entry, project] of [
+          [join(short, "main.mts"), physical],
+          [join(physical, "main.mts"), short],
+        ]) {
+          assert.equal(
+            node([bin, "expand", entry, "-p", project], work),
+            await readFile(source, "utf8"),
+          );
         }
       }
       const generation = async () => {
@@ -234,6 +254,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
           node([bin, "build", join(directory, "main.mts")], work);
         }
         assert.deepEqual(await generation(), previous);
+        assert.equal(await readFile(runtimeInit, "utf8"), initialized);
       }
 
       // A genuine CJS/ESM declaration-output mismatch is not an alias
@@ -261,6 +282,7 @@ test("clean tarball installs the CLI, compiler API, type-only meta and native ma
           rejected([bin, "build", "-p", directory]);
           rejected([bin, "build", join(directory, "main.mts")]);
           assert.deepEqual(await generation(), previous);
+          assert.equal(await readFile(runtimeInit, "utf8"), initialized);
         }
       } finally {
         await writeFile(manifest, original);
